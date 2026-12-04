@@ -32,7 +32,9 @@
       <form id="create-form">
         <h3>New test session</h3>
         <label>Name <input name="name" pattern="[a-z0-9][a-z0-9\-]{0,39}" required placeholder="demo-1"></label>
+        <label>Pane host <select name="host" id="hosts"></select></label>
         <label>Profile <select name="profile" id="profiles"></select></label>
+        <p id="hosts-msg" class="msg"></p>
         <button type="submit">Start</button>
         <p id="create-msg" class="msg"></p>
       </form>

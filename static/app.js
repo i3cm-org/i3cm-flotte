@@ -96,17 +96,45 @@ $("logout").addEventListener("click", async () => {
   showLogin();
 });
 
+let hosts = [];
+let hostsLoaded = 0;
+
 async function loadProfiles() {
-  const profiles = await api("GET", "/api/profiles");
+  hostsLoaded = Date.now();
+  hosts = await api("GET", "/api/hosts");
+  const sel = $("hosts");
+  const keep = sel.value;
+  sel.replaceChildren();
+  for (const h of hosts) {
+    const o = document.createElement("option");
+    o.value = h.name;
+    o.textContent = h.reachable ? h.name : `${h.name} (unreachable)`;
+    o.disabled = !h.reachable;
+    sel.append(o);
+  }
+  if (hosts.some((h) => h.name === keep && h.reachable)) sel.value = keep;
+  const down = hosts.filter((h) => !h.reachable).map((h) => h.name);
+  $("hosts-msg").textContent = down.length ? `Not reachable: ${down.join(", ")}` : "";
+  fillProfiles();
+}
+
+function fillProfiles() {
+  const h = hosts.find((x) => x.name === $("hosts").value);
   const sel = $("profiles");
   sel.replaceChildren();
-  for (const [name, desc] of Object.entries(profiles)) {
+  for (const [name, desc] of Object.entries(h ? h.profiles : {})) {
     const o = document.createElement("option");
     o.value = name;
     o.textContent = `${name} — ${desc}`;
     sel.append(o);
   }
 }
+
+$("hosts").addEventListener("change", fillProfiles);
+
+// A session is identified by its pane host and its name.
+const key = (h, n) => `${h}/${n}`;
+const sessionPath = (h, n) => `/api/hosts/${encodeURIComponent(h)}/sessions/${encodeURIComponent(n)}`;
 
 async function refresh() {
   if (!csrf || busyList) return;
@@ -117,21 +145,25 @@ async function refresh() {
   ul.replaceChildren();
   for (const s of sessions) {
     const li = document.createElement("li");
-    if (s.name === selected) li.className = "active";
+    if (selected && key(s.host, s.name) === key(selected.host, selected.name)) li.className = "active";
     const head = document.createElement("div");
     const name = document.createElement("strong");
     name.textContent = s.name;
+    const where = document.createElement("span");
+    where.className = "host";
+    where.textContent = ` @ ${s.host}`;
     const badge = document.createElement("span");
     badge.className = `badge state-${s.state}`;
     badge.textContent = s.state;
-    head.append(name, document.createTextNode(" "), badge);
+    head.append(name, where, document.createTextNode(" "), badge);
     const pre = document.createElement("pre");
     pre.textContent = s.preview;
     li.append(head, pre);
-    li.addEventListener("click", () => select(s.name));
+    li.addEventListener("click", () => select({ host: s.host, name: s.name }));
     ul.append(li);
   }
-  if (selected && !sessions.some((s) => s.name === selected)) select(null);
+  if (selected && !sessions.some((s) => s.host === selected.host && s.name === selected.name)) select(null);
+  if (Date.now() - hostsLoaded > 10000) loadProfiles().catch(() => {});
   loadAudit();
 }
 
@@ -146,7 +178,8 @@ async function loadAudit() {
     const detail = r.event.startsWith("input.") && r.keys
       ? `text=${shown} keys=${r.keys.join(",")}${r.error ? " error=" + r.error : ""}`
       : (r.profile || r.reason || r.error || "");
-    for (const v of [r.ts, r.event, r.user || "", r.session || "", detail]) {
+    const target = r.session ? (r.host ? `${r.session} @ ${r.host}` : r.session) : "";
+    for (const v of [r.ts, r.event, r.user || "", target, detail]) {
       const td = document.createElement("td");
       td.textContent = v;
       tr.append(td);
@@ -155,10 +188,11 @@ async function loadAudit() {
   }
 }
 
-function select(name) {
-  selected = name;
+function select(target) {
+  selected = target;
+  const name = target ? target.name : null;
   cancelPending();
-  $("detail-name").textContent = name || "No session selected";
+  $("detail-name").textContent = target ? `${target.name} @ ${target.host}` : "No session selected";
   $("detail-state").textContent = "";
   $("kill").hidden = !name;
   $("input-form").hidden = !name;
@@ -178,9 +212,10 @@ async function refreshScreen() {
   if (!selected || !term || document.hidden || busyScreen) return;
   busyScreen = true;
   let s;
-  try { s = await api("GET", `/api/sessions/${encodeURIComponent(selected)}/screen`); }
+  const want = selected;
+  try { s = await api("GET", `${sessionPath(want.host, want.name)}/screen`); }
   catch (_) { return; } finally { busyScreen = false; }
-  if (s.name !== selected || !term) return;
+  if (!term || selected !== want || s.name !== want.name || s.host !== want.host) return;
   if (term.cols !== s.width || term.rows !== s.height) term.resize(s.width, s.height);
   const body = s.content.replace(/\n$/, "").split("\n").join("\r\n");
   term.write("\x1b[0m\x1b[H\x1b[2J" + body);
@@ -194,19 +229,18 @@ $("create-form").addEventListener("submit", async (ev) => {
   const f = ev.target;
   $("create-msg").textContent = "";
   try {
-    await api("POST", "/api/sessions", { name: f.name.value, profile: f.profile.value });
-    const n = f.name.value;
+    const r = await api("POST", "/api/sessions", { host: f.host.value, name: f.name.value, profile: f.profile.value });
     f.name.value = "";
-    select(n);
+    select({ host: r.host, name: r.name });
   } catch (e) {
     $("create-msg").textContent = e.message;
   }
 });
 
 $("kill").addEventListener("click", async () => {
-  if (!selected || !confirm(`End session ${selected}? Its process is killed.`)) return;
+  if (!selected || !confirm(`End session ${selected.name} on ${selected.host}? Its process is killed.`)) return;
   try {
-    await api("DELETE", `/api/sessions/${encodeURIComponent(selected)}`);
+    await api("DELETE", sessionPath(selected.host, selected.name));
     select(null);
   } catch (e) {
     $("input-msg").textContent = e.message;
@@ -220,9 +254,9 @@ $("input-form").addEventListener("submit", async (ev) => {
   const secret = ev.target.secret.checked;
   const keys = [...$("keys").querySelectorAll("input:checked")].map((b) => b.value);
   try {
-    const r = await api("POST", `/api/sessions/${encodeURIComponent(selected)}/input/prepare`, { text, keys, secret });
-    pending = { session: r.session, text: r.text, keys: r.keys, secret: r.secret, ticket: r.ticket };
-    $("confirm-target").textContent = `${r.session} (pane ${r.pane})`;
+    const r = await api("POST", `${sessionPath(selected.host, selected.name)}/input/prepare`, { text, keys, secret });
+    pending = { host: r.host, session: r.session, text: r.text, keys: r.keys, secret: r.secret, ticket: r.ticket };
+    $("confirm-target").textContent = `${r.session} on pane host ${r.host} (pane ${r.pane})`;
     $("confirm-text").textContent = r.secret ? `(${r.text.length} characters, hidden)` : visible(r.text);
     $("confirm-secret").hidden = !r.secret;
     $("confirm-keys").textContent = r.keys.join(" ") || "(none)";
@@ -244,7 +278,7 @@ $("confirm-send").addEventListener("click", async () => {
   const p = pending;
   cancelPending();
   try {
-    await api("POST", `/api/sessions/${encodeURIComponent(p.session)}/input/confirm`,
+    await api("POST", `${sessionPath(p.host, p.session)}/input/confirm`,
               { ticket: p.ticket, text: p.text, keys: p.keys, secret: p.secret });
     $("input-form").text.value = "";
     $("input-form").secret.checked = false;

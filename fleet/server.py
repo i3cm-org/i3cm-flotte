@@ -30,7 +30,8 @@ MAX_BODY = 64 * 1024
 MAX_CONNECTIONS = 64
 REQUEST_TIMEOUT = 15
 
-SESSION_PATH = re.compile(r"/api/sessions/([a-z0-9][a-z0-9-]{0,39})(/screen|/input/prepare|/input/confirm)?")
+SESSION_PATH = re.compile(
+    r"/api/hosts/([a-z0-9][a-z0-9-]{0,39})/sessions/([a-z0-9][a-z0-9-]{0,39})(/screen|/input/prepare|/input/confirm)?")
 
 SECURITY_HEADERS = {
     # xterm.js inserts <style> elements, hence 'unsafe-inline' for styles only.
@@ -51,7 +52,7 @@ class HttpError(Exception):
 
 @dataclass
 class App:
-    host: LocalHost | RemoteHost
+    hosts: dict  # pane host name -> LocalHost | RemoteHost, in display order
     auth: Auth
     audit: AuditLog
     static_dir: str
@@ -237,18 +238,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(200, {"user": sess.user, "csrf": sess.csrf, "version": __version__})
         if path.startswith("/api/"):
             self._session(mutating=False)
-            if path == "/api/profiles":
-                try:
-                    return self.json(200, self.app.host.profiles())
-                except TmuxError as exc:
-                    raise HttpError(503, "host.unavailable", str(exc)) from None
+            if path == "/api/hosts":
+                return self.list_hosts()
             if path == "/api/sessions":
                 return self.list_sessions()
             if path == "/api/audit":
                 return self.json(200, self.app.audit.tail(100))
             m = SESSION_PATH.fullmatch(path)
-            if m and m.group(2) == "/screen":
-                return self.screen(m.group(1))
+            if m and m.group(3) == "/screen":
+                return self.screen(m.group(1), m.group(2))
             raise HttpError(404, "route.unknown", "No such endpoint")
         return self.static(path)
 
@@ -264,31 +262,32 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/sessions":
             return self.create_session(sess)
         m = SESSION_PATH.fullmatch(path)
-        if m and m.group(2) == "/input/prepare":
-            return self.prepare(sess, m.group(1))
-        if m and m.group(2) == "/input/confirm":
-            return self.confirm(sess, m.group(1))
+        if m and m.group(3) == "/input/prepare":
+            return self.prepare(sess, m.group(1), m.group(2))
+        if m and m.group(3) == "/input/confirm":
+            return self.confirm(sess, m.group(1), m.group(2))
         raise HttpError(404, "route.unknown", "No such endpoint")
 
     def route_delete(self):
         path = urlsplit(self.path).path
         sess = self._session(mutating=True)
         m = SESSION_PATH.fullmatch(path)
-        if not m or m.group(2):
+        if not m or m.group(3):
             raise HttpError(404, "route.unknown", "No such endpoint")
-        name = m.group(1)
-        if self.app.host.get(name) is None:
+        hn, name = m.group(1), m.group(2)
+        h = self._host(hn)
+        if h.get(name) is None:
             raise HttpError(404, "session.not_found", f"No session {name}")
         try:
-            self.app.host.kill(name)
+            h.kill(name)
         except HostUnavailable as exc:
-            self.app.audit.write("session.kill_unknown", user=sess.user, session=name, source=self.source,
+            self.app.audit.write("session.kill_unknown", user=sess.user, host=hn, session=name, source=self.source,
                                  error=str(exc))
             raise HttpError(503, "host.unavailable", str(exc),
                             "The session may or may not have ended; reload the list.") from None
         except TmuxError as exc:
             raise HttpError(500, "session.kill_failed", str(exc)) from None
-        self.app.audit.write("session.killed", user=sess.user, session=name, source=self.source)
+        self.app.audit.write("session.killed", user=sess.user, host=hn, session=name, source=self.source)
         return self.json(200, {"ok": True})
 
     # ---- handlers -------------------------------------------------------
@@ -313,31 +312,57 @@ class Handler(BaseHTTPRequestHandler):
                          {"Set-Cookie": self._cookie(sess.sid, 8 * 3600)})
 
     def list_sessions(self):
+        # One pane host that does not answer must not hide the others; GET /api/hosts shows its state.
         out = []
-        for s in self.app.host.list_sessions():
+        for hn, h in self.app.hosts.items():
             try:
-                plain = self.app.host.capture(s.pane_id, escapes=False)
+                sessions = h.list_sessions()
             except TmuxError:
-                plain = ""
-            lines = plain.rstrip("\n").split("\n")
-            out.append({
-                "name": s.name, "width": s.width, "height": s.height,
+                continue
+            for s in sessions:
+                try:
+                    plain = h.capture(s.pane_id, escapes=False)
+                except TmuxError:
+                    plain = ""
+                lines = plain.rstrip("\n").split("\n")
+                out.append(self._session_entry(hn, s, plain, lines))
+        return self.json(200, out)
+
+    @staticmethod
+    def _session_entry(hn, s, plain, lines):
+        return {
+                "host": hn, "name": s.name, "width": s.width, "height": s.height,
                 "created": s.created, "activity": s.activity, "command": s.command,
                 "state": classify(plain, s.pane_dead),
                 "preview": sanitize_screen("\n".join(lines[-8:])),
-            })
+        }
+
+    def list_hosts(self):
+        out = []
+        for hn, h in self.app.hosts.items():
+            try:
+                out.append({"name": hn, "reachable": True, "profiles": h.profiles()})
+            except TmuxError as exc:
+                out.append({"name": hn, "reachable": False, "profiles": {}, "error": str(exc)})
         return self.json(200, out)
 
-    def screen(self, name: str):
-        s = self.app.host.get(name)
+    def _host(self, hn: str):
+        h = self.app.hosts.get(hn)
+        if h is None:
+            raise HttpError(404, "host.not_found", f"No pane host {hn}", "GET /api/hosts lists the pane hosts.")
+        return h
+
+    def screen(self, hn: str, name: str):
+        h = self._host(hn)
+        s = h.get(name)
         if s is None:
             raise HttpError(404, "session.not_found", f"No session {name}")
         try:
-            content = self.app.host.capture(s.pane_id, escapes=True)
+            content = h.capture(s.pane_id, escapes=True)
         except TmuxError as exc:
             raise HttpError(503, "session.capture_failed", str(exc)) from None
         return self.json(200, {
-            "name": name, "width": s.width, "height": s.height,
+            "host": hn, "name": name, "width": s.width, "height": s.height,
             "state": classify(strip_ansi(content), s.pane_dead),
             "content": sanitize_screen(content),
         })
@@ -345,29 +370,35 @@ class Handler(BaseHTTPRequestHandler):
     def create_session(self, sess):
         body = self._body()
         name, profile = body.get("name", ""), body.get("profile", "")
+        hn = body.get("host")
+        if hn is None and len(self.app.hosts) == 1:
+            hn = next(iter(self.app.hosts))
+        if not isinstance(hn, str):
+            raise HttpError(400, "host.required", "host must name a pane host", "GET /api/hosts lists them.")
+        h = self._host(hn)
         if not isinstance(profile, str):
             raise HttpError(400, "session.profile_unknown", "profile must be a string")
         if not Tmux.valid_name(name):
             raise HttpError(400, "session.bad_name", "session name must match [a-z0-9][a-z0-9-]{0,39}")
         try:
-            self.app.host.create(name, profile)
+            h.create(name, profile)
         except UnknownProfile:
             raise HttpError(400, "session.profile_unknown", f"Unknown profile {profile!r}",
-                            "GET /api/profiles lists the profiles.") from None
+                            "GET /api/hosts lists the profiles of each pane host.") from None
         except HostLimit as exc:
             raise HttpError(409, "session.limit", str(exc), "End a session first.") from None
         except HostUnavailable as exc:
-            self.app.audit.write("session.create_unknown", user=sess.user, session=name, profile=profile,
+            self.app.audit.write("session.create_unknown", user=sess.user, host=hn, session=name, profile=profile,
                                  source=self.source, error=str(exc))
             raise HttpError(503, "host.unavailable", str(exc),
                             "The session may or may not have been created; reload the list.") from None
         except TmuxError as exc:
             raise HttpError(409, "session.create_failed", str(exc)) from None
-        self.app.audit.write("session.created", user=sess.user, session=name, profile=profile, source=self.source)
-        return self.json(201, {"name": name})
+        self.app.audit.write("session.created", user=sess.user, host=hn, session=name, profile=profile, source=self.source)
+        return self.json(201, {"host": hn, "name": name})
 
-    def _live_pane(self, name: str):
-        s = self.app.host.get(name)
+    def _live_pane(self, h, name: str):
+        s = h.get(name)
         if s is None:
             raise HttpError(404, "session.not_found", f"No session {name}")
         if s.pane_dead:
@@ -376,43 +407,45 @@ class Handler(BaseHTTPRequestHandler):
         return s
 
     @staticmethod
-    def _target(s) -> str:
-        # Bound to server, session and pane: a session recreated under the same name is another target,
-        # also when the tmux server was restarted in between and its ids start again.
-        return f"{s.name}/{s.server_pid}/{s.session_id}/{s.created}/{s.pane_id}"
+    def _target(hn: str, s) -> str:
+        # Bound to pane host, server, session and pane: a session recreated under the same name is another
+        # target, also when the tmux server was restarted in between and its ids start again.
+        return f"{hn}/{s.name}/{s.server_pid}/{s.session_id}/{s.created}/{s.pane_id}"
 
-    def prepare(self, sess, name: str):
+    def prepare(self, sess, hn: str, name: str):
         body = self._body()
-        s = self._live_pane(name)
+        h = self._host(hn)
+        s = self._live_pane(h, name)
         try:
             text, keys, secret, payload = normalize_input(body)
         except ValueError as exc:
             raise HttpError(400, "input.invalid", str(exc)) from None
-        ticket = self.app.auth.issue_ticket(sess, self._target(s), payload)
-        return self.json(200, {"ticket": ticket, "session": name, "pane": s.pane_id, "text": text,
+        ticket = self.app.auth.issue_ticket(sess, self._target(hn, s), payload)
+        return self.json(200, {"ticket": ticket, "host": hn, "session": name, "pane": s.pane_id, "text": text,
                                "keys": keys, "secret": secret, "expires_in": 120})
 
-    def confirm(self, sess, name: str):
+    def confirm(self, sess, hn: str, name: str):
         body = self._body()
         try:
             text, keys, secret, payload = normalize_input(body)
         except ValueError as exc:
             raise HttpError(400, "input.invalid", str(exc)) from None
-        s = self.app.host.get(name)
-        target = self._target(s) if s else f"{name}/-/-"
+        h = self._host(hn)
+        s = h.get(name)
+        target = self._target(hn, s) if s else f"{hn}/{name}/-/-"
         ticket = body.get("ticket", "")
         if not isinstance(ticket, str) or not self.app.auth.redeem_ticket(sess, ticket, target, payload):
-            self.app.audit.write("input.rejected", user=sess.user, session=name, source=self.source,
+            self.app.audit.write("input.rejected", user=sess.user, host=hn, session=name, source=self.source,
                                  reason="ticket")
             raise HttpError(403, "input.ticket",
                             "Approval ticket missing, used, expired, or for other input or another pane",
                             "Prepare the input again and confirm it.")
         if s.pane_dead:
-            self.app.audit.write("input.rejected", user=sess.user, session=name, source=self.source,
+            self.app.audit.write("input.rejected", user=sess.user, host=hn, session=name, source=self.source,
                                  reason="exited")
             raise HttpError(409, "session.exited", f"The process in {name} has ended")
-        before = self.app.host.capture(s.pane_id, escapes=False)
-        record = dict(user=sess.user, session=name, pane=s.pane_id, source=self.source, keys=keys,
+        before = h.capture(s.pane_id, escapes=False)
+        record = dict(user=sess.user, host=hn, session=name, pane=s.pane_id, source=self.source, keys=keys,
                       before_sha256=hashlib.sha256(before.encode()).hexdigest(), **text_record(text, secret))
         # Log the intent first: if the log cannot be written, nothing is sent.
         try:
@@ -422,16 +455,16 @@ class Handler(BaseHTTPRequestHandler):
                             "Nothing was sent. Fix the audit volume.") from None
         sent_keys = []
         try:
-            self.app.host.send_text(s.pane_id, text)
+            h.send_text(s.pane_id, text)
             for key in keys:
-                self.app.host.send_key(s.pane_id, key)
+                h.send_key(s.pane_id, key)
                 sent_keys.append(key)
         except (TmuxError, ValueError) as exc:
             self.app.audit.write("input.failed", **record, error=str(exc), keys_sent=sent_keys)
             raise HttpError(500, "input.failed", str(exc), "Part of the input may have reached the pane.") from None
         time.sleep(0.3)
         try:
-            after = self.app.host.capture(s.pane_id, escapes=False)
+            after = h.capture(s.pane_id, escapes=False)
         except TmuxError:
             after = ""
         self.app.audit.write("input.sent", **record, after_sha256=hashlib.sha256(after.encode()).hexdigest())
@@ -499,8 +532,9 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument("--port", type=int, default=int(env("FLEET_PORT", "18820")))
     serve.add_argument("--socket", default=env("FLEET_TMUX_SOCKET", "/run/fleet/tmux.sock"),
                        help="tmux socket when fleetd runs the sessions itself")
-    serve.add_argument("--pane-host", default=env("FLEET_PANE_HOST"),
-                       help="Unix socket of a separate pane host; then fleetd runs no tmux itself")
+    serve.add_argument("--pane-host", action="append",
+                       default=[p for p in env("FLEET_PANE_HOSTS", env("FLEET_PANE_HOST", "")).split(",") if p],
+                       help="NAME=SOCKET of a separate pane host (repeatable); then fleetd runs no tmux itself")
     serve.add_argument("--user", default=env("FLEET_USER", "admin"))
     serve.add_argument("--password-file", default=env("FLEET_PASSWORD_FILE", "/etc/fleet/password"))
     serve.add_argument("--audit", default=env("FLEET_AUDIT", "/var/lib/fleet/audit.jsonl"))
@@ -549,17 +583,17 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.pane_host:
         try:
-            pane_host = RemoteHost(args.pane_host)
+            hosts = parse_pane_hosts(args.pane_host)
         except ValueError as exc:
             print(f"fleet: --pane-host: {exc}", file=sys.stderr)
             return 2
-        where = f"pane host {args.pane_host}"
+        where = "pane hosts " + ", ".join(f"{n}={h.path}" for n, h in hosts.items())
     else:
         os.makedirs(os.path.dirname(args.socket), mode=0o700, exist_ok=True)
-        pane_host = LocalHost(Tmux(args.socket), work_dir=args.work_dir)
+        hosts = {"local": LocalHost(Tmux(args.socket), work_dir=args.work_dir)}
         where = f"tmux socket {args.socket}"
     app = App(
-        host=pane_host, auth=auth, audit=AuditLog(args.audit), static_dir=args.static,
+        hosts=hosts, auth=auth, audit=AuditLog(args.audit), static_dir=args.static,
         secure_cookie=args.secure_cookie,
         allowed_origins=frozenset(args.allowed_origin), allowed_hosts=frozenset(args.allowed_host),
     )
@@ -570,6 +604,21 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         pass
     return 0
+
+
+def parse_pane_hosts(specs: list[str]) -> dict:
+    """NAME=SOCKET entries; a bare SOCKET gets the name 'default'."""
+    hosts: dict = {}
+    for spec in specs:
+        name, sep, path = spec.partition("=")
+        if not sep:
+            name, path = "default", spec
+        if not Tmux.valid_name(name):
+            raise ValueError(f"pane host name {name!r} must match [a-z0-9][a-z0-9-]{{0,39}}")
+        if name in hosts:
+            raise ValueError(f"pane host {name} given twice")
+        hosts[name] = RemoteHost(path)
+    return hosts
 
 
 def run_pane_host(args) -> int:

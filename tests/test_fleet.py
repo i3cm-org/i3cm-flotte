@@ -164,7 +164,7 @@ class ServerTests(unittest.TestCase):
         cls.dir = tempfile.mkdtemp(prefix="fleet-test-")
         cls.tmux = Tmux(os.path.join(cls.dir, "tmux.sock"))
         cls.audit = AuditLog(os.path.join(cls.dir, "audit.jsonl"))
-        app = App(host=cls.make_host(), auth=Auth(user="admin", password_hash=hash_password(PASSWORD, iterations=1000)),
+        app = App(hosts={"local": cls.make_host()}, auth=Auth(user="admin", password_hash=hash_password(PASSWORD, iterations=1000)),
                   audit=cls.audit, static_dir=STATIC)
         cls.server = build_server(app, "127.0.0.1", 0)
         cls.port = cls.server.server_address[1]
@@ -272,34 +272,34 @@ class ServerTests(unittest.TestCase):
     def test_ticket_bound_to_pane_not_name(self):
         cookie, csrf = self.login()
         self.req("POST", "/api/sessions", {"name": "re", "profile": "clock"}, cookie=cookie, csrf=csrf)
-        status, prep, _ = self.req("POST", "/api/sessions/re/input/prepare", {"text": "x"}, cookie=cookie, csrf=csrf)
+        status, prep, _ = self.req("POST", "/api/hosts/local/sessions/re/input/prepare", {"text": "x"}, cookie=cookie, csrf=csrf)
         self.assertEqual(status, 200)
-        self.req("DELETE", "/api/sessions/re", cookie=cookie, csrf=csrf)
+        self.req("DELETE", "/api/hosts/local/sessions/re", cookie=cookie, csrf=csrf)
         self.req("POST", "/api/sessions", {"name": "re", "profile": "clock"}, cookie=cookie, csrf=csrf)
-        status, body, _ = self.req("POST", "/api/sessions/re/input/confirm", {"ticket": prep["ticket"], "text": "x"},
+        status, body, _ = self.req("POST", "/api/hosts/local/sessions/re/input/confirm", {"ticket": prep["ticket"], "text": "x"},
                                    cookie=cookie, csrf=csrf)
         self.assertEqual((status, body["error"]), (403, "input.ticket"))
-        self.req("DELETE", "/api/sessions/re", cookie=cookie, csrf=csrf)
+        self.req("DELETE", "/api/hosts/local/sessions/re", cookie=cookie, csrf=csrf)
 
     def test_secret_input_is_not_logged_in_clear(self):
         cookie, csrf = self.login()
         self.req("POST", "/api/sessions", {"name": "sec", "profile": "shell"}, cookie=cookie, csrf=csrf)
         body = {"text": "hunter2-token", "keys": [], "secret": True}
-        _, prep, _ = self.req("POST", "/api/sessions/sec/input/prepare", body, cookie=cookie, csrf=csrf)
-        status, _, _ = self.req("POST", "/api/sessions/sec/input/confirm", {**body, "ticket": prep["ticket"]},
+        _, prep, _ = self.req("POST", "/api/hosts/local/sessions/sec/input/prepare", body, cookie=cookie, csrf=csrf)
+        status, _, _ = self.req("POST", "/api/hosts/local/sessions/sec/input/confirm", {**body, "ticket": prep["ticket"]},
                                 cookie=cookie, csrf=csrf)
         self.assertEqual(status, 200)
         with open(self.audit.path, encoding="utf-8") as fh:
             self.assertNotIn("hunter2-token", fh.read())
         events = [r["event"] for r in self.audit.tail() if r.get("session") == "sec"]
         self.assertEqual(events[-2:], ["input.attempt", "input.sent"])
-        self.req("DELETE", "/api/sessions/sec", cookie=cookie, csrf=csrf)
+        self.req("DELETE", "/api/hosts/local/sessions/sec", cookie=cookie, csrf=csrf)
 
     def test_nothing_sent_when_audit_fails(self):
         cookie, csrf = self.login()
         self.req("POST", "/api/sessions", {"name": "nolog", "profile": "demo-agent"}, cookie=cookie, csrf=csrf)
         self.wait_for("nolog", "Do you trust")
-        _, prep, _ = self.req("POST", "/api/sessions/nolog/input/prepare", {"text": "y", "keys": ["Enter"]},
+        _, prep, _ = self.req("POST", "/api/hosts/local/sessions/nolog/input/prepare", {"text": "y", "keys": ["Enter"]},
                               cookie=cookie, csrf=csrf)
         orig = self.audit.write
 
@@ -310,7 +310,7 @@ class ServerTests(unittest.TestCase):
 
         self.audit.write = broken
         try:
-            status, body, _ = self.req("POST", "/api/sessions/nolog/input/confirm",
+            status, body, _ = self.req("POST", "/api/hosts/local/sessions/nolog/input/confirm",
                                        {"ticket": prep["ticket"], "text": "y", "keys": ["Enter"]},
                                        cookie=cookie, csrf=csrf)
         finally:
@@ -318,11 +318,11 @@ class ServerTests(unittest.TestCase):
         self.assertEqual((status, body["error"]), (503, "audit.unavailable"))
         time.sleep(0.3)
         self.assertNotIn("Trusted.", self.tmux.capture("nolog", escapes=False))
-        self.req("DELETE", "/api/sessions/nolog", cookie=cookie, csrf=csrf)
+        self.req("DELETE", "/api/hosts/local/sessions/nolog", cookie=cookie, csrf=csrf)
 
     def test_delete_and_logout_need_csrf(self):
         cookie, csrf = self.login()
-        status, body, _ = self.req("DELETE", "/api/sessions/none", cookie=cookie)
+        status, body, _ = self.req("DELETE", "/api/hosts/local/sessions/none", cookie=cookie)
         self.assertEqual((status, body["error"]), (403, "auth.csrf"))
         status, body, _ = self.req("POST", "/api/logout", cookie=cookie, csrf="wrong", body={})
         self.assertEqual((status, body["error"]), (403, "auth.csrf"))
@@ -370,35 +370,35 @@ class ServerTests(unittest.TestCase):
         demo = next(s for s in sessions if s["name"] == "demo")
         self.assertEqual(demo["state"], "trust_prompt")
 
-        status, screen, _ = self.req("GET", "/api/sessions/demo/screen", cookie=cookie)
+        status, screen, _ = self.req("GET", "/api/hosts/local/sessions/demo/screen", cookie=cookie)
         self.assertEqual(status, 200)
         self.assertEqual((screen["width"], screen["height"]), (120, 36))
 
         # Prepare alone writes nothing.
-        status, prep, _ = self.req("POST", "/api/sessions/demo/input/prepare", {"text": "y", "keys": ["Enter"]},
+        status, prep, _ = self.req("POST", "/api/hosts/local/sessions/demo/input/prepare", {"text": "y", "keys": ["Enter"]},
                                    cookie=cookie, csrf=csrf)
         self.assertEqual(status, 200)
         time.sleep(0.3)
         self.assertNotIn("Trusted.", self.tmux.capture("demo", escapes=False))
 
         # A ticket for other input is refused and consumed.
-        status, body, _ = self.req("POST", "/api/sessions/demo/input/confirm",
+        status, body, _ = self.req("POST", "/api/hosts/local/sessions/demo/input/confirm",
                                    {"ticket": prep["ticket"], "text": "n", "keys": ["Enter"]},
                                    cookie=cookie, csrf=csrf)
         self.assertEqual((status, body["error"]), (403, "input.ticket"))
-        status, _, _ = self.req("POST", "/api/sessions/demo/input/confirm",
+        status, _, _ = self.req("POST", "/api/hosts/local/sessions/demo/input/confirm",
                                 {"ticket": prep["ticket"], "text": "y", "keys": ["Enter"]},
                                 cookie=cookie, csrf=csrf)
         self.assertEqual(status, 403, "ticket was consumed by the failed attempt")
 
-        status, prep, _ = self.req("POST", "/api/sessions/demo/input/prepare", {"text": "y", "keys": ["Enter"]},
+        status, prep, _ = self.req("POST", "/api/hosts/local/sessions/demo/input/prepare", {"text": "y", "keys": ["Enter"]},
                                    cookie=cookie, csrf=csrf)
-        status, _, _ = self.req("POST", "/api/sessions/demo/input/confirm",
+        status, _, _ = self.req("POST", "/api/hosts/local/sessions/demo/input/confirm",
                                 {"ticket": prep["ticket"], "text": "y", "keys": ["Enter"]},
                                 cookie=cookie, csrf=csrf)
         self.assertEqual(status, 200)
         self.wait_for("demo", "Trusted.")
-        status, screen, _ = self.req("GET", "/api/sessions/demo/screen", cookie=cookie)
+        status, screen, _ = self.req("GET", "/api/hosts/local/sessions/demo/screen", cookie=cookie)
         self.assertEqual(screen["state"], "running")
 
         events = [r["event"] for r in self.audit.tail()]
@@ -407,7 +407,7 @@ class ServerTests(unittest.TestCase):
         sent = [r for r in self.audit.tail() if r["event"] == "input.sent" and r["session"] == "demo"][-1]
         self.assertEqual((sent["user"], sent["session"], sent["text"], sent["keys"]), ("admin", "demo", "y", ["Enter"]))
 
-        status, _, _ = self.req("DELETE", "/api/sessions/demo", cookie=cookie, csrf=csrf)
+        status, _, _ = self.req("DELETE", "/api/hosts/local/sessions/demo", cookie=cookie, csrf=csrf)
         self.assertEqual(status, 200)
         self.assertFalse(self.tmux.has_session("demo"))
 
@@ -418,10 +418,10 @@ class ServerTests(unittest.TestCase):
         end = time.time() + 5
         while time.time() < end and not any(s.pane_dead for s in self.tmux.list_sessions() if s.name == "short"):
             time.sleep(0.1)
-        status, body, _ = self.req("POST", "/api/sessions/short/input/prepare", {"text": "y"},
+        status, body, _ = self.req("POST", "/api/hosts/local/sessions/short/input/prepare", {"text": "y"},
                                    cookie=cookie, csrf=csrf)
         self.assertEqual((status, body["error"]), (409, "session.exited"))
-        self.req("DELETE", "/api/sessions/short", cookie=cookie, csrf=csrf)
+        self.req("DELETE", "/api/hosts/local/sessions/short", cookie=cookie, csrf=csrf)
 
     def test_uses_own_socket_and_config_only(self):
         # The default server of the account and ~/.tmux.conf must never be used.
@@ -484,11 +484,15 @@ class RemoteServerTests(ServerTests):
         cookie, csrf = self.login()
         broken = RemoteHost(os.path.join(self.dir, "missing.sock"))
         app = self.server.RequestHandlerClass.app
-        saved, app.host = app.host, broken
+        saved, app.hosts = app.hosts, {"local": broken}
         try:
             status, body, _ = self.req("GET", "/api/sessions", cookie=cookie)
+            self.assertEqual((status, body), (200, []))  # an unreachable host hides nothing else
+            status, hosts, _ = self.req("GET", "/api/hosts", cookie=cookie)
+            self.assertEqual(hosts[0]["reachable"], False)
+            status, body, _ = self.req("GET", "/api/hosts/local/sessions/x/screen", cookie=cookie)
         finally:
-            app.host = saved
+            app.hosts = saved
         self.assertEqual(status, 503)
         self.assertEqual(body["error"], "host.unavailable")
 
@@ -512,7 +516,7 @@ class RemoteServerTests(ServerTests):
             remote.kill("wide")
 
     def app_host(self):
-        return self.server.RequestHandlerClass.app.host
+        return self.server.RequestHandlerClass.app.hosts["local"]
 
 
 class PaneHostRecordTests(unittest.TestCase):
@@ -607,6 +611,112 @@ class HostileHostTests(unittest.TestCase):
         with self.assertRaises(HostUnavailable):
             self.serve(self.answer(b"[]" + b" " * 200), delay=0.05).list_sessions()
         self.assertLess(time.monotonic() - start, 4)
+
+
+@unittest.skipUnless(HAS_TMUX, "tmux not installed")
+class MultiHostTests(unittest.TestCase):
+    """Two pane hosts behind one web service: same session name on both."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp(prefix="fleet-multi-")
+        cls.tmuxes, cls.host_servers, hosts = {}, [], {}
+        for hn in ("alpha", "beta"):
+            t = Tmux(os.path.join(cls.dir, f"{hn}-tmux.sock"))
+            srv = HostServer(os.path.join(cls.dir, f"{hn}.sock"), LocalHost(t, work_dir=cls.dir))
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            cls.tmuxes[hn], hosts[hn] = t, RemoteHost(srv.path)
+            cls.host_servers.append(srv)
+        hosts["gone"] = RemoteHost(os.path.join(cls.dir, "gone.sock"))
+        cls.audit = AuditLog(os.path.join(cls.dir, "audit.jsonl"))
+        app = App(hosts=hosts, auth=Auth(user="admin", password_hash=hash_password(PASSWORD, iterations=1000)),
+                  audit=cls.audit, static_dir=STATIC)
+        cls.server = build_server(app, "127.0.0.1", 0)
+        cls.port = cls.server.server_address[1]
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        for srv in cls.host_servers:
+            srv.shutdown()
+            srv.server_close()
+        for t in cls.tmuxes.values():
+            t.kill_server()
+        shutil.rmtree(cls.dir, ignore_errors=True)
+
+    req = ServerTests.req
+    login = ServerTests.login
+
+    def wait_for(self, hn, name, needle, timeout=5.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            if needle in self.tmuxes[hn].capture(name, escapes=False):
+                return
+            time.sleep(0.1)
+        self.fail(f"{needle!r} not seen in {hn}/{name}")
+
+    def test_hosts_listed_with_state(self):
+        cookie, _ = self.login()
+        status, hosts, _ = self.req("GET", "/api/hosts", cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual([(h["name"], h["reachable"]) for h in hosts],
+                         [("alpha", True), ("beta", True), ("gone", False)])
+        self.assertIn("demo-agent", hosts[0]["profiles"])
+
+    def test_create_needs_host_when_several(self):
+        cookie, csrf = self.login()
+        status, body, _ = self.req("POST", "/api/sessions", {"name": "q", "profile": "clock"},
+                                   cookie=cookie, csrf=csrf)
+        self.assertEqual((status, body["error"]), (400, "host.required"))
+        status, body, _ = self.req("POST", "/api/sessions", {"host": "nope", "name": "q", "profile": "clock"},
+                                   cookie=cookie, csrf=csrf)
+        self.assertEqual((status, body["error"]), (404, "host.not_found"))
+        status, body, _ = self.req("GET", "/api/hosts/nope/sessions/q/screen", cookie=cookie)
+        self.assertEqual((status, body["error"]), (404, "host.not_found"))
+
+    def test_same_name_on_two_hosts(self):
+        cookie, csrf = self.login()
+        for hn in ("alpha", "beta"):
+            status, body, _ = self.req("POST", "/api/sessions", {"host": hn, "name": "twin", "profile": "demo-agent"},
+                                       cookie=cookie, csrf=csrf)
+            self.assertEqual((status, body), (201, {"host": hn, "name": "twin"}))
+            self.wait_for(hn, "twin", "Do you trust this folder?")
+        status, sessions, _ = self.req("GET", "/api/sessions", cookie=cookie)
+        self.assertEqual(sorted((s["host"], s["name"]) for s in sessions), [("alpha", "twin"), ("beta", "twin")])
+
+        body = {"text": "y", "keys": ["Enter"]}
+        _, prep, _ = self.req("POST", "/api/hosts/alpha/sessions/twin/input/prepare", body, cookie=cookie, csrf=csrf)
+        self.assertEqual(prep["host"], "alpha")
+        # A ticket for alpha/twin is no ticket for beta/twin.
+        status, _, _ = self.req("POST", "/api/hosts/beta/sessions/twin/input/confirm", {**body, "ticket": prep["ticket"]},
+                                cookie=cookie, csrf=csrf)
+        self.assertEqual(status, 403)
+        _, prep, _ = self.req("POST", "/api/hosts/alpha/sessions/twin/input/prepare", body, cookie=cookie, csrf=csrf)
+        status, _, _ = self.req("POST", "/api/hosts/alpha/sessions/twin/input/confirm",
+                                {**body, "ticket": prep["ticket"]}, cookie=cookie, csrf=csrf)
+        self.assertEqual(status, 200)
+        self.wait_for("alpha", "twin", "Trusted.")
+        self.assertNotIn("Trusted.", self.tmuxes["beta"].capture("twin", escapes=False))
+        sent = [r for r in self.audit.tail(50) if r["event"] == "input.sent"]
+        self.assertEqual((sent[-1]["host"], sent[-1]["session"]), ("alpha", "twin"))
+
+        for hn in ("alpha", "beta"):
+            status, _, _ = self.req("DELETE", f"/api/hosts/{hn}/sessions/twin", cookie=cookie, csrf=csrf)
+            self.assertEqual(status, 200)
+        killed = [r["host"] for r in self.audit.tail(50) if r["event"] == "session.killed"]
+        self.assertEqual(killed[-2:], ["alpha", "beta"])
+
+
+class PaneHostSpecTests(unittest.TestCase):
+    def test_parse(self):
+        from fleet.server import parse_pane_hosts
+        hosts = parse_pane_hosts(["a=/run/a.sock", "b=/run/b.sock"])
+        self.assertEqual({k: v.path for k, v in hosts.items()}, {"a": "/run/a.sock", "b": "/run/b.sock"})
+        self.assertEqual(list(parse_pane_hosts(["/run/x.sock"])), ["default"])
+        for bad in (["A=/x"], ["a=rel.sock"], ["a=/x", "a=/y"], ["bad name=/x"]):
+            with self.assertRaises(ValueError):
+                parse_pane_hosts(bad)
 
 
 if __name__ == "__main__":
