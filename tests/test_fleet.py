@@ -793,6 +793,14 @@ class GuardTests(unittest.TestCase):
 
 
 class PaneHostSpecTests(unittest.TestCase):
+    def test_old_variable_refused(self):
+        from unittest import mock
+        from fleet.server import main
+        env = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_")}
+        env["FLEET_PANE_HOST"] = "/run/fleet-host/host.sock"
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stderr"):
+            self.assertEqual(main(["serve"]), 2)
+
     def test_parse(self):
         from fleet.server import parse_pane_hosts
         hosts = parse_pane_hosts(["a=/run/a.sock", "b=/run/b.sock"])

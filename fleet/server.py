@@ -594,6 +594,14 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help()
         return 2
 
+    # Flags replace the environment instead of adding to it.
+    if args.pane_host is None:
+        args.pane_host = [p for p in env("FLEET_PANE_HOSTS", "").split(",") if p]
+    if not args.pane_host and env("FLEET_PANE_HOST"):
+        # The 0.2 variable: do not fall back to running the sessions in this process.
+        print("fleet: FLEET_PANE_HOST is no longer read by serve; set FLEET_PANE_HOSTS=NAME=SOCKET",
+              file=sys.stderr)
+        return 2
     if not args.pane_host and not os.path.isabs(args.socket):
         print("fleet: --socket must be an absolute path", file=sys.stderr)
         return 2
@@ -608,9 +616,6 @@ def main(argv: list[str] | None = None) -> int:
     except BadPasswordHash as exc:
         print(f"fleet: {args.password_file}: {exc}", file=sys.stderr)
         return 2
-    # Flags replace the environment instead of adding to it.
-    if args.pane_host is None:
-        args.pane_host = [p for p in env("FLEET_PANE_HOSTS", "").split(",") if p]
     if args.pane_host:
         try:
             hosts = parse_pane_hosts(args.pane_host)

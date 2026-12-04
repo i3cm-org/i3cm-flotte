@@ -1,8 +1,26 @@
 # fleetd HTTP API
 
-API of `fleetd` 0.2.1. The first part is the API of the web service; the web
+API of `fleetd` 0.3.0. The first part is the API of the web service; the web
 UI uses exactly these endpoints. The [last part](#pane-host-api) is the
 internal API between the web service and a separate pane host.
+
+## Changes from 0.2 to 0.3
+
+Version 0.3 serves several pane hosts and is not compatible with 0.2:
+
+| 0.2 | 0.3 |
+|---|---|
+| `GET /api/profiles` | Removed. `GET /api/hosts` lists each pane host with its profiles. |
+| `/api/sessions/{name}`, `…/screen`, `…/input/prepare`, `…/input/confirm` | `/api/hosts/{host}/sessions/{name}` with the same suffixes. |
+| `GET /api/sessions` returns an array | Returns `{"sessions": […], "hosts": {…}}`; every session has a `host` field. |
+| `POST /api/sessions` with `name`, `profile` | Also takes `host`; required when there is more than one pane host. The response includes `host`. |
+| — | New errors 400 `host.required` and 404 `host.not_found`. |
+| Audit records without pane host | Session and input records have a `host` field. |
+| `serve --pane-host SOCKET`, `FLEET_PANE_HOST` | `serve --pane-host NAME=SOCKET` (repeatable), `FLEET_PANE_HOSTS`. `serve` refuses to start (status 2) if only the old `FLEET_PANE_HOST` is set. |
+| `/api/sessions/{name}…` | `/api/hosts/{host}/sessions/{name}…`; the old paths give 404 `route.unknown`. |
+
+A deployment without separate pane hosts has one pane host named `local`; its
+sessions are under `/api/hosts/local/sessions/…`.
 
 ## Conventions
 
@@ -24,8 +42,9 @@ internal API between the web service and a separate pane host.
 - Every response carries the security headers listed in `security.md`,
   including `Cache-Control: no-store`.
 - `Authorization` headers are ignored; there are no API tokens.
-- `{name}` is a session name matching `[a-z0-9][a-z0-9-]{0,39}`. A path whose
-  name does not match is answered with `route.unknown`.
+- `{host}` is the name of a pane host and `{name}` a session name; both match
+  `[a-z0-9][a-z0-9-]{0,39}`. A path in which either does not match is
+  answered with `route.unknown`.
 
 ### Errors
 
@@ -49,7 +68,8 @@ Errors have a 4xx or 5xx status and this body:
 | 400 | `request.bad_json` | Body is not valid UTF-8 JSON or not a JSON object. |
 | 404 | `route.unknown` | No such endpoint (reported only after the auth checks). |
 | 404 | `static.not_found` | `GET` outside `/api/` for a file that does not exist. |
-| 503 | `host.unavailable` | The pane host (or tmux) could not be reached, timed out, or gave an unusable answer. Possible on every endpoint that needs sessions or profiles. `description` holds a short reason. |
+| 404 | `host.not_found` | No pane host of that name is configured. Possible on every endpoint that names a pane host. |
+| 503 | `host.unavailable` | The pane host (or tmux) could not be reached, timed out, or gave an unusable answer; or 4 calls to it are already in flight; or it failed within the last 15 seconds and is not asked again yet. Possible on every endpoint that names a pane host. `description` holds a short reason. |
 | 500 | `server.internal` | Unexpected error; details are in the service log. |
 
 On protected routes the order of checks is: Host, cookie, Origin, CSRF token,
@@ -67,13 +87,13 @@ When 64 connections are already open, a new connection gets
 | POST | `/api/login` | none (Origin checked) |
 | GET | `/api/me` | session |
 | POST | `/api/logout` | session + CSRF |
-| GET | `/api/profiles` | session |
+| GET | `/api/hosts` | session |
 | GET | `/api/sessions` | session |
 | POST | `/api/sessions` | session + CSRF |
-| GET | `/api/sessions/{name}/screen` | session |
-| POST | `/api/sessions/{name}/input/prepare` | session + CSRF |
-| POST | `/api/sessions/{name}/input/confirm` | session + CSRF |
-| DELETE | `/api/sessions/{name}` | session + CSRF |
+| GET | `/api/hosts/{host}/sessions/{name}/screen` | session |
+| POST | `/api/hosts/{host}/sessions/{name}/input/prepare` | session + CSRF |
+| POST | `/api/hosts/{host}/sessions/{name}/input/confirm` | session + CSRF |
+| DELETE | `/api/hosts/{host}/sessions/{name}` | session + CSRF |
 | GET | `/api/audit` | session |
 
 ## Service
@@ -83,7 +103,7 @@ When 64 connections are already open, a new connection gets
 Auth: none. Not subject to the Host allow-list.
 
 ```json
-{"ok": true, "version": "0.2.1"}
+{"ok": true, "version": "0.3.0"}
 ```
 
 ### GET / and static files
@@ -127,7 +147,7 @@ Auth: session. Returns the signed-in user and the CSRF token, so a reloaded
 page can continue to work.
 
 ```json
-{"user": "admin", "csrf": "<token>", "version": "0.2.1"}
+{"user": "admin", "csrf": "<token>", "version": "0.3.0"}
 ```
 
 Error: 401 `auth.required`.
@@ -143,90 +163,135 @@ open tickets and clears the cookie.
 
 Audit event: `logout`.
 
-## Profiles
+## Pane hosts
 
-### GET /api/profiles
+### GET /api/hosts
 
-Auth: session. Object from profile name to description, as reported by the
-pane host. Error: 503 `host.unavailable`.
-
-```json
-{
-  "shell": "Interactive bash without rc files",
-  "clock": "Prints the time every second",
-  "demo-agent": "Stand-in agent that asks a trust question"
-}
-```
-
-## Sessions
-
-### GET /api/sessions
-
-Auth: session. Array of the sessions on the pane host's tmux server, sorted
-by name. Each entry describes the active pane of the session's active window.
-Sessions whose names do not match the name pattern are left out, as are
-records from a separate pane host that are not well-formed.
+Auth: session. Array of the configured pane hosts, in configured order, each
+with its state and profiles. Pane hosts are asked in parallel; the answer
+comes after at most about 3 seconds.
 
 ```json
 [
   {
-    "name": "demo-1",
-    "width": 120,
-    "height": 36,
-    "created": 1767268800,
-    "activity": 1767268860,
-    "command": "python3",
-    "state": "trust_prompt",
-    "preview": "demo-agent 0.1 — a stand-in for an agent CLI\n\nDo you trust this folder? [y/N]"
+    "name": "alpha",
+    "state": "ok",
+    "reachable": true,
+    "profiles": {
+      "shell": "Interactive bash without rc files",
+      "clock": "Prints the time every second",
+      "demo-agent": "Stand-in agent that asks a trust question"
+    }
+  },
+  {
+    "name": "beta",
+    "state": "down",
+    "reachable": false,
+    "profiles": {},
+    "error": "pane host unreachable: Connection refused"
   }
 ]
 ```
 
 | Field | Meaning |
 |---|---|
+| `name` | Name of the pane host as configured. `local` in the one-process layout. |
+| `state` | `ok`: answered. `slow`: no answer within 3 seconds. `down`: the call failed. |
+| `reachable` | `true` exactly when `state` is `ok`. |
+| `profiles` | Object from profile name to description, as reported by that pane host; empty unless `state` is `ok`. |
+| `error` | Only when `state` is `down`: a short reason. |
+
+## Sessions
+
+A session is identified by its pane host and its name.
+
+### GET /api/sessions
+
+Auth: session. The sessions of all pane hosts that answered, and the state of
+every pane host.
+
+```json
+{
+  "sessions": [
+    {
+      "host": "alpha",
+      "name": "demo-1",
+      "width": 120,
+      "height": 36,
+      "created": 1767268800,
+      "activity": 1767268860,
+      "command": "python3",
+      "state": "trust_prompt",
+      "preview": "demo-agent 0.1 — a stand-in for an agent CLI\n\nDo you trust this folder? [y/N]"
+    }
+  ],
+  "hosts": {"alpha": "ok", "beta": "slow"}
+}
+```
+
+`hosts` maps every configured pane host to `ok`, `slow` or `down`, with the
+same meaning as in `GET /api/hosts`. `sessions` holds only sessions of pane
+hosts in state `ok`, in the configured order of the pane hosts and sorted by
+name within one. A missing session therefore means "ended" only if its pane
+host is `ok`. Pane hosts are asked in parallel; the answer comes after at
+most about 3 seconds.
+
+Each entry describes the active pane of the session's active window. Sessions
+whose names do not match the name pattern are left out, as are records from a
+separate pane host that are not well-formed. At most 16 sessions are taken
+from one pane host.
+
+| Field | Meaning |
+|---|---|
+| `host` | Name of the pane host. |
 | `width`, `height` | Pane size in cells. |
 | `created`, `activity` | Unix time in seconds, as reported by tmux for the session. |
 | `command` | Current command of the pane, as reported by tmux. From a separate pane host: cut to 64 characters, control characters replaced. |
 | `state` | `running`, `trust_prompt`, `auth_prompt` or `exited`. A hint derived from the last three non-empty lines of the visible text. |
-| `preview` | Last 8 lines of the visible screen as plain text without control characters; empty if the capture failed. |
+| `preview` | Last 8 lines of the visible screen as plain text without control characters other than newline and tab, each cut to 300 characters; empty if the capture failed. |
 
 ### POST /api/sessions
 
-Auth: session + CSRF. Starts a session from a profile.
+Auth: session + CSRF. Starts a session from a profile on a pane host.
 
 Request:
 
 ```json
-{"name": "demo-1", "profile": "demo-agent"}
+{"host": "alpha", "name": "demo-1", "profile": "demo-agent"}
 ```
+
+`host` may be left out when exactly one pane host is configured.
 
 Response 201:
 
 ```json
-{"name": "demo-1"}
+{"host": "alpha", "name": "demo-1"}
 ```
 
 Errors:
 
 | Status | `error` | When |
 |---|---|---|
+| 400 | `host.required` | `host` is missing although several pane hosts are configured, or it is not a string. |
+| 404 | `host.not_found` | No pane host of that name. |
 | 400 | `session.profile_unknown` | `profile` is not a string, or the pane host does not know it. |
 | 400 | `session.bad_name` | `name` does not match `[a-z0-9][a-z0-9-]{0,39}`. |
 | 409 | `session.limit` | The pane host already runs 8 sessions. |
-| 409 | `session.create_failed` | A session with that name exists, the pane host refused an argument, or tmux reported an error (in `description`). |
-| 503 | `host.unavailable` | The pane host did not answer usably. The session may or may not have been created. Audit event `session.create_unknown`. |
+| 409 | `session.create_failed` | A session with that name exists on that pane host, the pane host refused an argument, or tmux reported an error (in `description`). |
+| 503 | `host.unavailable` | The pane host did not answer usably; the session may or may not have been created, and the audit event is `session.create_unknown`. Or the call was not made because the pane host is busy or cooling down. |
 
 The profile and the session limit are checked by the pane host.
 
 Audit event on success: `session.created`.
 
-### GET /api/sessions/{name}/screen
+### GET /api/hosts/{host}/sessions/{name}/screen
 
 Auth: session. The visible screen of the session's active pane, without
 scrollback.
 
 ```json
 {
+  "host": "alpha",
   "name": "demo-1",
   "width": 120,
   "height": 36,
@@ -244,11 +309,12 @@ Errors:
 
 | Status | `error` | When |
 |---|---|---|
-| 404 | `session.not_found` | No such session. |
+| 404 | `host.not_found` | No pane host of that name. |
+| 404 | `session.not_found` | No such session on that pane host. |
 | 503 | `host.unavailable` | The session list could not be read. |
 | 503 | `session.capture_failed` | The pane could not be captured (in `description`). |
 
-### DELETE /api/sessions/{name}
+### DELETE /api/hosts/{host}/sessions/{name}
 
 Auth: session + CSRF. Ends the session and kills its process.
 
@@ -260,7 +326,8 @@ Errors:
 
 | Status | `error` | When |
 |---|---|---|
-| 404 | `session.not_found` | No such session. |
+| 404 | `host.not_found` | No pane host of that name. |
+| 404 | `session.not_found` | No such session on that pane host. |
 | 404 | `route.unknown` | Any longer path. |
 | 500 | `session.kill_failed` | tmux reported an error (in `description`). |
 | 503 | `host.unavailable` | The pane host did not answer usably. If that happened while ending the session, it may or may not have ended, and the audit event is `session.kill_unknown`. |
@@ -282,7 +349,7 @@ Both calls take the same input fields:
 
 At least one of `text` and `keys` must be non-empty.
 
-### POST /api/sessions/{name}/input/prepare
+### POST /api/hosts/{host}/sessions/{name}/input/prepare
 
 Auth: session + CSRF. Validates the input and issues an approval ticket. Sends
 nothing to the pane and writes no audit record.
@@ -296,22 +363,24 @@ Request:
 Response 200:
 
 ```json
-{"ticket": "<ticket>", "session": "demo-1", "pane": "%0", "text": "y", "keys": ["Enter"], "secret": false, "expires_in": 120}
+{"ticket": "<ticket>", "host": "alpha", "session": "demo-1", "pane": "%0", "text": "y", "keys": ["Enter"], "secret": false, "expires_in": 120}
 ```
 
-`pane` is the tmux pane id the ticket is bound to. `text` is returned in clear
+`host` and `pane` are the pane host and the tmux pane id the ticket is bound
+to. `text` is returned in clear
 also when `secret` is true.
 
 Errors:
 
 | Status | `error` | When |
 |---|---|---|
-| 404 | `session.not_found` | No such session. |
+| 404 | `host.not_found` | No pane host of that name. |
+| 404 | `session.not_found` | No such session on that pane host. |
 | 409 | `session.exited` | The process in the pane has ended. |
 | 400 | `input.invalid` | Input breaks a rule above; `description` says which. |
 | 503 | `host.unavailable` | The session list could not be read. |
 
-### POST /api/sessions/{name}/input/confirm
+### POST /api/hosts/{host}/sessions/{name}/input/confirm
 
 Auth: session + CSRF. Redeems the ticket and sends the input.
 
@@ -332,7 +401,8 @@ Errors:
 | Status | `error` | Sent to the pane | When |
 |---|---|---|---|
 | 400 | `input.invalid` | nothing | Input breaks a rule above. The ticket is not consumed. |
-| 403 | `input.ticket` | nothing | Ticket missing, unknown, already presented, expired, issued to another browser session, or issued for other input or another pane. Also when the session no longer exists or was recreated under the same name. Audit event `input.rejected`, reason `ticket`. |
+| 404 | `host.not_found` | nothing | No pane host of that name. The ticket is not consumed. |
+| 403 | `input.ticket` | nothing | Ticket missing, unknown, already presented, expired, issued to another browser session, or issued for other input, another pane or another pane host. Also when the session no longer exists or was recreated under the same name. Audit event `input.rejected`, reason `ticket`. |
 | 409 | `session.exited` | nothing | The process in the pane has ended since `prepare`. Audit event `input.rejected`, reason `exited`. |
 | 503 | `host.unavailable` | nothing | The session list could not be read (ticket not consumed), or the screen could not be captured before sending (ticket consumed). |
 | 503 | `audit.unavailable` | nothing | The audit log could not be written. |
@@ -379,6 +449,8 @@ can cross the boundary between the two; it is not a stable interface.
   environment.
 - `{pane}` is a tmux pane id (`%` followed by 1–9 digits), percent-encoded in
   the path (`%250` for `%0`).
+- A pane host does not know its own name; names are given by the web service's
+  configuration.
 - For every call that is not a `GET`, the pane host prints one JSON line
   `{"ts": …, "method": …, "path": …, "status": …}` to standard output; the
   path is cut to 120 characters. The line does not say who called.
@@ -424,7 +496,9 @@ the endpoint's own error (`session.create_failed`, `session.kill_failed`,
 answer within 12 seconds, an answer above the size limit or one that is not
 JSON — becomes `host.unavailable` for the session list, create, kill and the
 capture before sending; while reading a screen it becomes 503
-`session.capture_failed`, while sending it becomes 500 `input.failed`.
+`session.capture_failed`, while sending it becomes 500 `input.failed`. In the
+two list endpoints (`GET /api/hosts`, `GET /api/sessions`) a failing pane host
+is not an error of the request; it shows as `down` or `slow`.
 
 ## Known rough edges
 
