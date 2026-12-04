@@ -23,7 +23,7 @@ from . import __version__
 from .audit import AuditLog
 from .auth import Auth, BadPasswordHash, hash_password
 from .state import classify, sanitize_screen, strip_ansi
-from .panehost import HostLimit, HostServer, LocalHost, RemoteHost, UnknownProfile
+from .panehost import HostLimit, HostServer, HostUnavailable, LocalHost, RemoteHost, UnknownProfile
 from .tmux import ALLOWED_KEYS, Tmux, TmuxError, check_text
 
 MAX_BODY = 64 * 1024
@@ -281,6 +281,11 @@ class Handler(BaseHTTPRequestHandler):
             raise HttpError(404, "session.not_found", f"No session {name}")
         try:
             self.app.host.kill(name)
+        except HostUnavailable as exc:
+            self.app.audit.write("session.kill_unknown", user=sess.user, session=name, source=self.source,
+                                 error=str(exc))
+            raise HttpError(503, "host.unavailable", str(exc),
+                            "The session may or may not have ended; reload the list.") from None
         except TmuxError as exc:
             raise HttpError(500, "session.kill_failed", str(exc)) from None
         self.app.audit.write("session.killed", user=sess.user, session=name, source=self.source)
@@ -351,6 +356,11 @@ class Handler(BaseHTTPRequestHandler):
                             "GET /api/profiles lists the profiles.") from None
         except HostLimit as exc:
             raise HttpError(409, "session.limit", str(exc), "End a session first.") from None
+        except HostUnavailable as exc:
+            self.app.audit.write("session.create_unknown", user=sess.user, session=name, profile=profile,
+                                 source=self.source, error=str(exc))
+            raise HttpError(503, "host.unavailable", str(exc),
+                            "The session may or may not have been created; reload the list.") from None
         except TmuxError as exc:
             raise HttpError(409, "session.create_failed", str(exc)) from None
         self.app.audit.write("session.created", user=sess.user, session=name, profile=profile, source=self.source)
@@ -461,7 +471,11 @@ class Server(ThreadingHTTPServer):
                 pass
             self.shutdown_request(request)
             return
-        super().process_request(request, client_address)
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()  # the thread did not start
+            raise
 
     def process_request_thread(self, request, client_address):
         try:

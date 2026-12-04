@@ -20,7 +20,8 @@ from fleet.audit import AuditLog  # noqa: E402
 from fleet.auth import Auth, BadPasswordHash, hash_password, verify_password  # noqa: E402
 from fleet.server import App, build_server, normalize_input  # noqa: E402
 from fleet.state import classify, sanitize_screen, strip_ansi  # noqa: E402
-from fleet.panehost import HostServer, LocalHost, RemoteHost, _session_from  # noqa: E402
+from fleet.panehost import (HostLimit, HostRejected, HostServer, HostUnavailable, LocalHost,  # noqa: E402
+                            RemoteHost, UnknownProfile, _session_from)
 from fleet.tmux import Tmux  # noqa: E402
 
 HAS_TMUX = shutil.which("tmux") is not None
@@ -448,9 +449,6 @@ class ServerTests(unittest.TestCase):
             self.assertFalse([k for k in env if k.startswith("TMUX")])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 @unittest.skipUnless(HAS_TMUX, "tmux not installed")
 class RemoteServerTests(ServerTests):
@@ -468,17 +466,17 @@ class RemoteServerTests(ServerTests):
 
     def test_pane_host_checks_again(self):
         remote = self.app_host()
-        with self.assertRaises(ValueError):
+        with self.assertRaises(HostRejected):
             remote._call("POST", "/v1/sessions", {"name": "x", "profile": ["/bin/sh"]})
-        with self.assertRaises(ValueError):
+        with self.assertRaises(HostRejected):
             remote._call("POST", "/v1/sessions", {"name": "Bad Name", "profile": "shell"})
-        with self.assertRaises(Exception):
+        with self.assertRaises(UnknownProfile):
             remote._call("POST", "/v1/sessions", {"name": "x", "profile": "nope", "argv": ["/bin/sh"]})
-        with self.assertRaises(ValueError):
-            remote._call("POST", "/v1/panes/%1/key", {"key": "C-z"})
-        with self.assertRaises(ValueError):
-            remote._call("POST", "/v1/panes/%1/text", {"text": "a\x1b[31m"})
-        with self.assertRaises(ValueError):
+        with self.assertRaises(HostRejected):
+            remote._call("POST", "/v1/panes/%251/key", {"key": "C-z"})
+        with self.assertRaises(HostRejected):
+            remote._call("POST", "/v1/panes/%251/text", {"text": "a\x1b[31m"})
+        with self.assertRaises(HostRejected):
             remote._call("GET", "/v1/panes/1/capture")
         self.assertIsNone(self.tmux.get("x"))
 
@@ -494,6 +492,25 @@ class RemoteServerTests(ServerTests):
         self.assertEqual(status, 503)
         self.assertEqual(body["error"], "host.unavailable")
 
+    def test_session_limit_over_socket(self):
+        remote = self.app_host()
+        local = self.host_server.RequestHandlerClass.host
+        saved, local.max_sessions = local.max_sessions, len(self.tmux.list_sessions())
+        try:
+            with self.assertRaises(HostLimit):
+                remote.create("over", "clock")
+        finally:
+            local.max_sessions = saved
+        self.assertIsNone(self.tmux.get("over"))
+
+    def test_long_non_ascii_input(self):
+        remote = self.app_host()
+        remote.create("wide", "clock")
+        try:
+            remote.send_text(remote.get("wide").pane_id, "ä" * 4096)
+        finally:
+            remote.kill("wide")
+
     def app_host(self):
         return self.server.RequestHandlerClass.app.host
 
@@ -507,3 +524,90 @@ class PaneHostRecordTests(unittest.TestCase):
         self.assertIsNone(_session_from({**good, "pane_id": "%3;kill-server"}))
         self.assertIsNone(_session_from({**good, "width": "wide"}))
         self.assertIsNone(_session_from({k: v for k, v in good.items() if k != "pane_id"}))
+
+
+class HostileHostTests(unittest.TestCase):
+    """The pane host shares its uid with the session programs and may be replaced
+    by one of them. Whatever it answers, the client must fail cleanly."""
+
+    def serve(self, payload: bytes, delay: float = 0.0):
+        import socket as _socket
+        d = tempfile.mkdtemp(prefix="fleet-hostile-")
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "host.sock")
+        srv = _socket.socket(_socket.AF_UNIX)
+        srv.bind(path)
+        srv.listen(4)
+        self.addCleanup(srv.close)
+
+        def run():
+            while True:
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    return
+                try:
+                    conn.recv(65536)
+                    if delay:
+                        for b in payload:
+                            conn.sendall(bytes([b]))
+                            time.sleep(delay)
+                    else:
+                        conn.sendall(payload)
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+        threading.Thread(target=run, daemon=True).start()
+        return RemoteHost(path, timeout=1.0, deadline=1.5)
+
+    def answer(self, body: bytes, status: str = "200 OK") -> bytes:
+        return (f"HTTP/1.0 {status}\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n\r\n").encode() + body
+
+    def test_garbage_status_line(self):
+        with self.assertRaises(HostUnavailable):
+            self.serve(b"NOT HTTP AT ALL\r\n\r\n").list_sessions()
+
+    def test_not_json(self):
+        with self.assertRaises(HostUnavailable):
+            self.serve(self.answer(b"<html>")).list_sessions()
+
+    def test_deep_json(self):
+        with self.assertRaises(HostUnavailable):
+            self.serve(self.answer(b"[" * 100000 + b"]" * 100000)).list_sessions()
+
+    def test_too_large(self):
+        with self.assertRaises(HostUnavailable):
+            self.serve(self.answer(b'"' + b"x" * (70 * 1024) + b'"')).list_sessions()
+
+    def test_infinity_and_bad_ids_dropped(self):
+        rec = {"name": "a", "session_id": "$1", "pane_id": "%3", "server_pid": "9", "width": 80,
+               "height": 24, "created": 1, "activity": 2, "pane_dead": False, "command": "sh"}
+        body = json.dumps([rec, {**rec, "name": "b", "server_pid": "9" * 5000}]).replace(
+            "]", ', {"name": "c", "session_id": "$2", "pane_id": "%4", "server_pid": "9", "width": Infinity, '
+                 '"height": 24, "created": 1, "activity": 2, "pane_dead": false, "command": "sh"}]')
+        self.assertEqual([s.name for s in self.serve(self.answer(body.encode())).list_sessions()], ["a"])
+
+    def test_long_error_description_is_cut(self):
+        body = json.dumps({"error": "tmux", "description": "\x1b[31m" + "y" * 100000}).encode()
+        host = self.serve(self.answer(body, "502 Bad Gateway"))
+        with self.assertRaises(Exception) as ctx:
+            host.kill("a")
+        self.assertLessEqual(len(str(ctx.exception)), 200)
+        self.assertNotIn("\x1b", str(ctx.exception))
+
+    def test_invalid_on_read_is_not_value_error(self):
+        body = json.dumps({"error": "invalid", "description": "no"}).encode()
+        with self.assertRaises(HostRejected):
+            self.serve(self.answer(body, "400 Bad Request")).list_sessions()
+
+    def test_trickle_hits_deadline(self):
+        start = time.monotonic()
+        with self.assertRaises(HostUnavailable):
+            self.serve(self.answer(b"[]" + b" " * 200), delay=0.05).list_sessions()
+        self.assertLess(time.monotonic() - start, 4)
+
+
+if __name__ == "__main__":
+    unittest.main()

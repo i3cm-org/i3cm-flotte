@@ -25,16 +25,26 @@ import socket
 import socketserver
 import sys
 import threading
+import time
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from .tmux import ALLOWED_KEYS, NAME_RE, Session, Tmux, TmuxError, check_text
 
 MAX_SESSIONS = 8
-MAX_BODY = 16 * 1024
-MAX_RESPONSE = 4 * 1024 * 1024
+MAX_BODY = 64 * 1024
+MAX_CAPTURE_RESPONSE = 512 * 1024
+MAX_LIST_RESPONSE = 64 * 1024
+MAX_LIST_ENTRIES = 64
+MAX_CONNECTIONS = 16
+TMUX_TIMEOUT = 3.0            # per tmux call in the pane host; create makes three
+CALL_DEADLINE = 12.0          # whole exchange as seen by the client, above the host's worst case
+MAX_DESC = 200
 PANE_RE = re.compile(r"%[0-9]{1,9}")
+SESSION_ID_RE = re.compile(r"\$[0-9]{1,9}")
+PID_RE = re.compile(r"[0-9]{1,9}")
+UNSAFE_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
 
 DEFAULT_PROFILES = {
     "shell": {"argv": ["/bin/bash", "--norc", "--noprofile", "-i"],
@@ -54,6 +64,20 @@ class UnknownProfile(TmuxError):
     pass
 
 
+class HostUnavailable(TmuxError):
+    """The pane host cannot be reached, timed out, or answered something unusable.
+    The outcome of a changing call is then unknown."""
+
+
+class HostRejected(TmuxError):
+    """The pane host refused an argument."""
+
+
+def clean_desc(text) -> str:
+    """Text from the pane host ends up in responses and the audit log: short and printable."""
+    return UNSAFE_CHARS_RE.sub("?", str(text))[:MAX_DESC]
+
+
 def _pane(pane_id) -> str:
     if not (isinstance(pane_id, str) and PANE_RE.fullmatch(pane_id)):
         raise ValueError("bad pane id")
@@ -68,6 +92,7 @@ class LocalHost:
         self.work_dir = work_dir
         self.max_sessions = max_sessions
         self._create_lock = threading.Lock()
+        tmux.timeout = min(tmux.timeout, TMUX_TIMEOUT)
 
     def profiles(self) -> dict[str, str]:
         return {k: v["description"] for k, v in self._profiles.items()}
@@ -123,6 +148,13 @@ class _HostHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def send_response(self, code, message=None):
+        # The web service audits; this is the pane host's own trace of changing calls.
+        if self.command != "GET":
+            print(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                              "method": self.command, "path": self.path[:120], "status": code}), flush=True)
+        super().send_response(code, message)
+
     def _body(self) -> dict:
         raw_len = self.headers.get("Content-Length", "0")
         if not raw_len.isdigit() or int(raw_len) > MAX_BODY:
@@ -150,7 +182,7 @@ class _HostHandler(BaseHTTPRequestHandler):
 
     def _route(self, method: str):
         url = urlsplit(self.path)
-        parts = [p for p in url.path.split("/") if p]
+        parts = [unquote(p) for p in url.path.split("/") if p]
         h = self.host
         if parts[:1] != ["v1"]:
             raise LookupError("no such endpoint")
@@ -204,7 +236,8 @@ class _HostHandler(BaseHTTPRequestHandler):
 class HostServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
 
-    def __init__(self, path: str, host: LocalHost, mode: int = 0o660):
+    def __init__(self, path: str, host: LocalHost, mode: int = 0o660, max_connections: int = MAX_CONNECTIONS):
+        self._slots = threading.BoundedSemaphore(max_connections)
         handler = type("BoundHostHandler", (_HostHandler,), {"host": host})
         if os.path.exists(path) or os.path.islink(path):
             os.unlink(path)
@@ -216,8 +249,28 @@ class HostServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         os.chmod(path, mode)
         self.path = path
 
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
 
 # ---- client ---------------------------------------------------------------
+
+def _q(pane_id: str) -> str:
+    return quote(_pane(pane_id), safe="")
+
 
 class _UnixConnection(http.client.HTTPConnection):
     def __init__(self, path: str, timeout: float):
@@ -242,9 +295,13 @@ def _session_from(d) -> Session | None:
             name=d["name"], session_id=str(d["session_id"]), pane_id=d["pane_id"],
             server_pid=str(d["server_pid"]), width=int(d["width"]), height=int(d["height"]),
             created=int(d["created"]), activity=int(d["activity"]), pane_dead=bool(d["pane_dead"]),
-            command=str(d["command"])[:64],
+            command=clean_desc(d["command"])[:64],
         )
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    if not (SESSION_ID_RE.fullmatch(s.session_id) and PID_RE.fullmatch(s.server_pid)):
+        return None
+    if not (0 < s.width <= 1000 and 0 < s.height <= 1000 and 0 <= s.created < 2**40 and 0 <= s.activity < 2**40):
         return None
     if not (isinstance(s.name, str) and NAME_RE.fullmatch(s.name)):
         return None
@@ -253,56 +310,79 @@ def _session_from(d) -> Session | None:
     return s
 
 
-class RemoteHost:
-    """Client for a pane host listening on a Unix socket."""
+def _shutdown(sock) -> None:
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
 
-    def __init__(self, path: str, timeout: float = 8.0):
+
+class RemoteHost:
+    """Client for a pane host listening on a Unix socket.
+
+    Everything the pane host says is treated as untrusted: the programs in its
+    sessions share its uid and could have replaced it."""
+
+    def __init__(self, path: str, timeout: float = 5.0, deadline: float = CALL_DEADLINE):
         if not os.path.isabs(path):
             raise ValueError("pane host socket must be an absolute path")
         self.path = path
         self.timeout = timeout
+        self.deadline = deadline
 
-    def _call(self, method: str, path: str, body: dict | None = None):
+    def _call(self, method: str, path: str, body: dict | None = None, limit: int = MAX_LIST_RESPONSE):
         conn = _UnixConnection(self.path, self.timeout)
+        watchdog = None
         try:
-            data = json.dumps(body).encode() if body is not None else None
+            conn.connect()
+            # One deadline for the whole exchange: a host that trickles bytes cannot hold a thread.
+            watchdog = threading.Timer(self.deadline, _shutdown, (conn.sock,))
+            watchdog.daemon = True
+            watchdog.start()
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
             headers = {"Content-Type": "application/json"} if data is not None else {}
             conn.request(method, path, body=data, headers=headers)
             res = conn.getresponse()
-            raw = res.read(MAX_RESPONSE + 1)
-        except OSError as exc:
-            raise TmuxError(f"pane host unreachable: {exc.strerror or exc}") from None
+            raw = res.read(limit + 1)
+        except (OSError, http.client.HTTPException) as exc:
+            reason = getattr(exc, "strerror", None) or type(exc).__name__
+            raise HostUnavailable(f"pane host unreachable: {clean_desc(reason)}") from None
         finally:
+            if watchdog:
+                watchdog.cancel()
             conn.close()
-        if len(raw) > MAX_RESPONSE:
-            raise TmuxError("pane host response too large")
+        if len(raw) > limit:
+            raise HostUnavailable("pane host response too large")
         try:
             out = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
-            raise TmuxError("pane host sent no JSON") from None
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            raise HostUnavailable("pane host sent no JSON") from None
         if res.status == 200:
             return out
-        desc = str(out.get("description", "")) if isinstance(out, dict) else ""
+        desc = clean_desc(out.get("description", "")) if isinstance(out, dict) else ""
         err = out.get("error") if isinstance(out, dict) else None
         if err == "limit":
             raise HostLimit(desc)
         if err == "profile":
             raise UnknownProfile(desc)
         if err == "invalid":
-            raise ValueError(desc)
-        raise TmuxError(desc or f"pane host answered {res.status}")
+            raise HostRejected(desc)
+        if err in ("tmux", "not_found"):
+            raise TmuxError(desc or "pane host: tmux failed")
+        raise HostUnavailable(desc or "pane host failed")
 
     def profiles(self) -> dict[str, str]:
         out = self._call("GET", "/v1/profiles")
         if not isinstance(out, dict):
-            raise TmuxError("bad profile list")
-        return {k: str(v) for k, v in out.items() if isinstance(k, str) and NAME_RE.fullmatch(k)}
+            raise HostUnavailable("bad profile list")
+        return {k: clean_desc(v) for k, v in list(out.items())[:32] if isinstance(k, str) and NAME_RE.fullmatch(k)}
 
     def list_sessions(self) -> list[Session]:
         out = self._call("GET", "/v1/sessions")
         if not isinstance(out, list):
-            raise TmuxError("bad session list")
-        return [s for s in (_session_from(d) for d in out if isinstance(d, dict)) if s is not None]
+            raise HostUnavailable("bad session list")
+        return [s for s in (_session_from(d) for d in out[:MAX_LIST_ENTRIES] if isinstance(d, dict))
+                if s is not None]
 
     def get(self, name: str) -> Session | None:
         return next((s for s in self.list_sessions() if s.name == name), None)
@@ -314,16 +394,17 @@ class RemoteHost:
         self._call("DELETE", f"/v1/sessions/{Tmux.check_name(name)}")
 
     def capture(self, pane_id: str, escapes: bool = True) -> str:
-        out = self._call("GET", f"/v1/panes/{_pane(pane_id)}/capture?escapes={1 if escapes else 0}")
+        out = self._call("GET", f"/v1/panes/{_q(pane_id)}/capture?escapes={1 if escapes else 0}",
+                         limit=MAX_CAPTURE_RESPONSE)
         content = out.get("content") if isinstance(out, dict) else None
         if not isinstance(content, str):
-            raise TmuxError("bad capture")
+            raise HostUnavailable("bad capture")
         return content
 
     def send_text(self, pane_id: str, text: str) -> None:
-        self._call("POST", f"/v1/panes/{_pane(pane_id)}/text", {"text": check_text(text)})
+        self._call("POST", f"/v1/panes/{_q(pane_id)}/text", {"text": check_text(text)})
 
     def send_key(self, pane_id: str, key: str) -> None:
         if key not in ALLOWED_KEYS:
             raise ValueError(f"key {key!r} not allowed")
-        self._call("POST", f"/v1/panes/{_pane(pane_id)}/key", {"key": key})
+        self._call("POST", f"/v1/panes/{_q(pane_id)}/key", {"key": key})
