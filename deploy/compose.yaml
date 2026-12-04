@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0
+# Example deployment. Set FLEET_IMAGE and FLEET_BIND in .env next to this file;
+# put the password hash (fleetd hash-password) into ./secrets/fleet_password.
+name: fleet
+services:
+  fleetd:
+    image: ${FLEET_IMAGE:?image reference}
+    restart: unless-stopped
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 256
+    environment:
+      FLEET_USER: ${FLEET_USER:-admin}
+      FLEET_ALLOWED_ORIGINS: ${FLEET_ALLOWED_ORIGINS:-}
+    ports:
+      - "${FLEET_BIND:?host:port to bind, LAN or 127.0.0.1 only}:8080"
+    # The image runs as uid 10010; tmpfs mounts must belong to it.
+    tmpfs:
+      - /run/fleet:size=8m,mode=0700,uid=10010,gid=10010
+      - /home/fleet/work:size=64m,mode=0700,uid=10010,gid=10010
+      - /tmp:size=16m,mode=1777
+    volumes:
+      - audit:/var/lib/fleet
+    secrets: [fleet_password]
+secrets:
+  fleet_password:
+    file: ./secrets/fleet_password
+volumes:
+  audit:

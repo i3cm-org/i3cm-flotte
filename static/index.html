@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fleet</title>
+  <link rel="stylesheet" href="vendor/xterm/xterm.css">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <header>
+    <h1>Fleet</h1>
+    <span id="who"></span>
+    <button id="logout" hidden>Sign out</button>
+  </header>
+
+  <section id="login" hidden>
+    <form id="login-form">
+      <h2>Sign in</h2>
+      <label>User <input name="user" autocomplete="username" required></label>
+      <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+      <button type="submit">Sign in</button>
+      <p id="login-msg" class="msg"></p>
+    </form>
+  </section>
+
+  <main id="app" hidden>
+    <aside>
+      <h2>Sessions</h2>
+      <ul id="sessions"></ul>
+      <form id="create-form">
+        <h3>New test session</h3>
+        <label>Name <input name="name" pattern="[a-z0-9][a-z0-9\-]{0,39}" required placeholder="demo-1"></label>
+        <label>Profile <select name="profile" id="profiles"></select></label>
+        <button type="submit">Start</button>
+        <p id="create-msg" class="msg"></p>
+      </form>
+    </aside>
+
+    <section id="detail">
+      <div class="detail-head">
+        <h2 id="detail-name">No session selected</h2>
+        <span id="detail-state" class="badge"></span>
+        <button id="kill" hidden>End session</button>
+      </div>
+      <p class="note">Read-only view. Typing into the terminal does nothing; input goes through the form below and needs your confirmation.</p>
+      <div id="term"></div>
+
+      <form id="input-form" hidden>
+        <h3>Write to this pane</h3>
+        <label>Text <input name="text" autocomplete="off" maxlength="4096"></label>
+        <fieldset>
+          <legend>Keys after the text</legend>
+          <div id="keys"></div>
+        </fieldset>
+        <button type="submit">Preview</button>
+      </form>
+
+      <div id="confirm" hidden>
+        <h3>Confirm input</h3>
+        <p>Target session: <strong id="confirm-target"></strong></p>
+        <p>Text: <code id="confirm-text"></code></p>
+        <p>Keys: <code id="confirm-keys"></code></p>
+        <button id="confirm-send" class="danger">Send now</button>
+        <button id="confirm-cancel">Cancel</button>
+      </div>
+      <p id="input-msg" class="msg"></p>
+    </section>
+  </main>
+
+  <section id="audit-wrap" hidden>
+    <h2>Audit log</h2>
+    <table><thead><tr><th>Time (UTC)</th><th>Event</th><th>User</th><th>Session</th><th>Detail</th></tr></thead>
+      <tbody id="audit"></tbody></table>
+  </section>
+
+  <script src="vendor/xterm/xterm.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

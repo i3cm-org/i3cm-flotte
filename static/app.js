@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: Apache-2.0
+// Fleet web view. All agent output is shown as text (textContent or the
+// terminal), never as HTML. Writing needs a preview and an explicit confirm.
+"use strict";
+
+const KEYS = ["Enter", "Escape", "Tab", "BSpace", "Up", "Down", "Left", "Right", "Space", "C-c", "C-d"];
+const $ = (id) => document.getElementById(id);
+let csrf = null;
+let selected = null;
+let term = null;
+let pending = null; // {session, text, keys, ticket}
+
+async function api(method, path, body) {
+  const opts = { method, headers: {}, credentials: "same-origin" };
+  if (method !== "GET") opts.headers["X-CSRF-Token"] = csrf || "";
+  if (body !== undefined) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, opts);
+  let data = null;
+  try { data = await res.json(); } catch (_) { /* empty */ }
+  if (res.status === 401 && path !== "/api/login") showLogin();
+  if (!res.ok) {
+    const msg = data ? `${data.description}${data.hint ? " — " + data.hint : ""}` : res.statusText;
+    throw new Error(msg);
+  }
+  return data;
+}
+
+function showLogin() {
+  csrf = null;
+  $("login").hidden = false;
+  $("app").hidden = true;
+  $("audit-wrap").hidden = true;
+  $("logout").hidden = true;
+  $("who").textContent = "";
+}
+
+function showApp(user) {
+  $("login").hidden = true;
+  $("app").hidden = false;
+  $("audit-wrap").hidden = false;
+  $("logout").hidden = false;
+  $("who").textContent = `Signed in as ${user}`;
+  loadProfiles();
+  refresh();
+}
+
+async function boot() {
+  const keys = $("keys");
+  for (const k of KEYS) {
+    const label = document.createElement("label");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.value = k;
+    if (k === "Enter") box.checked = true;
+    label.append(box, document.createTextNode(k));
+    keys.append(label);
+  }
+  try {
+    const me = await api("GET", "/api/me");
+    csrf = me.csrf;
+    showApp(me.user);
+  } catch (_) {
+    showLogin();
+  }
+  setInterval(refresh, 2000);
+  setInterval(refreshScreen, 700);
+}
+
+$("login-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  $("login-msg").textContent = "";
+  try {
+    const r = await api("POST", "/api/login", { user: f.user.value, password: f.password.value });
+    csrf = r.csrf;
+    f.password.value = "";
+    showApp(r.user);
+  } catch (e) {
+    $("login-msg").textContent = e.message;
+  }
+});
+
+$("logout").addEventListener("click", async () => {
+  try { await api("POST", "/api/logout"); } catch (_) { /* ignore */ }
+  showLogin();
+});
+
+async function loadProfiles() {
+  const profiles = await api("GET", "/api/profiles");
+  const sel = $("profiles");
+  sel.replaceChildren();
+  for (const [name, desc] of Object.entries(profiles)) {
+    const o = document.createElement("option");
+    o.value = name;
+    o.textContent = `${name} — ${desc}`;
+    sel.append(o);
+  }
+}
+
+async function refresh() {
+  if (!csrf) return;
+  let sessions;
+  try { sessions = await api("GET", "/api/sessions"); } catch (_) { return; }
+  const ul = $("sessions");
+  ul.replaceChildren();
+  for (const s of sessions) {
+    const li = document.createElement("li");
+    if (s.name === selected) li.className = "active";
+    const head = document.createElement("div");
+    const name = document.createElement("strong");
+    name.textContent = s.name;
+    const badge = document.createElement("span");
+    badge.className = `badge state-${s.state}`;
+    badge.textContent = s.state;
+    head.append(name, document.createTextNode(" "), badge);
+    const pre = document.createElement("pre");
+    pre.textContent = s.preview;
+    li.append(head, pre);
+    li.addEventListener("click", () => select(s.name));
+    ul.append(li);
+  }
+  if (selected && !sessions.some((s) => s.name === selected)) select(null);
+  loadAudit();
+}
+
+async function loadAudit() {
+  let rows;
+  try { rows = await api("GET", "/api/audit"); } catch (_) { return; }
+  const tb = $("audit");
+  tb.replaceChildren();
+  for (const r of rows.slice().reverse().slice(0, 30)) {
+    const tr = document.createElement("tr");
+    const detail = r.event === "input.sent"
+      ? `text=${JSON.stringify(r.text)} keys=${(r.keys || []).join(",")}`
+      : (r.profile || r.reason || r.error || "");
+    for (const v of [r.ts, r.event, r.user || "", r.session || "", detail]) {
+      const td = document.createElement("td");
+      td.textContent = v;
+      tr.append(td);
+    }
+    tb.append(tr);
+  }
+}
+
+function select(name) {
+  selected = name;
+  cancelPending();
+  $("detail-name").textContent = name || "No session selected";
+  $("detail-state").textContent = "";
+  $("kill").hidden = !name;
+  $("input-form").hidden = !name;
+  if (term) { term.dispose(); term = null; }
+  if (name) {
+    // disableStdin: keystrokes in the terminal never leave the browser.
+    term = new Terminal({ disableStdin: true, cursorBlink: false, convertEol: false, scrollback: 0,
+                          fontSize: 13, allowProposedApi: false });
+    term.open($("term"));
+    refreshScreen();
+  }
+  refresh();
+}
+
+async function refreshScreen() {
+  if (!selected || !term || document.hidden) return;
+  let s;
+  try { s = await api("GET", `/api/sessions/${encodeURIComponent(selected)}/screen`); } catch (_) { return; }
+  if (s.name !== selected) return;
+  if (term.cols !== s.width || term.rows !== s.height) term.resize(s.width, s.height);
+  const body = s.content.replace(/\n$/, "").split("\n").join("\r\n");
+  term.write("\x1b[0m\x1b[H\x1b[2J" + body);
+  const st = $("detail-state");
+  st.textContent = s.state;
+  st.className = `badge state-${s.state}`;
+}
+
+$("create-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  $("create-msg").textContent = "";
+  try {
+    await api("POST", "/api/sessions", { name: f.name.value, profile: f.profile.value });
+    const n = f.name.value;
+    f.name.value = "";
+    select(n);
+  } catch (e) {
+    $("create-msg").textContent = e.message;
+  }
+});
+
+$("kill").addEventListener("click", async () => {
+  if (!selected || !confirm(`End session ${selected}? Its process is killed.`)) return;
+  try {
+    await api("DELETE", `/api/sessions/${encodeURIComponent(selected)}`);
+    select(null);
+  } catch (e) {
+    $("input-msg").textContent = e.message;
+  }
+});
+
+$("input-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  $("input-msg").textContent = "";
+  const text = ev.target.text.value;
+  const keys = [...$("keys").querySelectorAll("input:checked")].map((b) => b.value);
+  try {
+    const r = await api("POST", `/api/sessions/${encodeURIComponent(selected)}/input/prepare`, { text, keys });
+    pending = { session: r.session, text: r.text, keys: r.keys, ticket: r.ticket };
+    $("confirm-target").textContent = r.session;
+    $("confirm-text").textContent = JSON.stringify(r.text);
+    $("confirm-keys").textContent = r.keys.join(" ") || "(none)";
+    $("confirm").hidden = false;
+  } catch (e) {
+    $("input-msg").textContent = e.message;
+  }
+});
+
+function cancelPending() {
+  pending = null;
+  $("confirm").hidden = true;
+}
+
+$("confirm-cancel").addEventListener("click", cancelPending);
+
+$("confirm-send").addEventListener("click", async () => {
+  if (!pending) return;
+  const p = pending;
+  cancelPending();
+  try {
+    await api("POST", `/api/sessions/${encodeURIComponent(p.session)}/input/confirm`,
+              { ticket: p.ticket, text: p.text, keys: p.keys });
+    $("input-form").text.value = "";
+    $("input-msg").textContent = "";
+    refreshScreen();
+    loadAudit();
+  } catch (e) {
+    $("input-msg").textContent = e.message;
+  }
+});
+
+boot();
