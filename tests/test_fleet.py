@@ -17,9 +17,9 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from fleet.audit import AuditLog  # noqa: E402
-from fleet.auth import Auth, hash_password, verify_password  # noqa: E402
+from fleet.auth import Auth, BadPasswordHash, hash_password, verify_password  # noqa: E402
 from fleet.server import App, build_server, normalize_input  # noqa: E402
-from fleet.state import classify, strip_ansi  # noqa: E402
+from fleet.state import classify, sanitize_screen, strip_ansi  # noqa: E402
 from fleet.tmux import Tmux  # noqa: E402
 
 HAS_TMUX = shutil.which("tmux") is not None
@@ -46,14 +46,37 @@ class AuthTests(unittest.TestCase):
         self.assertFalse(verify_password("y" * 12, h))
         self.assertFalse(verify_password("x", "garbage"))
 
-    def test_login_and_lockout(self):
-        self.assertIsNone(self.auth.login("admin", "wrong"))
-        self.assertIsNotNone(self.auth.login("admin", PASSWORD))
+    def test_login_and_lockout_per_source(self):
+        self.assertIsNone(self.auth.login("admin", "wrong", "a"))
+        self.assertIsNotNone(self.auth.login("admin", PASSWORD, "a"))
         for _ in range(5):
-            self.auth.login("admin", "wrong")
-        self.assertIsNone(self.auth.login("admin", PASSWORD), "locked after 5 failures")
+            self.auth.login("admin", "wrong", "a")
+        self.assertIsNone(self.auth.login("admin", PASSWORD, "a"), "locked after 5 failures")
+        self.assertIsNotNone(self.auth.login("admin", PASSWORD, "b"), "other source not locked")
         self.clock.t += 61
-        self.assertIsNotNone(self.auth.login("admin", PASSWORD))
+        self.assertIsNotNone(self.auth.login("admin", PASSWORD, "a"))
+
+    def test_global_lockout(self):
+        for i in range(50):
+            self.auth.login("admin", "wrong", f"s{i // 4}")
+        self.assertIsNone(self.auth.login("admin", PASSWORD, "fresh"))
+
+    def test_parallel_logins_cannot_pass_lockout(self):
+        results = []
+        threads = [threading.Thread(target=lambda: results.append(self.auth.login("admin", "wrong", "x")))
+                   for _ in range(20)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(self.auth._failures["x"]), 5, "verification is serialised, the rest are refused")
+
+    def test_non_ascii_and_bad_hash(self):
+        self.assertIsNone(self.auth.login("ä", "\ud800", "z"))
+        s = self.auth.login("admin", PASSWORD)
+        self.assertFalse(self.auth.check_csrf(s, "ä"))
+        with self.assertRaises(BadPasswordHash):
+            Auth(user="admin", password_hash="pbkdf2_sha256$x$zz$yy")
 
     def test_session_expiry(self):
         s = self.auth.login("admin", PASSWORD)
@@ -91,13 +114,24 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(classify("Sign in with ChatGPT", False), "auth_prompt")
         self.assertEqual(classify("hello", False), "running")
         self.assertEqual(classify("Yes, I trust this folder", True), "exited")
+        answered = "Do you trust this folder? [y/N]\ny\nTrusted. Type a line\n> \n\n"
+        self.assertEqual(classify(answered, False), "running")
+        claude = " Quick safety check\n\n ❯ 1. Yes, I trust this folder\n   2. No, exit\n\n Enter to confirm · Esc to exit\n"
+        self.assertEqual(classify(claude, False), "trust_prompt")
+
+    def test_sanitize_screen_keeps_only_sgr(self):
+        raw = "\x1b[31mred\x1b[0m \x1b]8;;http://evil.example/\x1b\\link\x1b]8;;\x1b\\ \x1b]52;c;Zm9v\x07x\x1bcz\x07"
+        out = sanitize_screen(raw)
+        self.assertEqual(out, "\x1b[31mred\x1b[0m link xcz")
+        self.assertNotIn("evil", out)
 
     def test_strip_ansi(self):
         self.assertEqual(strip_ansi("\x1b[31mred\x1b[0m \x1b]0;title\x07x"), "red x")
 
     def test_normalize_input(self):
-        self.assertEqual(normalize_input({"text": "y", "keys": ["Enter"]})[:2], ("y", ["Enter"]))
-        for bad in ({}, {"text": 1}, {"keys": ["F13"]}, {"text": "x" * 5000}, {"keys": "Enter"}):
+        self.assertEqual(normalize_input({"text": "y", "keys": ["Enter"]})[:3], ("y", ["Enter"], False))
+        for bad in ({}, {"text": 1}, {"keys": ["F13"]}, {"text": "x" * 5000}, {"keys": "Enter"},
+                    {"text": "a\nb"}, {"text": "\x03"}, {"text": "\x1b[2J"}, {"text": "y", "secret": "yes"}):
             with self.assertRaises(ValueError):
                 normalize_input(bad)
 
@@ -106,7 +140,7 @@ class UnitTests(unittest.TestCase):
             Tmux("relative.sock")
 
     def test_session_names(self):
-        for bad in ("", "A", "-x", "a b", "a;b", "a" * 41, "x:y", "=x"):
+        for bad in ("", "A", "-x", "a b", "a;b", "a" * 41, "x:y", "=x", "a\n", None, ["a"]):
             with self.assertRaises(ValueError):
                 Tmux.check_name(bad)
         self.assertEqual(Tmux.check_name("demo-1"), "demo-1")
@@ -140,9 +174,10 @@ class ServerTests(unittest.TestCase):
         cls.tmux.kill_server()
         shutil.rmtree(cls.dir, ignore_errors=True)
 
-    def req(self, method, path, body=None, cookie=None, csrf=None, origin=None, ctype="application/json"):
+    def req(self, method, path, body=None, cookie=None, csrf=None, origin=None, ctype="application/json",
+            headers=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
-        headers = {}
+        headers = dict(headers or {})
         if cookie:
             headers["Cookie"] = f"fleet_sid={cookie}"
         if csrf:
@@ -151,7 +186,7 @@ class ServerTests(unittest.TestCase):
             headers["Origin"] = origin
         data = None
         if body is not None:
-            data = json.dumps(body).encode() if ctype == "application/json" else body
+            data = json.dumps(body).encode() if ctype == "application/json" and not isinstance(body, bytes) else body
             headers["Content-Type"] = ctype
         conn.request(method, path, body=data, headers=headers)
         res = conn.getresponse()
@@ -182,6 +217,110 @@ class ServerTests(unittest.TestCase):
         self.assertIn("frame-ancestors 'none'", res.getheader("Content-Security-Policy"))
         status, _, _ = self.req("GET", "/../fleet/server.py")
         self.assertEqual(status, 404)
+
+    def test_bad_bodies_get_json_errors(self):
+        for length, body in (("-1", b"{}"), ("abc", b"{}")):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            conn.putrequest("POST", "/api/login")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Content-Length", length)
+            conn.endheaders(body)
+            res = conn.getresponse()
+            self.assertEqual((res.status, json.loads(res.read())["error"]), (400, "request.length"))
+        status, body, _ = self.req("POST", "/api/login", b"\xff\xfe", ctype="application/json")
+        self.assertEqual((status, body["error"]), (400, "request.bad_json"))
+        status, body, _ = self.req("POST", "/api/login", {"user": "\u00e4", "password": "x"})
+        self.assertEqual(status, 401)
+        status, _, _ = self.req("GET", "/%00x")
+        self.assertEqual(status, 404)
+        status, _, _ = self.req("GET", "/%2e%2e/fleet/server.py")
+        self.assertEqual(status, 404)
+
+    def test_profile_must_be_string(self):
+        cookie, csrf = self.login()
+        status, body, _ = self.req("POST", "/api/sessions", {"name": "p", "profile": ["shell"]}, cookie=cookie,
+                                   csrf=csrf)
+        self.assertEqual((status, body["error"]), (400, "session.profile_unknown"))
+
+    def test_foreign_session_names_do_not_break_listing(self):
+        cookie, _ = self.login()
+        self.tmux._run("new-session", "-d", "-s", "Bad Name", "--", "/bin/sh", "-c", "sleep 30")
+        try:
+            status, sessions, _ = self.req("GET", "/api/sessions", cookie=cookie)
+            self.assertEqual(status, 200)
+            self.assertNotIn("Bad Name", [s["name"] for s in sessions])
+        finally:
+            self.tmux._run("kill-session", "-t", "=Bad Name", check=False)
+
+    def test_trailing_semicolon_is_sent_exactly(self):
+        self.tmux.new_session("semi", ["/bin/sh", "-c", "read l; echo \"got:$l\"; sleep 5"])
+        pane = self.tmux.get("semi").pane_id
+        self.tmux.send_text(pane, "ls;")
+        self.tmux.send_key(pane, "Enter")
+        self.wait_for("semi", "got:ls;")
+        self.tmux.kill_session("semi")
+
+    def test_ticket_bound_to_pane_not_name(self):
+        cookie, csrf = self.login()
+        self.req("POST", "/api/sessions", {"name": "re", "profile": "clock"}, cookie=cookie, csrf=csrf)
+        status, prep, _ = self.req("POST", "/api/sessions/re/input/prepare", {"text": "x"}, cookie=cookie, csrf=csrf)
+        self.assertEqual(status, 200)
+        self.req("DELETE", "/api/sessions/re", cookie=cookie, csrf=csrf)
+        self.req("POST", "/api/sessions", {"name": "re", "profile": "clock"}, cookie=cookie, csrf=csrf)
+        status, body, _ = self.req("POST", "/api/sessions/re/input/confirm", {"ticket": prep["ticket"], "text": "x"},
+                                   cookie=cookie, csrf=csrf)
+        self.assertEqual((status, body["error"]), (403, "input.ticket"))
+        self.req("DELETE", "/api/sessions/re", cookie=cookie, csrf=csrf)
+
+    def test_secret_input_is_not_logged_in_clear(self):
+        cookie, csrf = self.login()
+        self.req("POST", "/api/sessions", {"name": "sec", "profile": "shell"}, cookie=cookie, csrf=csrf)
+        body = {"text": "hunter2-token", "keys": [], "secret": True}
+        _, prep, _ = self.req("POST", "/api/sessions/sec/input/prepare", body, cookie=cookie, csrf=csrf)
+        status, _, _ = self.req("POST", "/api/sessions/sec/input/confirm", {**body, "ticket": prep["ticket"]},
+                                cookie=cookie, csrf=csrf)
+        self.assertEqual(status, 200)
+        with open(self.audit.path, encoding="utf-8") as fh:
+            self.assertNotIn("hunter2-token", fh.read())
+        events = [r["event"] for r in self.audit.tail() if r.get("session") == "sec"]
+        self.assertEqual(events[-2:], ["input.attempt", "input.sent"])
+        self.req("DELETE", "/api/sessions/sec", cookie=cookie, csrf=csrf)
+
+    def test_nothing_sent_when_audit_fails(self):
+        cookie, csrf = self.login()
+        self.req("POST", "/api/sessions", {"name": "nolog", "profile": "demo-agent"}, cookie=cookie, csrf=csrf)
+        self.wait_for("nolog", "Do you trust")
+        _, prep, _ = self.req("POST", "/api/sessions/nolog/input/prepare", {"text": "y", "keys": ["Enter"]},
+                              cookie=cookie, csrf=csrf)
+        orig = self.audit.write
+
+        def broken(event, **fields):
+            if event == "input.attempt":
+                raise OSError(28, "No space left on device")
+            return orig(event, **fields)
+
+        self.audit.write = broken
+        try:
+            status, body, _ = self.req("POST", "/api/sessions/nolog/input/confirm",
+                                       {"ticket": prep["ticket"], "text": "y", "keys": ["Enter"]},
+                                       cookie=cookie, csrf=csrf)
+        finally:
+            self.audit.write = orig
+        self.assertEqual((status, body["error"]), (503, "audit.unavailable"))
+        time.sleep(0.3)
+        self.assertNotIn("Trusted.", self.tmux.capture("nolog", escapes=False))
+        self.req("DELETE", "/api/sessions/nolog", cookie=cookie, csrf=csrf)
+
+    def test_delete_and_logout_need_csrf(self):
+        cookie, csrf = self.login()
+        status, body, _ = self.req("DELETE", "/api/sessions/none", cookie=cookie)
+        self.assertEqual((status, body["error"]), (403, "auth.csrf"))
+        status, body, _ = self.req("POST", "/api/logout", cookie=cookie, csrf="wrong", body={})
+        self.assertEqual((status, body["error"]), (403, "auth.csrf"))
+        status, _, _ = self.req("POST", "/api/logout", cookie=cookie, csrf=csrf, body={})
+        self.assertEqual(status, 200)
+        status, _, _ = self.req("GET", "/api/sessions", cookie=cookie)
+        self.assertEqual(status, 401)
 
     def test_requires_login(self):
         for method, path in (("GET", "/api/sessions"), ("GET", "/api/audit"), ("POST", "/api/sessions")):
@@ -250,11 +389,13 @@ class ServerTests(unittest.TestCase):
                                 cookie=cookie, csrf=csrf)
         self.assertEqual(status, 200)
         self.wait_for("demo", "Trusted.")
+        status, screen, _ = self.req("GET", "/api/sessions/demo/screen", cookie=cookie)
+        self.assertEqual(screen["state"], "running")
 
         events = [r["event"] for r in self.audit.tail()]
         self.assertIn("input.sent", events)
         self.assertIn("input.rejected", events)
-        sent = [r for r in self.audit.tail() if r["event"] == "input.sent"][-1]
+        sent = [r for r in self.audit.tail() if r["event"] == "input.sent" and r["session"] == "demo"][-1]
         self.assertEqual((sent["user"], sent["session"], sent["text"], sent["keys"]), ("admin", "demo", "y", ["Enter"]))
 
         status, _, _ = self.req("DELETE", "/api/sessions/demo", cookie=cookie, csrf=csrf)
@@ -273,35 +414,30 @@ class ServerTests(unittest.TestCase):
         self.assertEqual((status, body["error"]), (409, "session.exited"))
         self.req("DELETE", "/api/sessions/short", cookie=cookie, csrf=csrf)
 
-    def test_uses_own_socket_only(self):
-        # The default server of the account must not be touched: every argv carries -S.
-        calls = []
-        orig = self.tmux._run
-
-        def spy(*args, check=True):
-            calls.append(args)
-            return orig(*args, check=check)
-
-        self.tmux._run = spy
-        try:
-            self.tmux.list_sessions()
-        finally:
-            self.tmux._run = orig
-        self.assertTrue(calls)
+    def test_uses_own_socket_and_config_only(self):
+        # The default server of the account and ~/.tmux.conf must never be used.
         import subprocess
         real = subprocess.run
         seen = []
 
         def capture_run(argv, **kw):
-            seen.append(argv)
+            seen.append((argv, kw.get("env", {})))
             return real(argv, **kw)
 
         subprocess.run = capture_run
         try:
-            self.tmux.list_sessions()
+            self.tmux.new_session("sock", ["/bin/sh", "-c", "sleep 5"])
+            pane = self.tmux.get("sock").pane_id
+            self.tmux.capture("sock")
+            self.tmux.send_text(pane, "x")
+            self.tmux.send_key(pane, "Enter")
+            self.tmux.kill_session("sock")
         finally:
             subprocess.run = real
-        self.assertTrue(all(a[2] == "-S" and a[3] == self.tmux.socket for a in seen))
+        self.assertTrue(seen)
+        for argv, env in seen:
+            self.assertEqual(argv[2:6], ["-S", self.tmux.socket, "-f", self.tmux.conf])
+            self.assertFalse([k for k in env if k.startswith("TMUX")])
 
 
 if __name__ == "__main__":

@@ -25,12 +25,20 @@ class AuditLog:
             finally:
                 os.close(fd)
 
-    def tail(self, limit: int = 50) -> list[dict]:
+    def tail(self, limit: int = 50, window: int = 256 * 1024) -> list[dict]:
+        """The last `limit` records, read from the end of the file only."""
         try:
-            with open(self.path, encoding="utf-8") as fh:
-                lines = fh.readlines()[-limit:]
+            with open(self.path, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                fh.seek(max(0, size - window))
+                chunk = fh.read()
         except FileNotFoundError:
             return []
+        lines = chunk.decode("utf-8", "replace").split("\n")
+        if size > window:
+            lines = lines[1:]  # first line may be cut
+        lines = [ln for ln in lines if ln][-limit:]
         out = []
         for line in lines:
             try:

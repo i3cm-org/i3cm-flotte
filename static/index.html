@@ -49,6 +49,7 @@
       <form id="input-form" hidden>
         <h3>Write to this pane</h3>
         <label>Text <input name="text" autocomplete="off" maxlength="4096"></label>
+        <label class="inline"><input type="checkbox" name="secret"> Contains a secret (the audit log keeps only length and hash)</label>
         <fieldset>
           <legend>Keys after the text</legend>
           <div id="keys"></div>
@@ -61,6 +62,7 @@
         <p>Target session: <strong id="confirm-target"></strong></p>
         <p>Text: <code id="confirm-text"></code></p>
         <p>Keys: <code id="confirm-keys"></code></p>
+        <p id="confirm-secret" hidden>Marked as secret: the audit log keeps only its length and hash.</p>
         <button id="confirm-send" class="danger">Send now</button>
         <button id="confirm-cancel">Cancel</button>
       </div>

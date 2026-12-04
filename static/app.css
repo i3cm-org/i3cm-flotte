@@ -44,3 +44,5 @@ fieldset { border: 1px solid var(--line); border-radius: 4px; margin: .4rem 0 .6
 #audit-wrap { margin: 0 1rem 1rem; overflow-x: auto; }
 table { border-collapse: collapse; width: 100%; font-size: .85rem; }
 th, td { text-align: left; border-bottom: 1px solid var(--line); padding: .25rem .4rem; vertical-align: top; }
+label.inline { display: flex; gap: .4rem; align-items: center; }
+label.inline input { width: auto; }

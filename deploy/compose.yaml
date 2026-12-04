@@ -15,6 +15,10 @@ services:
     environment:
       FLEET_USER: ${FLEET_USER:-admin}
       FLEET_ALLOWED_ORIGINS: ${FLEET_ALLOWED_ORIGINS:-}
+      # Comma-separated Host headers to serve, e.g. "fleet.example:443"; empty serves any.
+      FLEET_ALLOWED_HOSTS: ${FLEET_ALLOWED_HOSTS:-}
+      # Set to 1 behind a TLS proxy: Secure cookie with the __Host- prefix.
+      FLEET_SECURE_COOKIE: ${FLEET_SECURE_COOKIE:-0}
     ports:
       - "${FLEET_BIND:?host:port to bind, LAN or 127.0.0.1 only}:8080"
     # The image runs as uid 10010; tmpfs mounts must belong to it.

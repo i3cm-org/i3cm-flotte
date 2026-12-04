@@ -8,7 +8,15 @@ const $ = (id) => document.getElementById(id);
 let csrf = null;
 let selected = null;
 let term = null;
-let pending = null; // {session, text, keys, ticket}
+let pending = null; // {session, text, keys, secret, ticket}
+let busyList = false;
+let busyScreen = false;
+
+// Show invisible and direction-changing characters as \u escapes in the confirmation.
+function visible(text) {
+  return JSON.stringify(text).replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g,
+    (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+}
 
 async function api(method, path, body) {
   const opts = { method, headers: {}, credentials: "same-origin" };
@@ -101,9 +109,10 @@ async function loadProfiles() {
 }
 
 async function refresh() {
-  if (!csrf) return;
+  if (!csrf || busyList) return;
+  busyList = true;
   let sessions;
-  try { sessions = await api("GET", "/api/sessions"); } catch (_) { return; }
+  try { sessions = await api("GET", "/api/sessions"); } catch (_) { return; } finally { busyList = false; }
   const ul = $("sessions");
   ul.replaceChildren();
   for (const s of sessions) {
@@ -133,8 +142,9 @@ async function loadAudit() {
   tb.replaceChildren();
   for (const r of rows.slice().reverse().slice(0, 30)) {
     const tr = document.createElement("tr");
-    const detail = r.event === "input.sent"
-      ? `text=${JSON.stringify(r.text)} keys=${(r.keys || []).join(",")}`
+    const shown = r.secret ? `(secret, ${r.text_len} chars)` : JSON.stringify(r.text);
+    const detail = r.event.startsWith("input.") && r.keys
+      ? `text=${shown} keys=${r.keys.join(",")}${r.error ? " error=" + r.error : ""}`
       : (r.profile || r.reason || r.error || "");
     for (const v of [r.ts, r.event, r.user || "", r.session || "", detail]) {
       const td = document.createElement("td");
@@ -156,7 +166,8 @@ function select(name) {
   if (name) {
     // disableStdin: keystrokes in the terminal never leave the browser.
     term = new Terminal({ disableStdin: true, cursorBlink: false, convertEol: false, scrollback: 0,
-                          fontSize: 13, allowProposedApi: false });
+                          fontSize: 13, allowProposedApi: false,
+                          linkHandler: { activate() {}, allowNonHttpProtocols: false } });
     term.open($("term"));
     refreshScreen();
   }
@@ -164,10 +175,12 @@ function select(name) {
 }
 
 async function refreshScreen() {
-  if (!selected || !term || document.hidden) return;
+  if (!selected || !term || document.hidden || busyScreen) return;
+  busyScreen = true;
   let s;
-  try { s = await api("GET", `/api/sessions/${encodeURIComponent(selected)}/screen`); } catch (_) { return; }
-  if (s.name !== selected) return;
+  try { s = await api("GET", `/api/sessions/${encodeURIComponent(selected)}/screen`); }
+  catch (_) { return; } finally { busyScreen = false; }
+  if (s.name !== selected || !term) return;
   if (term.cols !== s.width || term.rows !== s.height) term.resize(s.width, s.height);
   const body = s.content.replace(/\n$/, "").split("\n").join("\r\n");
   term.write("\x1b[0m\x1b[H\x1b[2J" + body);
@@ -204,12 +217,14 @@ $("input-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   $("input-msg").textContent = "";
   const text = ev.target.text.value;
+  const secret = ev.target.secret.checked;
   const keys = [...$("keys").querySelectorAll("input:checked")].map((b) => b.value);
   try {
-    const r = await api("POST", `/api/sessions/${encodeURIComponent(selected)}/input/prepare`, { text, keys });
-    pending = { session: r.session, text: r.text, keys: r.keys, ticket: r.ticket };
-    $("confirm-target").textContent = r.session;
-    $("confirm-text").textContent = JSON.stringify(r.text);
+    const r = await api("POST", `/api/sessions/${encodeURIComponent(selected)}/input/prepare`, { text, keys, secret });
+    pending = { session: r.session, text: r.text, keys: r.keys, secret: r.secret, ticket: r.ticket };
+    $("confirm-target").textContent = `${r.session} (pane ${r.pane})`;
+    $("confirm-text").textContent = r.secret ? `(${r.text.length} characters, hidden)` : visible(r.text);
+    $("confirm-secret").hidden = !r.secret;
     $("confirm-keys").textContent = r.keys.join(" ") || "(none)";
     $("confirm").hidden = false;
   } catch (e) {
@@ -230,8 +245,9 @@ $("confirm-send").addEventListener("click", async () => {
   cancelPending();
   try {
     await api("POST", `/api/sessions/${encodeURIComponent(p.session)}/input/confirm`,
-              { ticket: p.ticket, text: p.text, keys: p.keys });
+              { ticket: p.ticket, text: p.text, keys: p.keys, secret: p.secret });
     $("input-form").text.value = "";
+    $("input-form").secret.checked = false;
     $("input-msg").textContent = "";
     refreshScreen();
     loadAudit();
