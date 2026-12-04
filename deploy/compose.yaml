@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Example deployment. Set FLEET_IMAGE and FLEET_BIND in .env next to this file;
-# put the password hash (fleetd hash-password) into ./secrets/fleet_password.
+# put the password hash (python3 -m fleet hash-password) into ./secrets/fleet_password.
 name: fleet
 services:
   fleetd:
@@ -15,7 +15,7 @@ services:
     environment:
       FLEET_USER: ${FLEET_USER:-admin}
       FLEET_ALLOWED_ORIGINS: ${FLEET_ALLOWED_ORIGINS:-}
-      # Comma-separated Host headers to serve, e.g. "fleet.example:443"; empty serves any.
+      # Comma-separated Host headers to serve, e.g. "fleet.example" (browsers omit :443/:80); empty serves any.
       FLEET_ALLOWED_HOSTS: ${FLEET_ALLOWED_HOSTS:-}
       # Set to 1 behind a TLS proxy: Secure cookie with the __Host- prefix.
       FLEET_SECURE_COOKIE: ${FLEET_SECURE_COOKIE:-0}

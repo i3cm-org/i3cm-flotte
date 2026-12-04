@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Classify what a pane is waiting for, from its visible text.
 
-The patterns follow the screens of the agent CLIs as observed by peeragent.
+The patterns follow the screens of common agent CLIs.
 They are a hint for the human, never a trigger: fleetd sends no key on its own.
 """
 

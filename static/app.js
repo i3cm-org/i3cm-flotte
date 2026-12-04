@@ -248,12 +248,18 @@ $("confirm-send").addEventListener("click", async () => {
               { ticket: p.ticket, text: p.text, keys: p.keys, secret: p.secret });
     $("input-form").text.value = "";
     $("input-form").secret.checked = false;
+    $("input-form").text.type = "text";
     $("input-msg").textContent = "";
     refreshScreen();
     loadAudit();
   } catch (e) {
     $("input-msg").textContent = e.message;
   }
+});
+
+// A text marked as secret is masked while typing.
+$("input-form").secret.addEventListener("change", (ev) => {
+  $("input-form").text.type = ev.target.checked ? "password" : "text";
 });
 
 boot();

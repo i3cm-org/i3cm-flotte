@@ -8,6 +8,7 @@ ENV LANG=C.UTF-8 PYTHONPATH=/opt/fleet PYTHONDONTWRITEBYTECODE=1
 WORKDIR /opt/fleet
 COPY fleet ./fleet
 COPY static ./static
+COPY LICENSE ./LICENSE
 
 FROM base AS test
 COPY tests ./tests
