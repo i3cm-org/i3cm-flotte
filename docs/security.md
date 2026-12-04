@@ -1,6 +1,6 @@
 # fleetd security model
 
-This document describes what `fleetd` 0.1.1 protects, how, and what it does
+This document describes what `fleetd` 0.2.1 protects, how, and what it does
 not protect. It describes the code as it is.
 
 ## What is at stake
@@ -20,6 +20,28 @@ The design goals follow from that:
 3. Pane output is displayed as text and cannot act in the browser.
 4. `fleetd` touches only sessions on its own tmux socket whose names it would
    create itself; it never uses the account's default tmux server.
+5. Programs in the sessions cannot reach the audit log, the password hash or
+   the memory of the web service — in the two-container layout. This rests on
+   the container runtime's kernel isolation (namespaces, uids), not on a
+   virtual machine.
+
+## Layouts
+
+`fleetd` has two parts: the **web service** (sign-in, tickets, audit log,
+password hash, browser UI) and the **pane host** (tmux server and the
+programs in the sessions).
+
+- **One process.** `serve` without `--pane-host` runs tmux itself. There is no
+  boundary between the web service and the session programs. Goal 5 does not
+  hold.
+- **Two containers**, as in the example compose file. The web service runs
+  under uid 10010 with the audit volume and the password secret. The pane
+  host runs under uid 10020, gid 10030, without network, with tmux, `/work`
+  and the session programs. The two share only a small tmpfs volume holding
+  the pane host's Unix socket (mode 0660, group 10030; the web service has
+  that group as a supplementary group and mounts the volume read-only).
+
+Unless stated otherwise, this document describes the two-container layout.
 
 ## Threat model
 
@@ -35,14 +57,21 @@ Considered:
 - **Password guessing** against the sign-in endpoint.
 - **Replay, redirection or alteration** of an approved input.
 - **Slow or excessive connections** tying up the service.
+- **A program in a session** that tries to read the audit log, the password
+  hash or browser session secrets, or to make the web service misbehave by
+  taking over the pane host and sending it crafted answers.
+- **A compromised web service** that tries to make the pane host start
+  arbitrary programs.
 
 Not defended against:
 
 - A network attacker between browser and service when no TLS proxy is used.
-- Anyone with access to the service account, the tmux socket or the host.
+- Anyone with access to the web service's account, the host or the container
+  runtime.
 - A compromised browser or browser profile of the signed-in user.
-- Processes inside the sessions attacking each other or the service account
-  (see [Residual risks](#residual-risks)).
+- Programs in the sessions of one pane host attacking each other or that
+  pane host (see [Residual risks](#residual-risks)).
+- Anything a session program does in the one-process layout.
 
 ## Controls
 
@@ -74,8 +103,8 @@ before ending a session, but that is a browser dialog, not a server-side check.
   16-byte random salt), read from a file and validated at start. The password
   itself is never stored. `hash-password` rejects passwords shorter than 12
   characters.
-- The hash is computed for every attempt, also for a wrong user name, and the
-  comparisons are constant-time.
+- The hash is computed for every attempt that is not locked out, also for a
+  wrong user name, and the comparisons are constant-time.
 - Lock-out: sign-in is refused for a source address with 5 failures in the
   last 60 seconds, and for everyone when there are 50 failures in total in
   that time. Verifications run one at a time, so parallel requests cannot
@@ -183,6 +212,59 @@ JSON-lines file, created with mode 0600 at the first event. The format is descri
 - For input marked `secret`, the record holds only the length and SHA-256 of
   the text.
 
+### Separate pane host
+
+**What each side holds.** The web service has no tmux and starts no session
+programs. The pane host has no audit log, no password hash, no browser
+sessions and, in the example compose file, no network: it cannot reach the
+web service's HTTP port, and neither can the programs in its sessions.
+
+**The pane host's API is small and takes no command lines.** Over the Unix
+socket it offers: list profiles, list sessions, create a session from a
+profile name, end a session by name, capture a pane, send literal text to a
+pane, send one key to a pane. It checks every argument again — session name
+pattern, profile from its own table, pane id format, text length and
+control characters, key from the fixed list — and enforces the session limit
+itself. A compromised web service can therefore do what a signed-in user
+could do through the pane host, but cannot make it run a program outside the
+profile table.
+
+**Access to the pane host is the socket's file mode.** The pane host does not
+authenticate its client. The socket is created with mode 0660; in the compose
+file its volume belongs to uid 10020 and group 10030 with mode 0750 and is
+mounted `nosuid,nodev,noexec`.
+
+**The web service treats every answer of the pane host as untrusted.** The
+programs in the sessions share the pane host's uid and could have replaced
+it. The client therefore
+
+- sets one deadline of 12 seconds for a whole call, so a pane host that
+  trickles bytes cannot hold a request thread,
+- reads at most 64 KiB per answer (512 KiB for a screen capture),
+- maps connection errors, HTTP errors, oversized answers and anything that is
+  not the expected JSON to an error: 503 `host.unavailable` for list, create,
+  kill and the capture before sending, 503 `session.capture_failed` for a
+  screen, 500 `input.failed` while sending,
+- accepts a session record only if every field is well-formed (name pattern,
+  id formats, plausible sizes and times) and drops the others; at most 64
+  sessions and 32 profiles are read,
+- cuts error and description texts from the pane host to 200 characters and
+  replaces control and direction-changing characters before they reach a
+  response or the audit log,
+- passes screen content through the same filter as before (SGR only).
+
+**Unknown outcomes are recorded.** If the pane host does not answer usably
+while a session is being started or ended, the web service writes
+`session.create_unknown` or `session.kill_unknown` and answers 503. A failure
+while sending input is written as `input.failed`.
+
+**The pane host keeps its own trace.** It prints one JSON line (time, method,
+path, status) for every changing call to standard output, where the container
+runtime collects it. The trace contains no request bodies.
+
+The pane host accepts at most 16 connections at a time and bounds each tmux
+call to 3 seconds, below the client's deadline.
+
 ### Own tmux server
 
 Every tmux call passes `-S <socket>` with an absolute path and
@@ -196,14 +278,15 @@ addressed with an exact-match target (`=name:`). Sessions on the socket with
 any other name are hidden from the API. Commands are passed as argument
 vectors; no shell string is built from request data.
 
-The socket's directory is created with mode 0700. Access to the socket is full
-control over all sessions.
+The tmux socket's directory is created with mode 0700. Access to the tmux
+socket is full control over all sessions. In the two-container layout it
+exists only inside the pane host container.
 
 ### Fixed profiles
 
-A client chooses a profile name; the command comes from a table in the server.
-There is no way to pass a command line through the API. At most 8 sessions
-exist at a time.
+A client chooses a profile name; the command comes from a table in the pane
+host. There is no way to pass a command line through the web API or the pane
+host API. At most 8 sessions exist per pane host.
 
 ### Browser hardening
 
@@ -234,15 +317,25 @@ exist at a time.
 
 ### Container hardening
 
-The runtime image runs as an unprivileged user (uid 10010) and is built only
-if the test suite passes. The example compose file adds:
+The image is built only if the test suite passes. Both containers of the
+example compose file run as unprivileged users with
 
-- read-only root file system; writable are only tmpfs mounts for the tmux
-  socket, the work directory and `/tmp`, and a volume for the audit log,
-- `no-new-privileges`, all capabilities dropped,
-- limits for memory (512 MiB), CPU (1) and process count (256),
-- the password hash as a file secret instead of an environment variable,
-- a required explicit bind address, intended to be loopback or a LAN address.
+- a read-only root file system,
+- `no-new-privileges` and all capabilities dropped,
+- limits for memory, CPU and process count (web: 256 MiB, 0.5 CPU, 128
+  processes; pane host: 512 MiB, 1 CPU, 256 processes).
+
+In addition:
+
+- the web service gets the password hash as a file secret instead of an
+  environment variable; its only writable places are the audit volume and a
+  tmpfs `/tmp`,
+- the web service's port needs an explicit bind address, intended to be
+  loopback or a LAN address,
+- the pane host has no network; its writable places are tmpfs mounts for the
+  tmux socket, `/work` and `/tmp`, and the socket volume,
+- the web service starts only after the pane host's socket accepts
+  connections.
 
 ## Residual risks
 
@@ -250,22 +343,47 @@ if the test suite passes. The example compose file adds:
   and pane content are readable on the network unless a TLS proxy is in front
   or the network is trusted. Behind a proxy, set `--secure-cookie`,
   `--allowed-host`, and `--allowed-origin` if the proxy rewrites `Host`.
-- **Processes in sessions share the service account.** They run under the same
-  uid as `fleetd`, in the same container, on the same tmux server, and inherit
-  the service's environment apart from `TMUX*`. A process in one session can
-  therefore use the tmux socket to read and write every other pane, read the
-  password hash file, and read or alter the audit file. Tickets and audit
-  protect the HTTP path, not the socket. The `shell` profile makes this
-  concrete: a signed-in user gets an interactive shell with the rights of the
-  service account. Do not put sessions of different trust levels on one
-  `fleetd` instance.
-- **Session processes share the service's process and network namespace.**
-  Besides the tmux socket and the files above, they reach the service on
-  loopback (and can trigger the sign-in lock-out from there) and, where the
-  kernel's ptrace policy allows it for the same uid, could read the service's
-  memory, which holds the session cookies and CSRF tokens of signed-in
-  browsers. Run untrusted programs only once sessions live in a separate
-  container under another uid.
+- **A pane host and the programs in its sessions are one trust domain.** They
+  run under one uid in one container. A program in a session can
+
+  - use the tmux socket to read and type into every other session of the same
+    pane host, without ticket and without audit record,
+  - start and end sessions, also beyond the profile table and the session
+    limit, since it can run tmux directly,
+  - call the pane host's API, or replace the pane host's socket with its own
+    listener and give the web service false answers: invented session lists
+    and screens, or "ok" for input it never passes on.
+
+  The web service limits what such answers can do to itself (see above), but
+  it cannot tell true from false. Confirmed input may then not reach the pane
+  although the audit log says `input.sent`, and the ids a ticket is bound to
+  are the ones the pane host reported. Tickets and audit protect the path
+  from the browser to the pane host, not what happens inside it.
+
+  Hence: **one pane host per trust level**, for example one per agent. Do not
+  put programs that must not influence each other on the same pane host. The
+  `shell` profile makes this concrete: a signed-in user gets an interactive
+  shell with the rights of the pane host.
+- **The audit log records intent and answers, not effects.** It is written by
+  the web service: what was approved, what was sent to the pane host and what
+  the pane host said. What the pane host did is not verified. The pane host's
+  own trace is written by the pane host and is worth no more than the pane
+  host.
+- **Secret input is visible to the pane host.** That is its purpose: the text
+  is typed into a pane. Marking input secret only keeps it out of the audit
+  log.
+- **No network for session programs** in the example compose file. That
+  removes a path out for whatever runs there, and it means programs that need
+  the network need a different deployment — whose network access is then part
+  of the risk to assess.
+- **The one-process layout has no separation.** Without `--pane-host`,
+  session programs run under the web service's uid, in its container and
+  network namespace, and inherit its environment apart from `TMUX*`. They can
+  read the password hash, read or alter the audit file, reach the service on
+  loopback (and trigger the sign-in lock-out), and, where the kernel's ptrace
+  policy allows it for the same uid, read the service's memory with the
+  cookies and CSRF tokens of signed-in browsers. Use it only with programs
+  you trust as much as the service.
 - **A ticket is not proof of human presence.** See above. A stolen session
   cookie, or script running in the user's browser on the service's origin, is
   enough to write.
@@ -280,6 +398,9 @@ if the test suite passes. The example compose file adds:
   has been sent and the `input.sent` record is missing. The same holds for
   `session.created` and `session.killed`: the action has happened, the client
   gets a 500.
+- **Partial input.** Text and keys go to the pane host as separate calls. If
+  one of them fails or times out, earlier parts have been typed and the
+  failing one may have been; the record is `input.failed`.
 - **Secrets.** Input not marked secret is logged in clear. For secret input
   the log keeps an unsalted SHA-256, which lets someone with the log test
   guesses of short or low-entropy secrets. The text still travels in clear

@@ -1,6 +1,8 @@
 # fleetd HTTP API
 
-API of `fleetd` 0.1.1. The web UI uses exactly these endpoints.
+API of `fleetd` 0.2.1. The first part is the API of the web service; the web
+UI uses exactly these endpoints. The [last part](#pane-host-api) is the
+internal API between the web service and a separate pane host.
 
 ## Conventions
 
@@ -12,7 +14,9 @@ API of `fleetd` 0.1.1. The web UI uses exactly these endpoints.
   - *session + CSRF* — valid cookie, acceptable `Origin` (same host and port
     as `Host`, or listed in `--allowed-origin`, or header absent) and the
     session's CSRF token in the `X-CSRF-Token` header.
-- Requests with a body must send `Content-Type: application/json` and a UTF-8
+- Endpoints that read a body (`POST /api/login`, `POST /api/sessions`,
+  `input/prepare`, `input/confirm`) require a `Content-Type` starting with
+  `application/json`, even when the body is empty (else 415), and a UTF-8
   JSON object of at most 64 KiB. An empty body counts as `{}`.
 - `HEAD` is handled like `GET` without a response body.
 - The server answers with HTTP/1.0 and closes the connection after each
@@ -45,6 +49,7 @@ Errors have a 4xx or 5xx status and this body:
 | 400 | `request.bad_json` | Body is not valid UTF-8 JSON or not a JSON object. |
 | 404 | `route.unknown` | No such endpoint (reported only after the auth checks). |
 | 404 | `static.not_found` | `GET` outside `/api/` for a file that does not exist. |
+| 503 | `host.unavailable` | The pane host (or tmux) could not be reached, timed out, or gave an unusable answer. Possible on every endpoint that needs sessions or profiles. `description` holds a short reason. |
 | 500 | `server.internal` | Unexpected error; details are in the service log. |
 
 On protected routes the order of checks is: Host, cookie, Origin, CSRF token,
@@ -78,7 +83,7 @@ When 64 connections are already open, a new connection gets
 Auth: none. Not subject to the Host allow-list.
 
 ```json
-{"ok": true, "version": "0.1.1"}
+{"ok": true, "version": "0.2.1"}
 ```
 
 ### GET / and static files
@@ -122,7 +127,7 @@ Auth: session. Returns the signed-in user and the CSRF token, so a reloaded
 page can continue to work.
 
 ```json
-{"user": "admin", "csrf": "<token>", "version": "0.1.1"}
+{"user": "admin", "csrf": "<token>", "version": "0.2.1"}
 ```
 
 Error: 401 `auth.required`.
@@ -142,7 +147,8 @@ Audit event: `logout`.
 
 ### GET /api/profiles
 
-Auth: session. Object from profile name to description.
+Auth: session. Object from profile name to description, as reported by the
+pane host. Error: 503 `host.unavailable`.
 
 ```json
 {
@@ -156,9 +162,10 @@ Auth: session. Object from profile name to description.
 
 ### GET /api/sessions
 
-Auth: session. Array of the sessions on fleetd's tmux server, sorted by name.
-Each entry describes the active pane of the session's active window. Sessions
-whose names do not match the name pattern are left out.
+Auth: session. Array of the sessions on the pane host's tmux server, sorted
+by name. Each entry describes the active pane of the session's active window.
+Sessions whose names do not match the name pattern are left out, as are
+records from a separate pane host that are not well-formed.
 
 ```json
 [
@@ -179,7 +186,7 @@ whose names do not match the name pattern are left out.
 |---|---|
 | `width`, `height` | Pane size in cells. |
 | `created`, `activity` | Unix time in seconds, as reported by tmux for the session. |
-| `command` | Current command of the pane, as reported by tmux. |
+| `command` | Current command of the pane, as reported by tmux. From a separate pane host: cut to 64 characters, control characters replaced. |
 | `state` | `running`, `trust_prompt`, `auth_prompt` or `exited`. A hint derived from the last three non-empty lines of the visible text. |
 | `preview` | Last 8 lines of the visible screen as plain text without control characters; empty if the capture failed. |
 
@@ -203,12 +210,15 @@ Errors:
 
 | Status | `error` | When |
 |---|---|---|
-| 400 | `session.profile_unknown` | `profile` is not a string naming a known profile. The hint lists the profiles. |
+| 400 | `session.profile_unknown` | `profile` is not a string, or the pane host does not know it. |
 | 400 | `session.bad_name` | `name` does not match `[a-z0-9][a-z0-9-]{0,39}`. |
-| 409 | `session.limit` | 8 sessions already exist. |
-| 409 | `session.create_failed` | A session with that name exists, or tmux reported an error (in `description`). |
+| 409 | `session.limit` | The pane host already runs 8 sessions. |
+| 409 | `session.create_failed` | A session with that name exists, the pane host refused an argument, or tmux reported an error (in `description`). |
+| 503 | `host.unavailable` | The pane host did not answer usably. The session may or may not have been created. Audit event `session.create_unknown`. |
 
-Audit event: `session.created`.
+The profile and the session limit are checked by the pane host.
+
+Audit event on success: `session.created`.
 
 ### GET /api/sessions/{name}/screen
 
@@ -235,7 +245,8 @@ Errors:
 | Status | `error` | When |
 |---|---|---|
 | 404 | `session.not_found` | No such session. |
-| 503 | `session.capture_failed` | tmux could not capture the pane (in `description`). |
+| 503 | `host.unavailable` | The session list could not be read. |
+| 503 | `session.capture_failed` | The pane could not be captured (in `description`). |
 
 ### DELETE /api/sessions/{name}
 
@@ -252,8 +263,9 @@ Errors:
 | 404 | `session.not_found` | No such session. |
 | 404 | `route.unknown` | Any longer path. |
 | 500 | `session.kill_failed` | tmux reported an error (in `description`). |
+| 503 | `host.unavailable` | The pane host did not answer usably. If that happened while ending the session, it may or may not have ended, and the audit event is `session.kill_unknown`. |
 
-Audit event: `session.killed`.
+Audit event on success: `session.killed`.
 
 ## Input
 
@@ -297,6 +309,7 @@ Errors:
 | 404 | `session.not_found` | No such session. |
 | 409 | `session.exited` | The process in the pane has ended. |
 | 400 | `input.invalid` | Input breaks a rule above; `description` says which. |
+| 503 | `host.unavailable` | The session list could not be read. |
 
 ### POST /api/sessions/{name}/input/confirm
 
@@ -321,13 +334,16 @@ Errors:
 | 400 | `input.invalid` | nothing | Input breaks a rule above. The ticket is not consumed. |
 | 403 | `input.ticket` | nothing | Ticket missing, unknown, already presented, expired, issued to another browser session, or issued for other input or another pane. Also when the session no longer exists or was recreated under the same name. Audit event `input.rejected`, reason `ticket`. |
 | 409 | `session.exited` | nothing | The process in the pane has ended since `prepare`. Audit event `input.rejected`, reason `exited`. |
+| 503 | `host.unavailable` | nothing | The session list could not be read (ticket not consumed), or the screen could not be captured before sending (ticket consumed). |
 | 503 | `audit.unavailable` | nothing | The audit log could not be written. |
-| 500 | `input.failed` | possibly part | tmux reported an error while sending; `description` holds it. Audit event `input.failed` with the keys already sent. |
+| 500 | `input.failed` | possibly part | tmux or the pane host reported an error while sending, or the pane host did not answer; `description` holds a short reason. Audit event `input.failed` with the keys accepted so far. |
 
-A ticket is consumed by the first `confirm` that presents it with valid input,
-whatever the outcome.
+A ticket is consumed by the first `confirm` that presents it with valid input
+and gets as far as the ticket check, whatever the outcome.
 
 Audit events on success: `input.attempt` before sending, `input.sent` after.
+With a separate pane host, 200 and `input.sent` mean that the pane host
+accepted the text and every key.
 
 ## Audit
 
@@ -346,11 +362,75 @@ skipped.
 
 Record fields per event are listed in the README.
 
+## Pane host API
+
+Internal API of `python3 -m fleet pane-host`, spoken over its Unix socket
+(HTTP/1.0, JSON, one request per connection). Its only intended client is the
+web service started with `--pane-host`. It is documented here to show what
+can cross the boundary between the two; it is not a stable interface.
+
+- No authentication. Access is the file mode of the socket (0660: owner and
+  group).
+- Request bodies: a JSON object of at most 64 KiB.
+- At most 16 connections at a time; further ones are closed without an
+  answer. Each tmux call is limited to 3 seconds.
+- Every argument is validated again, whatever the web service checked before.
+- No endpoint takes a command line, an argument vector, a path or an
+  environment.
+- `{pane}` is a tmux pane id (`%` followed by 1–9 digits), percent-encoded in
+  the path (`%250` for `%0`).
+- For every call that is not a `GET`, the pane host prints one JSON line
+  `{"ts": …, "method": …, "path": …, "status": …}` to standard output; the
+  path is cut to 120 characters. The line does not say who called.
+
+Success is status 200. Errors:
+
+```json
+{"error": "invalid", "description": "bad pane id"}
+```
+
+| Status | `error` | When |
+|---|---|---|
+| 400 | `invalid` | An argument or the body is malformed. |
+| 400 | `profile` | Unknown profile. |
+| 404 | `not_found` | No such endpoint or session. |
+| 409 | `limit` | The maximum number of sessions (8) is reached. |
+| 502 | `tmux` | tmux reported an error or timed out (in `description`). |
+| 500 | `internal` | Unexpected error. |
+
+| Method | Path | Request body | Response 200 |
+|---|---|---|---|
+| GET | `/v1/profiles` | — | Object from profile name to description. |
+| GET | `/v1/sessions` | — | Array of session records (below). |
+| POST | `/v1/sessions` | `{"name": "demo-1", "profile": "demo-agent"}` | `{"ok": true}` |
+| DELETE | `/v1/sessions/{name}` | — | `{"ok": true}` |
+| GET | `/v1/panes/{pane}/capture?escapes=1` | — | `{"content": "…"}` — the visible screen as tmux prints it; `escapes=0` for plain text. |
+| POST | `/v1/panes/{pane}/text` | `{"text": "y"}` | `{"ok": true}` — text sent literally. Same rules as `text` above. |
+| POST | `/v1/panes/{pane}/key` | `{"key": "Enter"}` | `{"ok": true}` — one key from the fixed list. |
+
+Session record:
+
+```json
+{"name": "demo-1", "session_id": "$0", "pane_id": "%0", "server_pid": "1234", "width": 120, "height": 36, "created": 1767268800, "activity": 1767268860, "pane_dead": false, "command": "python3"}
+```
+
+The capture is returned unfiltered; the web service removes everything but
+SGR sequences before it answers a browser.
+
+How the web service maps pane host answers: `limit` → `session.limit`,
+`profile` → `session.profile_unknown`, `invalid`, `tmux` and `not_found` →
+the endpoint's own error (`session.create_failed`, `session.kill_failed`,
+`session.capture_failed`, `input.failed`). Everything else — including no
+answer within 12 seconds, an answer above the size limit or one that is not
+JSON — becomes `host.unavailable` for the session list, create, kill and the
+capture before sending; while reading a screen it becomes 503
+`session.capture_failed`, while sending it becomes 500 `input.failed`.
+
 ## Known rough edges
 
 - If the audit log cannot be written for an event other than `input.attempt`,
   the request ends with 500 `server.internal` although the action itself
   (sign-in, session start or end, sending input) has already happened.
-- In `confirm`, a tmux failure while capturing the screen before sending ends
-  with 500 `server.internal`; nothing is sent and the ticket is consumed.
-- The connection-limit response (503) has no JSON body.
+- In `confirm`, a failure while capturing the screen before sending ends with
+  503 `host.unavailable`; nothing is sent and the ticket is consumed.
+- The connection-limit response of the web service (503) has no JSON body.

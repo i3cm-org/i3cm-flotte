@@ -7,15 +7,33 @@ trust or sign-in prompt, and lets one signed-in person send input to a pane
 after an explicit preview and confirmation. Every input is written to an audit
 log.
 
-Version 0.1.1 is an early stage: it starts sessions only from a fixed list of
-harmless profiles and has a single user. See [Limitations](#limitations).
+Version 0.2.1 is an early stage: it starts sessions only from a fixed list of
+built-in profiles (one of them, `shell`, is an interactive shell) and has a
+single user. See [Limitations](#limitations).
 
-- Python 3, standard library only; the only runtime dependency is `tmux`.
+- Python 3.9 or later, standard library only; the only runtime dependency is `tmux`.
 - The browser view uses a vendored copy of xterm.js as a read-only terminal.
 - `fleetd` talks only to its own tmux server, on a dedicated socket and with
   its own tmux configuration, never to the default tmux server of the account.
 
-The command is `python3 -m fleet`.
+The command is `python3 -m fleet`, with three subcommands: `hash-password`,
+`serve` (the web service) and `pane-host`.
+
+## Two parts
+
+- The **web service** (`serve`) holds the sign-in, the audit log and the
+  password hash, and serves the browser.
+- The **pane host** owns the tmux server and the programs in the sessions.
+
+They can run in two layouts:
+
+- **One process.** Without `--pane-host`, `serve` runs tmux itself. Session
+  programs then run under the same account as the web service. Simple, for
+  trying it out.
+- **Two processes.** `python3 -m fleet pane-host` runs tmux and the session
+  programs and listens on a Unix socket; `serve --pane-host <socket>` talks to
+  it and runs no tmux itself. The example compose file puts the two into
+  separate containers under different uids, the pane host without network.
 
 Further reading: [docs/security.md](docs/security.md) (threat model and
 controls), [docs/api.md](docs/api.md) (HTTP API).
@@ -46,7 +64,22 @@ than 12 characters and prints a line of the form
 this hash, never the password.
 
 `serve` exits with status 2 if the password file cannot be read, does not hold
-such a hash, or if `--socket` is not an absolute path.
+such a hash, or if the socket path in use (`--socket` or `--pane-host`) is not
+absolute.
+
+To try the two-process layout locally, start the pane host first and point
+the web service at its socket. Both then still run under your account, so
+this shows the mechanics, not the separation.
+
+```sh
+python3 -m fleet pane-host \
+  --listen "$PWD/.run/host.sock" \
+  --socket "$PWD/.run/tmux.sock" &
+python3 -m fleet serve \
+  --pane-host "$PWD/.run/host.sock" \
+  --password-file .run/password \
+  --audit .run/audit.jsonl
+```
 
 ### Container
 
@@ -55,22 +88,38 @@ unprivileged user) and `runtime` (the default). The runtime stage depends on
 the test stage, so a plain build runs the tests and fails if they fail.
 
 ```sh
-docker build -t fleetd:0.1.1 .      # runs the tests, then builds the runtime image
+docker build -t fleetd:0.2.1 .      # runs the tests, then builds the runtime image
 docker build --target test .        # tests only
 ```
 
-The runtime image runs as uid 10010, listens on port 8080 and expects the
-password hash at `/run/secrets/fleet_password`.
+One image serves both roles. By default it runs `serve` as uid 10010, listens
+on port 8080 and expects the password hash at `/run/secrets/fleet_password`;
+started that way on its own it is the one-process layout. The image also has
+a user for the pane host (uid 10020, group 10030) with `/work` as its home.
 
 ### Compose
 
-`deploy/compose.yaml` is an example deployment with a read-only root file
-system.
+`deploy/compose.yaml` is an example deployment with two containers from the
+same image:
+
+| | `web` | `panehost` |
+|---|---|---|
+| Command | `serve` | `pane-host` |
+| User | uid 10010, supplementary group 10030 | uid 10020, gid 10030 |
+| Network | published port | none (`network_mode: none`) |
+| Holds | audit log (volume), password hash (secret) | tmux server, session programs, `/work` (tmpfs) |
+| Limits | 256 MiB, 0.5 CPU, 128 processes | 512 MiB, 1 CPU, 256 processes |
+
+Both have a read-only root file system, no capabilities and
+`no-new-privileges`. The only thing they share is a 1 MiB tmpfs volume with
+the pane host's Unix socket (mode 0660, group 10030; volume mounted
+`nosuid,nodev,noexec`, read-only in `web`). `web` starts once the pane host's
+socket accepts connections.
 
 1. Create `deploy/.env`:
 
    ```sh
-   FLEET_IMAGE=fleetd:0.1.1
+   FLEET_IMAGE=fleetd:0.2.1
    FLEET_BIND=127.0.0.1:18820
    # optional:
    # FLEET_USER=admin
@@ -83,7 +132,9 @@ system.
    The file must be readable by uid 10010.
 
    ```sh
-   docker run --rm -it fleetd:0.1.1 hash-password
+   mkdir -p deploy/secrets
+   docker run --rm -it fleetd:0.2.1 hash-password > deploy/secrets/fleet_password
+   sudo chown 10010 deploy/secrets/fleet_password && sudo chmod 0400 deploy/secrets/fleet_password
    ```
 
 3. Start it:
@@ -96,6 +147,11 @@ system.
 trusted LAN address only; the service itself speaks plain HTTP. Behind a TLS
 proxy set `FLEET_SECURE_COOKIE=1`, and consider `FLEET_ALLOWED_HOSTS`.
 
+Programs in the sessions have no network in this example. The pane host and
+all programs in its sessions are one trust domain; run one pane host per
+trust level, for example one per agent. See
+[docs/security.md](docs/security.md).
+
 ## Configuration
 
 `python3 -m fleet serve` takes these options. A flag overrides its environment
@@ -106,20 +162,33 @@ environment.
 |---|---|---|---|
 | `--host` | `FLEET_HOST` | `127.0.0.1` | Address to listen on. |
 | `--port` | `FLEET_PORT` | `18820` | TCP port. |
-| `--socket` | `FLEET_TMUX_SOCKET` | `/run/fleet/tmux.sock` | Absolute path of the tmux socket fleetd owns. Its directory is created with mode 0700 if missing. |
+| `--pane-host` | `FLEET_PANE_HOST` | unset | Absolute path of the Unix socket of a separate pane host. If set, the web service runs no tmux itself and ignores `--socket` and `--work-dir`. |
+| `--socket` | `FLEET_TMUX_SOCKET` | `/run/fleet/tmux.sock` | One-process layout: absolute path of the tmux socket fleetd owns. Its directory is created with mode 0700 if missing. |
 | `--user` | `FLEET_USER` | `admin` | Name of the single user. |
 | `--password-file` | `FLEET_PASSWORD_FILE` | `/etc/fleet/password` | File with the hash printed by `hash-password`. Checked at start. |
 | `--audit` | `FLEET_AUDIT` | `/var/lib/fleet/audit.jsonl` | Audit log file; its directory is created at start, the file (mode 0600) at the first event. |
-| `--work-dir` | `FLEET_WORK_DIR` | unset | Working directory for new sessions. Unset: tmux's default. |
+| `--work-dir` | `FLEET_WORK_DIR` | unset | One-process layout: working directory for new sessions. Unset: tmux's default. |
 | `--static` | `FLEET_STATIC` | `static/` next to the `fleet` package | Directory with the web UI files. |
 | `--secure-cookie` / `--no-secure-cookie` | `FLEET_SECURE_COOKIE=1` | off | Mark the session cookie `Secure` and name it `__Host-fleet_sid` instead of `fleet_sid`. Set this behind a TLS proxy; browsers accept such a cookie only over HTTPS. |
 | `--allowed-origin` (repeatable) | `FLEET_ALLOWED_ORIGINS` (comma-separated) | none | Extra `Origin` values accepted for state-changing requests, for example the public URL of a reverse proxy that rewrites `Host`. |
 | `--allowed-host` (repeatable) | `FLEET_ALLOWED_HOSTS` (comma-separated) | none: any | `Host` header values to serve, compared exactly; browsers omit the default port (80/443) and include any other. Other requests get 421, except `/healthz`. |
 
+`python3 -m fleet pane-host` takes:
+
+| Flag | Environment variable | Default | Meaning |
+|---|---|---|---|
+| `--listen` | `FLEET_PANE_HOST` | `/run/fleet-host/host.sock` | Absolute path of the Unix socket to listen on. An existing file at that path is replaced; the socket gets mode 0660. |
+| `--socket` | `FLEET_TMUX_SOCKET` | `/run/fleet/tmux.sock` | Absolute path of the tmux socket. Its directory is created with mode 0700 if missing. |
+| `--work-dir` | `FLEET_WORK_DIR` | unset | Working directory for new sessions. Unset: tmux's default. |
+
+The pane host does not authenticate its client. Who may use it is decided by
+the file mode of its socket: the owner and one group.
+
 The runtime image presets `FLEET_HOST=0.0.0.0`, `FLEET_PORT=8080`,
 `FLEET_TMUX_SOCKET=/run/fleet/tmux.sock`, `FLEET_AUDIT=/var/lib/fleet/audit.jsonl`,
 `FLEET_WORK_DIR=/home/fleet/work`, `FLEET_PASSWORD_FILE=/run/secrets/fleet_password`
-and `FLEET_STATIC=/opt/fleet/static`.
+and `FLEET_STATIC=/opt/fleet/static`. The compose file sets `FLEET_PANE_HOST`
+for both containers and `FLEET_WORK_DIR=/work` for the pane host.
 
 Fixed values in this version:
 
@@ -128,11 +197,14 @@ Fixed values in this version:
 | Browser session lifetime | 8 hours |
 | Approval ticket lifetime | 120 seconds |
 | Sign-in lock-out | 5 failures per source address, or 50 in total, within 60 seconds |
-| Sessions | at most 8 |
+| Sessions | at most 8 per pane host |
 | New pane size | 120×36 |
 | Request body | at most 64 KiB |
-| Concurrent connections | at most 64; further connections get an empty 503 |
+| Concurrent connections to the web service | at most 64; further connections get an empty 503 |
 | Socket timeout per connection | 15 seconds |
+| Concurrent connections to the pane host | at most 16; further connections are closed |
+| One call to the pane host | 12 seconds in total; answers at most 64 KiB (512 KiB for a screen capture) |
+| One tmux call | 3 seconds |
 
 ## Profiles
 
@@ -143,10 +215,12 @@ the client. The profiles are built in:
 |---|---|
 | `shell` | Interactive `bash` without rc files. |
 | `clock` | Prints the UTC time every second. |
-| `demo-agent` | A stand-in for an agent CLI: asks "Do you trust this folder? [y/N]", then echoes each line; `quit` ends it. |
+| `demo-agent` | A stand-in for an agent CLI: asks "Do you trust this folder? [y/N]"; after `y` it echoes each line until `quit`, any other answer ends it with "Not trusted". |
 
 There is no option to add profiles at run time. They are defined in
-`DEFAULT_PROFILES` in `fleet/server.py`.
+`DEFAULT_PROFILES` in `fleet/panehost.py`. Profiles and the session limit
+belong to the pane host: the web service passes only a session name and a
+profile name, never a command line, and the pane host checks both again.
 
 Session names must match `[a-z0-9][a-z0-9-]{0,39}`. Sessions on the tmux
 server whose names do not match are not listed and cannot be addressed. When
@@ -225,10 +299,12 @@ connection).
 | `logout` | `user` | Sign-out. |
 | `request.rejected` | `user`, `reason` (`"origin"` or `"csrf"`), `path` (cut to 200 characters) | A signed-in session sent a state-changing request with a wrong Origin or CSRF token. |
 | `session.created` | `user`, `session`, `profile` | Session started. |
+| `session.create_unknown` | `user`, `session`, `profile`, `error` | The pane host did not answer usably; the session may or may not exist. |
 | `session.killed` | `user`, `session` | Session ended through the API. |
+| `session.kill_unknown` | `user`, `session`, `error` | The pane host did not answer usably; the session may or may not have ended. |
 | `input.attempt` | input fields (below) | A ticket was accepted; written before anything is sent. |
 | `input.sent` | input fields, `after_sha256` | Text and keys were sent. |
-| `input.failed` | input fields, `error`, `keys_sent` | tmux reported an error while sending; `keys_sent` lists the keys that went out before it. |
+| `input.failed` | input fields, `error`, `keys_sent` | tmux or the pane host reported an error while sending, or the pane host did not answer; `keys_sent` lists the keys accepted before it. |
 | `input.rejected` | `user`, `session`, `reason` (`"ticket"` or `"exited"`) | Ticket not accepted, or the process had ended. |
 
 Input fields: `user`, `session`, `pane`, `keys`, `before_sha256`, and either
@@ -247,6 +323,15 @@ Example:
 An `input.attempt` without a following `input.sent` or `input.failed` means
 the outcome is unknown.
 
+The log is written by the web service. With a separate pane host it records
+what the web service intended and what the pane host answered, not what the
+pane host did. `input.sent` means the pane host accepted the text and keys.
+Error texts from the pane host are cut to 200 printable characters.
+
+The pane host keeps its own trace on standard output: one JSON line with
+`ts`, `method`, `path` and `status` for every call that is not a `GET`.
+Request bodies, and so input text, are not in it.
+
 Prepare requests, read access and requests without a valid session are not
 logged. The log is not rotated. The UI shows the newest 30 records; the API
 returns the newest 100.
@@ -258,8 +343,11 @@ python3 -m unittest -v tests.test_fleet
 ```
 
 The server tests start a private tmux server on a socket in a temporary
-directory and are skipped when `tmux` is not installed. The container build
-runs the same suite.
+directory and are skipped when `tmux` is not installed. They run twice: with
+tmux in the same process and against a pane host behind a Unix socket.
+Further tests put the client in front of a misbehaving pane host (garbage,
+oversized, deeply nested or trickling answers). The container build runs the
+same suite.
 
 ## Limitations
 
@@ -276,17 +364,27 @@ runs the same suite.
   Starting real agent CLIs is not part of this version.
 - **No TLS in the service.** Run it behind a TLS-terminating proxy or on a
   trusted LAN or loopback only.
-- **In-memory browser sessions and tickets.** A restart signs everyone out and
-  voids open tickets. In the example compose deployment the tmux server runs
-  inside the container, so the tmux sessions end with the container as well.
-- **One account for everything.** Processes in the sessions run under the
-  same uid as `fleetd`, in the same container. They can reach the tmux socket
-  (and so each other's panes), the audit file and the password hash. See
+- **In-memory browser sessions and tickets.** A restart of the web service
+  signs everyone out and voids open tickets. The tmux sessions live where the
+  tmux server runs — in the example compose deployment in the pane host
+  container — and end with it.
+- **A pane host is one trust domain.** The pane host and all programs in its
+  sessions run under one uid. A program in a session can type into the other
+  sessions of the same pane host without ticket or audit record, start and
+  end sessions, or replace the pane host's socket and give the web service
+  false answers. Run one pane host per trust level. See
   [docs/security.md](docs/security.md).
+- **One web service talks to one pane host.** Serving several pane hosts from
+  one web service is not part of this version.
+- **In the one-process layout there is no separation.** Session programs then
+  also reach the audit file, the password hash and the web service itself.
+- **No network for session programs in the example compose file.** Programs
+  that need the network do not work there as it is.
 - **The confirmation is two steps, not proof of a human.** Whoever holds the
   session cookie can perform both.
-- **Input text is logged in clear unless marked secret.** A secret typed into
-  a pane may also be echoed on its screen.
+- **Input text is logged in clear unless marked secret.** A secret still
+  passes through the pane host in clear and may be echoed on the pane's
+  screen.
 - **Behind a proxy, `source` is the proxy's address.** Forwarding headers are
   not evaluated; the per-source sign-in lock-out then applies to all clients
   together.
@@ -295,7 +393,7 @@ runs the same suite.
 ## License
 
 Apache-2.0; see [LICENSE](LICENSE). Source files carry
-`SPDX-License-Identifier: Apache-2.0`.
+`SPDX-License-Identifier: Apache-2.0`; the vendored xterm.js keeps its MIT licence.
 
 The vendored xterm.js in `static/vendor/xterm/` is licensed under the MIT
 license; see `static/vendor/xterm/LICENSE`.
