@@ -98,10 +98,17 @@ $("logout").addEventListener("click", async () => {
 
 let hosts = [];
 let hostsLoaded = 0;
+let busyHosts = false;
 
 async function loadProfiles() {
+  if (busyHosts) return;
+  busyHosts = true;
   hostsLoaded = Date.now();
-  hosts = await api("GET", "/api/hosts");
+  let fresh;
+  try { fresh = await api("GET", "/api/hosts"); } finally { busyHosts = false; }
+  const changed = JSON.stringify(fresh) !== JSON.stringify(hosts);
+  hosts = fresh;
+  if (!changed) return;
   const sel = $("hosts");
   const keep = sel.value;
   sel.replaceChildren();
@@ -113,7 +120,11 @@ async function loadProfiles() {
     sel.append(o);
   }
   if (hosts.some((h) => h.name === keep && h.reachable)) sel.value = keep;
-  const down = hosts.filter((h) => !h.reachable).map((h) => h.name);
+  else {
+    const first = hosts.find((h) => h.reachable);
+    if (first) sel.value = first.name;
+  }
+  const down = hosts.filter((h) => !h.reachable).map((h) => `${h.name} (${h.state})`);
   $("hosts-msg").textContent = down.length ? `Not reachable: ${down.join(", ")}` : "";
   fillProfiles();
 }
@@ -121,6 +132,7 @@ async function loadProfiles() {
 function fillProfiles() {
   const h = hosts.find((x) => x.name === $("hosts").value);
   const sel = $("profiles");
+  const keep = sel.value;
   sel.replaceChildren();
   for (const [name, desc] of Object.entries(h ? h.profiles : {})) {
     const o = document.createElement("option");
@@ -128,6 +140,7 @@ function fillProfiles() {
     o.textContent = `${name} — ${desc}`;
     sel.append(o);
   }
+  if (h && keep in h.profiles) sel.value = keep;
 }
 
 $("hosts").addEventListener("change", fillProfiles);
@@ -139,8 +152,12 @@ const sessionPath = (h, n) => `/api/hosts/${encodeURIComponent(h)}/sessions/${en
 async function refresh() {
   if (!csrf || busyList) return;
   busyList = true;
-  let sessions;
-  try { sessions = await api("GET", "/api/sessions"); } catch (_) { return; } finally { busyList = false; }
+  let sessions, hostStates;
+  try {
+    const r = await api("GET", "/api/sessions");
+    sessions = r.sessions;
+    hostStates = r.hosts;
+  } catch (_) { return; } finally { busyList = false; }
   const ul = $("sessions");
   ul.replaceChildren();
   for (const s of sessions) {
@@ -162,7 +179,12 @@ async function refresh() {
     li.addEventListener("click", () => select({ host: s.host, name: s.name }));
     ul.append(li);
   }
-  if (selected && !sessions.some((s) => s.host === selected.host && s.name === selected.name)) select(null);
+  // Deselect only if the pane host answered and the session is gone; a slow or failing
+  // pane host does not end the selection or an open confirmation.
+  if (selected && hostStates[selected.host] === "ok"
+      && !sessions.some((s) => s.host === selected.host && s.name === selected.name)) select(null);
+  const quiet = Object.entries(hostStates).filter(([, st]) => st !== "ok").map(([h, st]) => `${h} (${st})`);
+  $("hosts-msg").textContent = quiet.length ? `Not answering: ${quiet.join(", ")}` : "";
   if (Date.now() - hostsLoaded > 10000) loadProfiles().catch(() => {});
   loadAudit();
 }
@@ -192,6 +214,11 @@ function select(target) {
   selected = target;
   const name = target ? target.name : null;
   cancelPending();
+  // Text typed for one session must not be ready to go to another.
+  $("input-form").text.value = "";
+  $("input-form").secret.checked = false;
+  $("input-form").text.type = "text";
+  $("input-msg").textContent = "";
   $("detail-name").textContent = target ? `${target.name} @ ${target.host}` : "No session selected";
   $("detail-state").textContent = "";
   $("kill").hidden = !name;
@@ -209,12 +236,14 @@ function select(target) {
 }
 
 async function refreshScreen() {
-  if (!selected || !term || document.hidden || busyScreen) return;
-  busyScreen = true;
-  let s;
+  if (!selected || !term || document.hidden) return;
   const want = selected;
+  // The guard is per target: a slow pane host does not keep another session's view empty.
+  if (busyScreen === key(want.host, want.name)) return;
+  busyScreen = key(want.host, want.name);
+  let s;
   try { s = await api("GET", `${sessionPath(want.host, want.name)}/screen`); }
-  catch (_) { return; } finally { busyScreen = false; }
+  catch (_) { return; } finally { if (busyScreen === key(want.host, want.name)) busyScreen = false; }
   if (!term || selected !== want || s.name !== want.name || s.host !== want.host) return;
   if (term.cols !== s.width || term.rows !== s.height) term.resize(s.width, s.height);
   const body = s.content.replace(/\n$/, "").split("\n").join("\r\n");
@@ -238,10 +267,11 @@ $("create-form").addEventListener("submit", async (ev) => {
 });
 
 $("kill").addEventListener("click", async () => {
-  if (!selected || !confirm(`End session ${selected.name} on ${selected.host}? Its process is killed.`)) return;
+  const target = selected;
+  if (!target || !confirm(`End session ${target.name} on ${target.host}? Its process is killed.`)) return;
   try {
-    await api("DELETE", sessionPath(selected.host, selected.name));
-    select(null);
+    await api("DELETE", sessionPath(target.host, target.name));
+    if (selected === target) select(null);
   } catch (e) {
     $("input-msg").textContent = e.message;
   }
@@ -254,7 +284,9 @@ $("input-form").addEventListener("submit", async (ev) => {
   const secret = ev.target.secret.checked;
   const keys = [...$("keys").querySelectorAll("input:checked")].map((b) => b.value);
   try {
-    const r = await api("POST", `${sessionPath(selected.host, selected.name)}/input/prepare`, { text, keys, secret });
+    const target = selected;
+    const r = await api("POST", `${sessionPath(target.host, target.name)}/input/prepare`, { text, keys, secret });
+    if (selected !== target) return; // the selection changed meanwhile; do not show an old confirmation
     pending = { host: r.host, session: r.session, text: r.text, keys: r.keys, secret: r.secret, ticket: r.ticket };
     $("confirm-target").textContent = `${r.session} on pane host ${r.host} (pane ${r.pane})`;
     $("confirm-text").textContent = r.secret ? `(${r.text.length} characters, hidden)` : visible(r.text);
@@ -280,10 +312,12 @@ $("confirm-send").addEventListener("click", async () => {
   try {
     await api("POST", `${sessionPath(p.host, p.session)}/input/confirm`,
               { ticket: p.ticket, text: p.text, keys: p.keys, secret: p.secret });
-    $("input-form").text.value = "";
-    $("input-form").secret.checked = false;
-    $("input-form").text.type = "text";
-    $("input-msg").textContent = "";
+    if (selected && selected.host === p.host && selected.name === p.session) {
+      $("input-form").text.value = "";
+      $("input-form").secret.checked = false;
+      $("input-form").text.type = "text";
+      $("input-msg").textContent = "";
+    }
     refreshScreen();
     loadAudit();
   } catch (e) {

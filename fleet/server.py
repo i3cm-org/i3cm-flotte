@@ -15,7 +15,8 @@ import sys
 import threading
 import time
 import traceback
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
 
@@ -23,12 +24,14 @@ from . import __version__
 from .audit import AuditLog
 from .auth import Auth, BadPasswordHash, hash_password
 from .state import classify, sanitize_screen, strip_ansi
-from .panehost import HostLimit, HostServer, HostUnavailable, LocalHost, RemoteHost, UnknownProfile
+from .panehost import GuardedHost, HostLimit, HostServer, HostUnavailable, LocalHost, RemoteHost, UnknownProfile
 from .tmux import ALLOWED_KEYS, Tmux, TmuxError, check_text
 
 MAX_BODY = 64 * 1024
 MAX_CONNECTIONS = 64
 REQUEST_TIMEOUT = 15
+PREVIEW_LINE = 300  # characters per preview line; a pane host cannot inflate the list
+LIST_BUDGET = 3.0  # seconds a list request waits for the pane hosts before answering without the slow ones
 
 SESSION_PATH = re.compile(
     r"/api/hosts/([a-z0-9][a-z0-9-]{0,39})/sessions/([a-z0-9][a-z0-9-]{0,39})(/screen|/input/prepare|/input/confirm)?")
@@ -52,13 +55,35 @@ class HttpError(Exception):
 
 @dataclass
 class App:
-    hosts: dict  # pane host name -> LocalHost | RemoteHost, in display order
+    hosts: dict  # pane host name -> pane host, in display order; wrapped in GuardedHost
     auth: Auth
     audit: AuditLog
     static_dir: str
     secure_cookie: bool = False
     allowed_origins: frozenset = frozenset()
     allowed_hosts: frozenset = frozenset()  # empty: any Host header
+
+    pool: ThreadPoolExecutor = field(default_factory=lambda: ThreadPoolExecutor(16, thread_name_prefix="panehost"))
+
+    def __post_init__(self):
+        self.hosts = {n: h if isinstance(h, GuardedHost) else GuardedHost(h) for n, h in self.hosts.items()}
+
+    def gather(self, fn) -> tuple[dict, dict]:
+        """Run fn(name, host) for every pane host in parallel. Returns (results, states): a host that
+        fails is 'down', one that has not answered within LIST_BUDGET is 'slow'; neither delays the others."""
+        futures = {n: self.pool.submit(fn, n, h) for n, h in self.hosts.items()}
+        wait(futures.values(), timeout=LIST_BUDGET)
+        results, states = {}, {}
+        for n, f in futures.items():
+            if not f.done():
+                states[n] = "slow"
+            elif f.exception() is not None:
+                states[n] = "down"
+                results[n] = f.exception()
+            else:
+                states[n] = "ok"
+                results[n] = f.result()
+        return results, states
 
     @property
     def cookie_name(self) -> str:
@@ -312,21 +337,20 @@ class Handler(BaseHTTPRequestHandler):
                          {"Set-Cookie": self._cookie(sess.sid, 8 * 3600)})
 
     def list_sessions(self):
-        # One pane host that does not answer must not hide the others; GET /api/hosts shows its state.
-        out = []
-        for hn, h in self.app.hosts.items():
-            try:
-                sessions = h.list_sessions()
-            except TmuxError:
-                continue
-            for s in sessions:
+        # Pane hosts are asked in parallel; a slow or failing one does not delay or hide the others.
+        def one(hn, h):
+            entries = []
+            for s in h.list_sessions():
                 try:
                     plain = h.capture(s.pane_id, escapes=False)
                 except TmuxError:
                     plain = ""
                 lines = plain.rstrip("\n").split("\n")
-                out.append(self._session_entry(hn, s, plain, lines))
-        return self.json(200, out)
+                entries.append(self._session_entry(hn, s, plain, lines))
+            return entries
+        results, states = self.app.gather(one)
+        out = [e for hn in self.app.hosts if states[hn] == "ok" for e in results[hn]]
+        return self.json(200, {"sessions": out, "hosts": states})
 
     @staticmethod
     def _session_entry(hn, s, plain, lines):
@@ -334,21 +358,25 @@ class Handler(BaseHTTPRequestHandler):
                 "host": hn, "name": s.name, "width": s.width, "height": s.height,
                 "created": s.created, "activity": s.activity, "command": s.command,
                 "state": classify(plain, s.pane_dead),
-                "preview": sanitize_screen("\n".join(lines[-8:])),
+                "preview": sanitize_screen("\n".join(ln[:PREVIEW_LINE] for ln in lines[-8:])),
         }
 
     def list_hosts(self):
+        results, states = self.app.gather(lambda hn, h: h.profiles())
         out = []
-        for hn, h in self.app.hosts.items():
-            try:
-                out.append({"name": hn, "reachable": True, "profiles": h.profiles()})
-            except TmuxError as exc:
-                out.append({"name": hn, "reachable": False, "profiles": {}, "error": str(exc)})
+        for hn in self.app.hosts:
+            entry = {"name": hn, "state": states[hn], "reachable": states[hn] == "ok",
+                     "profiles": results[hn] if states[hn] == "ok" else {}}
+            if states[hn] == "down":
+                entry["error"] = str(results[hn])
+            out.append(entry)
         return self.json(200, out)
 
-    def _host(self, hn: str):
-        h = self.app.hosts.get(hn)
+    def _host(self, hn):
+        h = self.app.hosts.get(hn) if Tmux.valid_name(hn) else None
         if h is None:
+            if not Tmux.valid_name(hn):
+                raise HttpError(404, "host.not_found", "No such pane host", "GET /api/hosts lists the pane hosts.")
             raise HttpError(404, "host.not_found", f"No pane host {hn}", "GET /api/hosts lists the pane hosts.")
         return h
 
@@ -532,8 +560,7 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument("--port", type=int, default=int(env("FLEET_PORT", "18820")))
     serve.add_argument("--socket", default=env("FLEET_TMUX_SOCKET", "/run/fleet/tmux.sock"),
                        help="tmux socket when fleetd runs the sessions itself")
-    serve.add_argument("--pane-host", action="append",
-                       default=[p for p in env("FLEET_PANE_HOSTS", env("FLEET_PANE_HOST", "")).split(",") if p],
+    serve.add_argument("--pane-host", action="append", default=None,
                        help="NAME=SOCKET of a separate pane host (repeatable); then fleetd runs no tmux itself")
     serve.add_argument("--user", default=env("FLEET_USER", "admin"))
     serve.add_argument("--password-file", default=env("FLEET_PASSWORD_FILE", "/etc/fleet/password"))
@@ -581,6 +608,9 @@ def main(argv: list[str] | None = None) -> int:
     except BadPasswordHash as exc:
         print(f"fleet: {args.password_file}: {exc}", file=sys.stderr)
         return 2
+    # Flags replace the environment instead of adding to it.
+    if args.pane_host is None:
+        args.pane_host = [p for p in env("FLEET_PANE_HOSTS", "").split(",") if p]
     if args.pane_host:
         try:
             hosts = parse_pane_hosts(args.pane_host)
@@ -607,16 +637,24 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def parse_pane_hosts(specs: list[str]) -> dict:
-    """NAME=SOCKET entries; a bare SOCKET gets the name 'default'."""
+    """NAME=SOCKET entries. Names and sockets must be unique: one pane host under two names
+    would join two trust levels."""
     hosts: dict = {}
+    paths: set = set()
     for spec in specs:
         name, sep, path = spec.partition("=")
         if not sep:
-            name, path = "default", spec
+            raise ValueError(f"{spec!r}: expected NAME=SOCKET")
         if not Tmux.valid_name(name):
             raise ValueError(f"pane host name {name!r} must match [a-z0-9][a-z0-9-]{{0,39}}")
         if name in hosts:
             raise ValueError(f"pane host {name} given twice")
+        if not os.path.isabs(path):
+            raise ValueError(f"pane host {name}: socket must be an absolute path")
+        real = os.path.realpath(path)
+        if real in paths:
+            raise ValueError(f"pane host {name}: socket {path} is already used by another pane host")
+        paths.add(real)
         hosts[name] = RemoteHost(path)
     return hosts
 

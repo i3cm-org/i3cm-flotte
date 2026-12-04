@@ -26,11 +26,7 @@ x-hardening: &hardening
 # container and socket volume; add a service, a volume, a mount in web and an
 # entry in FLEET_PANE_HOSTS for another one.
 x-panehost: &panehost
-  image: ${FLEET_IMAGE:?image reference}
-  restart: unless-stopped
-  read_only: true
-  security_opt: ["no-new-privileges:true"]
-  cap_drop: ["ALL"]
+  <<: *hardening
   command: ["pane-host"]
   user: "10020:10030"
   network_mode: none
@@ -76,11 +72,8 @@ services:
       - alpha:/run/fleet-hosts/alpha:ro
       - beta:/run/fleet-hosts/beta:ro
     secrets: [fleet_password]
-    depends_on:
-      alpha:
-        condition: service_healthy
-      beta:
-        condition: service_healthy
+    # No depends_on: the web service starts without its pane hosts and shows
+    # each one as down until it answers; one broken pane host must not stop it.
   alpha:
     <<: *panehost
     volumes:

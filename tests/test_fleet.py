@@ -20,7 +20,7 @@ from fleet.audit import AuditLog  # noqa: E402
 from fleet.auth import Auth, BadPasswordHash, hash_password, verify_password  # noqa: E402
 from fleet.server import App, build_server, normalize_input  # noqa: E402
 from fleet.state import classify, sanitize_screen, strip_ansi  # noqa: E402
-from fleet.panehost import (HostLimit, HostRejected, HostServer, HostUnavailable, LocalHost,  # noqa: E402
+from fleet.panehost import (GuardedHost, HostLimit, HostRejected, HostServer, HostUnavailable, LocalHost,  # noqa: E402
                             RemoteHost, UnknownProfile, _session_from)
 from fleet.tmux import Tmux  # noqa: E402
 
@@ -255,7 +255,8 @@ class ServerTests(unittest.TestCase):
         cookie, _ = self.login()
         self.tmux._run("new-session", "-d", "-s", "Bad Name", "--", "/bin/sh", "-c", "sleep 30")
         try:
-            status, sessions, _ = self.req("GET", "/api/sessions", cookie=cookie)
+            status, listing, _ = self.req("GET", "/api/sessions", cookie=cookie)
+            sessions = listing["sessions"] if isinstance(listing, dict) else listing
             self.assertEqual(status, 200)
             self.assertNotIn("Bad Name", [s["name"] for s in sessions])
         finally:
@@ -366,7 +367,8 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 201)
         self.wait_for("demo", "Do you trust this folder?")
 
-        status, sessions, _ = self.req("GET", "/api/sessions", cookie=cookie)
+        status, listing, _ = self.req("GET", "/api/sessions", cookie=cookie)
+        sessions = listing["sessions"] if isinstance(listing, dict) else listing
         demo = next(s for s in sessions if s["name"] == "demo")
         self.assertEqual(demo["state"], "trust_prompt")
 
@@ -484,10 +486,10 @@ class RemoteServerTests(ServerTests):
         cookie, csrf = self.login()
         broken = RemoteHost(os.path.join(self.dir, "missing.sock"))
         app = self.server.RequestHandlerClass.app
-        saved, app.hosts = app.hosts, {"local": broken}
+        saved, app.hosts = app.hosts, {"local": GuardedHost(broken)}
         try:
             status, body, _ = self.req("GET", "/api/sessions", cookie=cookie)
-            self.assertEqual((status, body), (200, []))  # an unreachable host hides nothing else
+            self.assertEqual((status, body), (200, {"sessions": [], "hosts": {"local": "down"}}))
             status, hosts, _ = self.req("GET", "/api/hosts", cookie=cookie)
             self.assertEqual(hosts[0]["reachable"], False)
             status, body, _ = self.req("GET", "/api/hosts/local/sessions/x/screen", cookie=cookie)
@@ -516,7 +518,7 @@ class RemoteServerTests(ServerTests):
             remote.kill("wide")
 
     def app_host(self):
-        return self.server.RequestHandlerClass.app.hosts["local"]
+        return self.server.RequestHandlerClass.app.hosts["local"].inner
 
 
 class PaneHostRecordTests(unittest.TestCase):
@@ -628,6 +630,33 @@ class MultiHostTests(unittest.TestCase):
             cls.tmuxes[hn], hosts[hn] = t, RemoteHost(srv.path)
             cls.host_servers.append(srv)
         hosts["gone"] = RemoteHost(os.path.join(cls.dir, "gone.sock"))
+        # A pane host that accepts and then trickles: it must not delay or hide the others.
+        import socket as _socket
+        slow_path = os.path.join(cls.dir, "slow.sock")
+        cls.slow = _socket.socket(_socket.AF_UNIX)
+        cls.slow.bind(slow_path)
+        cls.slow.listen(16)
+
+        def trickle():
+            while True:
+                try:
+                    conn, _ = cls.slow.accept()
+                except OSError:
+                    return
+
+                def drip(c=conn):
+                    try:
+                        c.recv(65536)
+                        for b in b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n[]":
+                            c.sendall(bytes([b]))
+                            time.sleep(1)
+                    except OSError:
+                        pass
+                    finally:
+                        c.close()
+                threading.Thread(target=drip, daemon=True).start()
+        threading.Thread(target=trickle, daemon=True).start()
+        hosts["slow"] = RemoteHost(slow_path)
         cls.audit = AuditLog(os.path.join(cls.dir, "audit.jsonl"))
         app = App(hosts=hosts, auth=Auth(user="admin", password_hash=hash_password(PASSWORD, iterations=1000)),
                   audit=cls.audit, static_dir=STATIC)
@@ -638,6 +667,7 @@ class MultiHostTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.server.shutdown()
+        cls.slow.close()
         for srv in cls.host_servers:
             srv.shutdown()
             srv.server_close()
@@ -660,8 +690,8 @@ class MultiHostTests(unittest.TestCase):
         cookie, _ = self.login()
         status, hosts, _ = self.req("GET", "/api/hosts", cookie=cookie)
         self.assertEqual(status, 200)
-        self.assertEqual([(h["name"], h["reachable"]) for h in hosts],
-                         [("alpha", True), ("beta", True), ("gone", False)])
+        self.assertEqual([(h["name"], h["state"]) for h in hosts],
+                         [("alpha", "ok"), ("beta", "ok"), ("gone", "down"), ("slow", "slow")])
         self.assertIn("demo-agent", hosts[0]["profiles"])
 
     def test_create_needs_host_when_several(self):
@@ -674,6 +704,11 @@ class MultiHostTests(unittest.TestCase):
         self.assertEqual((status, body["error"]), (404, "host.not_found"))
         status, body, _ = self.req("GET", "/api/hosts/nope/sessions/q/screen", cookie=cookie)
         self.assertEqual((status, body["error"]), (404, "host.not_found"))
+        for bad in (["alpha"], "x" * 5000, 7):
+            status, body, _ = self.req("POST", "/api/sessions", {"host": bad, "name": "q", "profile": "clock"},
+                                       cookie=cookie, csrf=csrf)
+            self.assertIn(status, (400, 404))
+            self.assertLess(len(json.dumps(body)), 400)
 
     def test_same_name_on_two_hosts(self):
         cookie, csrf = self.login()
@@ -682,8 +717,16 @@ class MultiHostTests(unittest.TestCase):
                                        cookie=cookie, csrf=csrf)
             self.assertEqual((status, body), (201, {"host": hn, "name": "twin"}))
             self.wait_for(hn, "twin", "Do you trust this folder?")
-        status, sessions, _ = self.req("GET", "/api/sessions", cookie=cookie)
-        self.assertEqual(sorted((s["host"], s["name"]) for s in sessions), [("alpha", "twin"), ("beta", "twin")])
+        status, listing, _ = self.req("GET", "/api/sessions", cookie=cookie)
+        sessions = listing["sessions"] if isinstance(listing, dict) else listing
+        start = time.monotonic()
+        status, listing, _ = self.req("GET", "/api/sessions", cookie=cookie)
+        self.assertLess(time.monotonic() - start, 5)  # the slow pane host costs at most the list budget
+        self.assertEqual(sorted((s["host"], s["name"]) for s in listing["sessions"]),
+                         [("alpha", "twin"), ("beta", "twin")])
+        self.assertEqual(listing["hosts"]["alpha"], "ok")
+        self.assertEqual(listing["hosts"]["gone"], "down")
+        self.assertIn(listing["hosts"]["slow"], ("slow", "down"))
 
         body = {"text": "y", "keys": ["Enter"]}
         _, prep, _ = self.req("POST", "/api/hosts/alpha/sessions/twin/input/prepare", body, cookie=cookie, csrf=csrf)
@@ -701,6 +744,8 @@ class MultiHostTests(unittest.TestCase):
         sent = [r for r in self.audit.tail(50) if r["event"] == "input.sent"]
         self.assertEqual((sent[-1]["host"], sent[-1]["session"]), ("alpha", "twin"))
 
+        status, _, _ = self.req("GET", "/api/hosts/gone/sessions/twin/screen", cookie=cookie)
+        self.assertEqual(status, 503)
         for hn in ("alpha", "beta"):
             status, _, _ = self.req("DELETE", f"/api/hosts/{hn}/sessions/twin", cookie=cookie, csrf=csrf)
             self.assertEqual(status, 200)
@@ -708,13 +753,52 @@ class MultiHostTests(unittest.TestCase):
         self.assertEqual(killed[-2:], ["alpha", "beta"])
 
 
+class GuardTests(unittest.TestCase):
+    def test_cooldown_and_inflight_cap(self):
+        now = [100.0]
+        calls = []
+
+        class Flaky:
+            def profiles(self):
+                calls.append(1)
+                raise HostUnavailable("down")
+
+        g = GuardedHost(Flaky(), cooldown=10, clock=lambda: now[0])
+        with self.assertRaises(HostUnavailable):
+            g.profiles()
+        with self.assertRaises(HostUnavailable):
+            g.profiles()
+        self.assertEqual(len(calls), 1)  # second call did not reach the pane host
+        now[0] += 11
+        with self.assertRaises(HostUnavailable):
+            g.profiles()
+        self.assertEqual(len(calls), 2)
+
+        gate = threading.Event()
+
+        class Slow:
+            def profiles(self):
+                gate.wait(5)
+                return {}
+
+        g = GuardedHost(Slow(), max_inflight=1)
+        t = threading.Thread(target=g.profiles)
+        t.start()
+        time.sleep(0.1)
+        with self.assertRaises(HostUnavailable):
+            g.profiles()  # busy: fails at once instead of queueing
+        gate.set()
+        t.join()
+        self.assertFalse(g.down)  # busy is not a failure
+
+
 class PaneHostSpecTests(unittest.TestCase):
     def test_parse(self):
         from fleet.server import parse_pane_hosts
         hosts = parse_pane_hosts(["a=/run/a.sock", "b=/run/b.sock"])
         self.assertEqual({k: v.path for k, v in hosts.items()}, {"a": "/run/a.sock", "b": "/run/b.sock"})
-        self.assertEqual(list(parse_pane_hosts(["/run/x.sock"])), ["default"])
-        for bad in (["A=/x"], ["a=rel.sock"], ["a=/x", "a=/y"], ["bad name=/x"]):
+        for bad in (["A=/x"], ["a=rel.sock"], ["a=/x", "a=/y"], ["bad name=/x"], ["/run/x.sock"],
+                    ["a=/run/x.sock", "b=/run/x.sock"], ["a=/run/../run/x.sock", "b=/run/x.sock"]):
             with self.assertRaises(ValueError):
                 parse_pane_hosts(bad)
 

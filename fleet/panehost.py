@@ -408,3 +408,65 @@ class RemoteHost:
         if key not in ALLOWED_KEYS:
             raise ValueError(f"key {key!r} not allowed")
         self._call("POST", f"/v1/panes/{_q(pane_id)}/key", {"key": key})
+
+
+# ---- guard per pane host in the web service --------------------------------
+
+class GuardedHost:
+    """Wraps one pane host so that a slow or failing one cannot tie up the web service.
+
+    - At most ``max_inflight`` calls to this pane host run at once; more fail at once.
+    - After a call fails as unavailable, the pane host counts as down for
+      ``cooldown`` seconds and calls fail at once instead of waiting again.
+    """
+
+    def __init__(self, inner, max_inflight: int = 4, cooldown: float = 15.0, clock=time.monotonic):
+        self.inner = inner
+        self.cooldown = cooldown
+        self.clock = clock
+        self._slots = threading.BoundedSemaphore(max_inflight)
+        self._down_until = 0.0
+        self._lock = threading.Lock()
+
+    @property
+    def down(self) -> bool:
+        with self._lock:
+            return self.clock() < self._down_until
+
+    def _call(self, fn, *args, **kwargs):
+        if self.down:
+            raise HostUnavailable("pane host marked down after a failure; retried shortly")
+        if not self._slots.acquire(blocking=False):
+            raise HostUnavailable("pane host busy")
+        try:
+            return fn(*args, **kwargs)
+        except HostUnavailable:
+            with self._lock:
+                self._down_until = self.clock() + self.cooldown
+            raise
+        finally:
+            self._slots.release()
+
+    def profiles(self):
+        return self._call(self.inner.profiles)
+
+    def list_sessions(self):
+        return self._call(self.inner.list_sessions)[:MAX_SESSIONS * 2]
+
+    def get(self, name):
+        return next((s for s in self.list_sessions() if s.name == name), None)
+
+    def create(self, name, profile):
+        return self._call(self.inner.create, name, profile)
+
+    def kill(self, name):
+        return self._call(self.inner.kill, name)
+
+    def capture(self, pane_id, escapes=True):
+        return self._call(self.inner.capture, pane_id, escapes=escapes)
+
+    def send_text(self, pane_id, text):
+        return self._call(self.inner.send_text, pane_id, text)
+
+    def send_key(self, pane_id, key):
+        return self._call(self.inner.send_key, pane_id, key)
