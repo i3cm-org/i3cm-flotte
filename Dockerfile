@@ -19,8 +19,13 @@ RUN python3 -m unittest -v tests.test_fleet && touch /tmp/tests-passed
 FROM base AS runtime
 # Depends on the test stage, so a plain build runs the tests too.
 COPY --from=test /tmp/tests-passed /opt/fleet/.tests-passed
-RUN useradd -m -u 10010 -s /bin/bash fleet \
- && install -d -o fleet -m 0700 /run/fleet /var/lib/fleet /home/fleet/work
+# fleet (10010) runs the web service; panehost (10020) runs tmux and the session
+# programs in a separate container. They share only group 10030, for the socket.
+RUN groupadd -g 10030 fleetshare \
+ && useradd -m -u 10010 -s /bin/bash fleet \
+ && useradd -M -d /home/fleet/work -u 10020 -g 10030 -s /bin/bash panehost \
+ && install -d -o fleet -m 0700 /run/fleet /var/lib/fleet /home/fleet/work \
+ && install -d -o panehost -g fleetshare -m 0750 /run/fleet-host
 USER fleet
 ENV FLEET_HOST=0.0.0.0 FLEET_PORT=8080 FLEET_TMUX_SOCKET=/run/fleet/tmux.sock \
     FLEET_AUDIT=/var/lib/fleet/audit.jsonl FLEET_WORK_DIR=/home/fleet/work \

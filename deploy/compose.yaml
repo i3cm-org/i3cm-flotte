@@ -1,19 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
 # Example deployment. Set FLEET_IMAGE and FLEET_BIND in .env next to this file;
 # put the password hash (python3 -m fleet hash-password) into ./secrets/fleet_password.
+#
+# Two containers from one image:
+#   web       the web service, audit log and password hash; uid 10010
+#   panehost  tmux and the programs in the sessions; uid 10020, no network
+# They share only a small tmpfs volume with the pane host's Unix socket
+# (mode 0660, group 10030).
 name: fleet
+x-hardening: &hardening
+  image: ${FLEET_IMAGE:?image reference}
+  restart: unless-stopped
+  read_only: true
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: ["ALL"]
 services:
-  fleetd:
-    image: ${FLEET_IMAGE:?image reference}
-    restart: unless-stopped
-    read_only: true
-    security_opt: ["no-new-privileges:true"]
-    cap_drop: ["ALL"]
-    mem_limit: 512m
-    cpus: 1.0
-    pids_limit: 256
+  web:
+    <<: *hardening
+    command: ["serve"]
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 64
+    group_add: ["10030"]
     environment:
       FLEET_USER: ${FLEET_USER:-admin}
+      FLEET_PANE_HOST: /run/fleet-host/host.sock
       FLEET_ALLOWED_ORIGINS: ${FLEET_ALLOWED_ORIGINS:-}
       # Comma-separated Host headers to serve, e.g. "fleet.example" (browsers omit :443/:80); empty serves any.
       FLEET_ALLOWED_HOSTS: ${FLEET_ALLOWED_HOSTS:-}
@@ -21,16 +32,41 @@ services:
       FLEET_SECURE_COOKIE: ${FLEET_SECURE_COOKIE:-0}
     ports:
       - "${FLEET_BIND:?host:port to bind, LAN or 127.0.0.1 only}:8080"
-    # The image runs as uid 10010; tmpfs mounts must belong to it.
     tmpfs:
-      - /run/fleet:size=8m,mode=0700,uid=10010,gid=10010
-      - /home/fleet/work:size=64m,mode=0700,uid=10010,gid=10010
-      - /tmp:size=16m,mode=1777
+      - /tmp:size=8m,mode=1777
     volumes:
       - audit:/var/lib/fleet
+      - panehost:/run/fleet-host:ro
     secrets: [fleet_password]
+    depends_on: [panehost]
+  panehost:
+    <<: *hardening
+    command: ["pane-host"]
+    user: "10020:10030"
+    network_mode: none
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 256
+    environment:
+      FLEET_PANE_HOST: /run/fleet-host/host.sock
+      HOME: /home/fleet/work
+    tmpfs:
+      - /run/fleet:size=8m,mode=0700,uid=10020,gid=10030
+      - /home/fleet/work:size=64m,mode=0700,uid=10020,gid=10030
+      - /tmp:size=16m,mode=1777
+    volumes:
+      - panehost:/run/fleet-host
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket; s=socket.socket(socket.AF_UNIX); s.connect('/run/fleet-host/host.sock')"]
+      interval: 30s
+      timeout: 3s
 secrets:
   fleet_password:
     file: ./secrets/fleet_password
 volumes:
   audit:
+  panehost:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,mode=0750,uid=10020,gid=10030"

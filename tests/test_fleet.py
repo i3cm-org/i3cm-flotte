@@ -20,6 +20,7 @@ from fleet.audit import AuditLog  # noqa: E402
 from fleet.auth import Auth, BadPasswordHash, hash_password, verify_password  # noqa: E402
 from fleet.server import App, build_server, normalize_input  # noqa: E402
 from fleet.state import classify, sanitize_screen, strip_ansi  # noqa: E402
+from fleet.panehost import HostServer, LocalHost, RemoteHost, _session_from  # noqa: E402
 from fleet.tmux import Tmux  # noqa: E402
 
 HAS_TMUX = shutil.which("tmux") is not None
@@ -162,15 +163,22 @@ class ServerTests(unittest.TestCase):
         cls.dir = tempfile.mkdtemp(prefix="fleet-test-")
         cls.tmux = Tmux(os.path.join(cls.dir, "tmux.sock"))
         cls.audit = AuditLog(os.path.join(cls.dir, "audit.jsonl"))
-        app = App(tmux=cls.tmux, auth=Auth(user="admin", password_hash=hash_password(PASSWORD, iterations=1000)),
-                  audit=cls.audit, static_dir=STATIC, work_dir=cls.dir)
+        app = App(host=cls.make_host(), auth=Auth(user="admin", password_hash=hash_password(PASSWORD, iterations=1000)),
+                  audit=cls.audit, static_dir=STATIC)
         cls.server = build_server(app, "127.0.0.1", 0)
         cls.port = cls.server.server_address[1]
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
 
     @classmethod
+    def make_host(cls):
+        return LocalHost(cls.tmux, work_dir=cls.dir)
+
+    @classmethod
     def tearDownClass(cls):
         cls.server.shutdown()
+        if getattr(cls, "host_server", None):
+            cls.host_server.shutdown()
+            cls.host_server.server_close()
         cls.tmux.kill_server()
         shutil.rmtree(cls.dir, ignore_errors=True)
 
@@ -442,3 +450,60 @@ class ServerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(HAS_TMUX, "tmux not installed")
+class RemoteServerTests(ServerTests):
+    """The same tests with the sessions in a separate pane host behind a Unix socket."""
+
+    @classmethod
+    def make_host(cls):
+        path = os.path.join(cls.dir, "host.sock")
+        cls.host_server = HostServer(path, LocalHost(cls.tmux, work_dir=cls.dir))
+        threading.Thread(target=cls.host_server.serve_forever, daemon=True).start()
+        return RemoteHost(path)
+
+    def test_pane_host_socket_mode(self):
+        self.assertEqual(os.stat(self.host_server.path).st_mode & 0o777, 0o660)
+
+    def test_pane_host_checks_again(self):
+        remote = self.app_host()
+        with self.assertRaises(ValueError):
+            remote._call("POST", "/v1/sessions", {"name": "x", "profile": ["/bin/sh"]})
+        with self.assertRaises(ValueError):
+            remote._call("POST", "/v1/sessions", {"name": "Bad Name", "profile": "shell"})
+        with self.assertRaises(Exception):
+            remote._call("POST", "/v1/sessions", {"name": "x", "profile": "nope", "argv": ["/bin/sh"]})
+        with self.assertRaises(ValueError):
+            remote._call("POST", "/v1/panes/%1/key", {"key": "C-z"})
+        with self.assertRaises(ValueError):
+            remote._call("POST", "/v1/panes/%1/text", {"text": "a\x1b[31m"})
+        with self.assertRaises(ValueError):
+            remote._call("GET", "/v1/panes/1/capture")
+        self.assertIsNone(self.tmux.get("x"))
+
+    def test_pane_host_unreachable(self):
+        cookie, csrf = self.login()
+        broken = RemoteHost(os.path.join(self.dir, "missing.sock"))
+        app = self.server.RequestHandlerClass.app
+        saved, app.host = app.host, broken
+        try:
+            status, body, _ = self.req("GET", "/api/sessions", cookie=cookie)
+        finally:
+            app.host = saved
+        self.assertEqual(status, 503)
+        self.assertEqual(body["error"], "host.unavailable")
+
+    def app_host(self):
+        return self.server.RequestHandlerClass.app.host
+
+
+class PaneHostRecordTests(unittest.TestCase):
+    def test_client_drops_malformed_records(self):
+        good = {"name": "a", "session_id": "$1", "pane_id": "%3", "server_pid": "9", "width": 80,
+                "height": 24, "created": 1, "activity": 2, "pane_dead": False, "command": "sh"}
+        self.assertIsNotNone(_session_from(good))
+        self.assertIsNone(_session_from({**good, "name": "Bad\nName"}))
+        self.assertIsNone(_session_from({**good, "pane_id": "%3;kill-server"}))
+        self.assertIsNone(_session_from({**good, "width": "wide"}))
+        self.assertIsNone(_session_from({k: v for k, v in good.items() if k != "pane_id"}))

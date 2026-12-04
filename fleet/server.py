@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 import traceback
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
 
@@ -23,21 +23,12 @@ from . import __version__
 from .audit import AuditLog
 from .auth import Auth, BadPasswordHash, hash_password
 from .state import classify, sanitize_screen, strip_ansi
+from .panehost import HostLimit, HostServer, LocalHost, RemoteHost, UnknownProfile
 from .tmux import ALLOWED_KEYS, Tmux, TmuxError, check_text
 
 MAX_BODY = 64 * 1024
-MAX_SESSIONS = 8
 MAX_CONNECTIONS = 64
 REQUEST_TIMEOUT = 15
-
-DEFAULT_PROFILES = {
-    "shell": {"argv": ["/bin/bash", "--norc", "--noprofile", "-i"],
-              "description": "Interactive bash without rc files"},
-    "clock": {"argv": ["/bin/sh", "-c", "while :; do date -u +%H:%M:%S; sleep 1; done"],
-              "description": "Prints the time every second"},
-    "demo-agent": {"argv": [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "demo.py")],
-                   "description": "Stand-in agent that asks a trust question"},
-}
 
 SESSION_PATH = re.compile(r"/api/sessions/([a-z0-9][a-z0-9-]{0,39})(/screen|/input/prepare|/input/confirm)?")
 
@@ -60,16 +51,13 @@ class HttpError(Exception):
 
 @dataclass
 class App:
-    tmux: Tmux
+    host: LocalHost | RemoteHost
     auth: Auth
     audit: AuditLog
     static_dir: str
-    profiles: dict = field(default_factory=lambda: {k: dict(v) for k, v in DEFAULT_PROFILES.items()})
-    work_dir: str | None = None
     secure_cookie: bool = False
     allowed_origins: frozenset = frozenset()
     allowed_hosts: frozenset = frozenset()  # empty: any Host header
-    create_lock: threading.Lock = field(default_factory=threading.Lock)
 
     @property
     def cookie_name(self) -> str:
@@ -148,6 +136,8 @@ class Handler(BaseHTTPRequestHandler):
             self.error(exc.status, exc.error_id, exc.description, exc.hint)
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
+        except TmuxError as exc:  # pane host or tmux not reachable outside the handled spots
+            self.error(503, "host.unavailable", str(exc), "Check the pane host.")
         except Exception:  # noqa: BLE001 - last line of defence: answer, log, keep serving
             traceback.print_exc()
             try:
@@ -248,7 +238,10 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/"):
             self._session(mutating=False)
             if path == "/api/profiles":
-                return self.json(200, {k: v["description"] for k, v in self.app.profiles.items()})
+                try:
+                    return self.json(200, self.app.host.profiles())
+                except TmuxError as exc:
+                    raise HttpError(503, "host.unavailable", str(exc)) from None
             if path == "/api/sessions":
                 return self.list_sessions()
             if path == "/api/audit":
@@ -284,10 +277,10 @@ class Handler(BaseHTTPRequestHandler):
         if not m or m.group(2):
             raise HttpError(404, "route.unknown", "No such endpoint")
         name = m.group(1)
-        if self.app.tmux.get(name) is None:
+        if self.app.host.get(name) is None:
             raise HttpError(404, "session.not_found", f"No session {name}")
         try:
-            self.app.tmux.kill_session(name)
+            self.app.host.kill(name)
         except TmuxError as exc:
             raise HttpError(500, "session.kill_failed", str(exc)) from None
         self.app.audit.write("session.killed", user=sess.user, session=name, source=self.source)
@@ -316,9 +309,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def list_sessions(self):
         out = []
-        for s in self.app.tmux.list_sessions():
+        for s in self.app.host.list_sessions():
             try:
-                plain = self.app.tmux.capture(s.pane_id, escapes=False)
+                plain = self.app.host.capture(s.pane_id, escapes=False)
             except TmuxError:
                 plain = ""
             lines = plain.rstrip("\n").split("\n")
@@ -331,11 +324,11 @@ class Handler(BaseHTTPRequestHandler):
         return self.json(200, out)
 
     def screen(self, name: str):
-        s = self.app.tmux.get(name)
+        s = self.app.host.get(name)
         if s is None:
             raise HttpError(404, "session.not_found", f"No session {name}")
         try:
-            content = self.app.tmux.capture(s.pane_id, escapes=True)
+            content = self.app.host.capture(s.pane_id, escapes=True)
         except TmuxError as exc:
             raise HttpError(503, "session.capture_failed", str(exc)) from None
         return self.json(200, {
@@ -347,23 +340,24 @@ class Handler(BaseHTTPRequestHandler):
     def create_session(self, sess):
         body = self._body()
         name, profile = body.get("name", ""), body.get("profile", "")
-        if not isinstance(profile, str) or profile not in self.app.profiles:
-            raise HttpError(400, "session.profile_unknown", f"Unknown profile {profile!r}",
-                            f"Use one of: {', '.join(sorted(self.app.profiles))}.")
+        if not isinstance(profile, str):
+            raise HttpError(400, "session.profile_unknown", "profile must be a string")
         if not Tmux.valid_name(name):
             raise HttpError(400, "session.bad_name", "session name must match [a-z0-9][a-z0-9-]{0,39}")
-        with self.app.create_lock:
-            if len(self.app.tmux.list_sessions()) >= MAX_SESSIONS:
-                raise HttpError(409, "session.limit", f"At most {MAX_SESSIONS} sessions", "End a session first.")
-            try:
-                self.app.tmux.new_session(name, list(self.app.profiles[profile]["argv"]), cwd=self.app.work_dir)
-            except TmuxError as exc:
-                raise HttpError(409, "session.create_failed", str(exc)) from None
+        try:
+            self.app.host.create(name, profile)
+        except UnknownProfile:
+            raise HttpError(400, "session.profile_unknown", f"Unknown profile {profile!r}",
+                            "GET /api/profiles lists the profiles.") from None
+        except HostLimit as exc:
+            raise HttpError(409, "session.limit", str(exc), "End a session first.") from None
+        except TmuxError as exc:
+            raise HttpError(409, "session.create_failed", str(exc)) from None
         self.app.audit.write("session.created", user=sess.user, session=name, profile=profile, source=self.source)
         return self.json(201, {"name": name})
 
     def _live_pane(self, name: str):
-        s = self.app.tmux.get(name)
+        s = self.app.host.get(name)
         if s is None:
             raise HttpError(404, "session.not_found", f"No session {name}")
         if s.pane_dead:
@@ -394,7 +388,7 @@ class Handler(BaseHTTPRequestHandler):
             text, keys, secret, payload = normalize_input(body)
         except ValueError as exc:
             raise HttpError(400, "input.invalid", str(exc)) from None
-        s = self.app.tmux.get(name)
+        s = self.app.host.get(name)
         target = self._target(s) if s else f"{name}/-/-"
         ticket = body.get("ticket", "")
         if not isinstance(ticket, str) or not self.app.auth.redeem_ticket(sess, ticket, target, payload):
@@ -407,7 +401,7 @@ class Handler(BaseHTTPRequestHandler):
             self.app.audit.write("input.rejected", user=sess.user, session=name, source=self.source,
                                  reason="exited")
             raise HttpError(409, "session.exited", f"The process in {name} has ended")
-        before = self.app.tmux.capture(s.pane_id, escapes=False)
+        before = self.app.host.capture(s.pane_id, escapes=False)
         record = dict(user=sess.user, session=name, pane=s.pane_id, source=self.source, keys=keys,
                       before_sha256=hashlib.sha256(before.encode()).hexdigest(), **text_record(text, secret))
         # Log the intent first: if the log cannot be written, nothing is sent.
@@ -418,16 +412,16 @@ class Handler(BaseHTTPRequestHandler):
                             "Nothing was sent. Fix the audit volume.") from None
         sent_keys = []
         try:
-            self.app.tmux.send_text(s.pane_id, text)
+            self.app.host.send_text(s.pane_id, text)
             for key in keys:
-                self.app.tmux.send_key(s.pane_id, key)
+                self.app.host.send_key(s.pane_id, key)
                 sent_keys.append(key)
         except (TmuxError, ValueError) as exc:
             self.app.audit.write("input.failed", **record, error=str(exc), keys_sent=sent_keys)
             raise HttpError(500, "input.failed", str(exc), "Part of the input may have reached the pane.") from None
         time.sleep(0.3)
         try:
-            after = self.app.tmux.capture(s.pane_id, escapes=False)
+            after = self.app.host.capture(s.pane_id, escapes=False)
         except TmuxError:
             after = ""
         self.app.audit.write("input.sent", **record, after_sha256=hashlib.sha256(after.encode()).hexdigest())
@@ -489,7 +483,10 @@ def main(argv: list[str] | None = None) -> int:
     env = os.environ.get
     serve.add_argument("--host", default=env("FLEET_HOST", "127.0.0.1"))
     serve.add_argument("--port", type=int, default=int(env("FLEET_PORT", "18820")))
-    serve.add_argument("--socket", default=env("FLEET_TMUX_SOCKET", "/run/fleet/tmux.sock"))
+    serve.add_argument("--socket", default=env("FLEET_TMUX_SOCKET", "/run/fleet/tmux.sock"),
+                       help="tmux socket when fleetd runs the sessions itself")
+    serve.add_argument("--pane-host", default=env("FLEET_PANE_HOST"),
+                       help="Unix socket of a separate pane host; then fleetd runs no tmux itself")
     serve.add_argument("--user", default=env("FLEET_USER", "admin"))
     serve.add_argument("--password-file", default=env("FLEET_PASSWORD_FILE", "/etc/fleet/password"))
     serve.add_argument("--audit", default=env("FLEET_AUDIT", "/var/lib/fleet/audit.jsonl"))
@@ -502,6 +499,11 @@ def main(argv: list[str] | None = None) -> int:
                        default=[o for o in env("FLEET_ALLOWED_ORIGINS", "").split(",") if o])
     serve.add_argument("--allowed-host", action="append",
                        default=[h for h in env("FLEET_ALLOWED_HOSTS", "").split(",") if h])
+    host = sub.add_parser("pane-host", help="run the pane host (tmux and the session programs)")
+    host.add_argument("--listen", default=env("FLEET_PANE_HOST", "/run/fleet-host/host.sock"),
+                      help="Unix socket to listen on")
+    host.add_argument("--socket", default=env("FLEET_TMUX_SOCKET", "/run/fleet/tmux.sock"))
+    host.add_argument("--work-dir", default=env("FLEET_WORK_DIR"))
     args = parser.parse_args(argv)
 
     if args.cmd == "hash-password":
@@ -511,11 +513,13 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         print(hash_password(pw))
         return 0
+    if args.cmd == "pane-host":
+        return run_pane_host(args)
     if args.cmd != "serve":
         parser.print_help()
         return 2
 
-    if not os.path.isabs(args.socket):
+    if not args.pane_host and not os.path.isabs(args.socket):
         print("fleet: --socket must be an absolute path", file=sys.stderr)
         return 2
     try:
@@ -529,14 +533,39 @@ def main(argv: list[str] | None = None) -> int:
     except BadPasswordHash as exc:
         print(f"fleet: {args.password_file}: {exc}", file=sys.stderr)
         return 2
-    os.makedirs(os.path.dirname(args.socket), mode=0o700, exist_ok=True)
+    if args.pane_host:
+        try:
+            pane_host = RemoteHost(args.pane_host)
+        except ValueError as exc:
+            print(f"fleet: --pane-host: {exc}", file=sys.stderr)
+            return 2
+        where = f"pane host {args.pane_host}"
+    else:
+        os.makedirs(os.path.dirname(args.socket), mode=0o700, exist_ok=True)
+        pane_host = LocalHost(Tmux(args.socket), work_dir=args.work_dir)
+        where = f"tmux socket {args.socket}"
     app = App(
-        tmux=Tmux(args.socket), auth=auth, audit=AuditLog(args.audit), static_dir=args.static,
-        work_dir=args.work_dir, secure_cookie=args.secure_cookie,
+        host=pane_host, auth=auth, audit=AuditLog(args.audit), static_dir=args.static,
+        secure_cookie=args.secure_cookie,
         allowed_origins=frozenset(args.allowed_origin), allowed_hosts=frozenset(args.allowed_host),
     )
     server = build_server(app, args.host, args.port)
-    print(f"fleetd {__version__} listening on {args.host}:{args.port}, tmux socket {args.socket}", flush=True)
+    print(f"fleetd {__version__} listening on {args.host}:{args.port}, {where}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+def run_pane_host(args) -> int:
+    for path in (args.listen, args.socket):
+        if not os.path.isabs(path):
+            print("fleet: socket paths must be absolute", file=sys.stderr)
+            return 2
+    os.makedirs(os.path.dirname(args.socket), mode=0o700, exist_ok=True)
+    server = HostServer(args.listen, LocalHost(Tmux(args.socket), work_dir=args.work_dir))
+    print(f"fleet pane host {__version__} on {args.listen}, tmux socket {args.socket}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
