@@ -11,6 +11,10 @@ Version 0.3.0 is an early stage: it starts sessions only from a fixed list of
 built-in profiles (one of them, `shell`, is an interactive shell) and has a
 single user. See [Limitations](#limitations).
 
+The built-in sign-in, storage and web interface are transitional: `fleetd` is
+being turned into a module of i3cm, which will provide sign-in, rights, audit
+and the user interface.
+
 - Python 3.9 or later, standard library only; the only runtime dependency is `tmux`.
 - The browser view uses a vendored copy of xterm.js as a read-only terminal.
 - `fleetd` talks only to its own tmux server, on a dedicated socket and with
