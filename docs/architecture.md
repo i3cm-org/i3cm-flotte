@@ -1,0 +1,219 @@
+# Architecture
+
+`fleetd` watches and steers command-line programs — typically AI coding
+agents — that run in tmux sessions. People see every session in a browser;
+writing to a pane needs an explicit, audited approval. This page explains how
+the parts of version 0.3.0 fit together, and what is planned next.
+
+```mermaid
+flowchart TB
+  Browser["Browser<br/>read-only terminal view,<br/>input form with preview"]
+  subgraph Web["Web service: python3 -m fleet serve"]
+    API["HTTP API /api<br/>sign-in, CSRF, Origin, Host"]
+    Tickets["Approval tickets<br/>(in memory)"]
+    Audit[("Audit log<br/>JSON lines")]
+    Guard["One guard per pane host<br/>4 calls in flight, 15 s cool-down"]
+  end
+  subgraph HostA["Pane host alpha: python3 -m fleet pane-host"]
+    TA["Own tmux server<br/>fixed profiles"]
+    PA["Session programs"]
+  end
+  subgraph HostB["Pane host beta"]
+    TB["Own tmux server"]
+    PB["Session programs"]
+  end
+  Browser -->|HTTP, session cookie| API
+  API --> Tickets
+  API --> Audit
+  API --> Guard
+  Guard -->|HTTP over Unix socket| TA
+  Guard -->|HTTP over Unix socket| TB
+  TA --> PA
+  TB --> PB
+```
+
+## The parts
+
+| Part | Command | Holds | Does not hold |
+|---|---|---|---|
+| **Web service** | `python3 -m fleet serve` | sign-in, browser sessions, CSRF tokens, approval tickets, audit log, password hash, browser UI | tmux, session programs (with separate pane hosts) |
+| **Pane host** | `python3 -m fleet pane-host` | one tmux server of its own, the programs in its sessions, the profile table, the session limit | sign-in, audit log, password hash, network (in the example deployment) |
+| **Browser UI** | static files served by the web service | nothing durable; a vendored xterm.js shows panes read-only | — |
+
+Both commands come from one Python package (`fleet`, standard library only)
+and one container image. The only runtime dependency is `tmux`.
+
+### Two layouts
+
+- **One process.** `serve` without `--pane-host` runs tmux itself, as a single
+  pane host named `local`. Session programs run under the account of the web
+  service. For trying it out.
+- **Separate pane hosts.** `serve --pane-host NAME=SOCKET` (repeatable) talks
+  to any number of pane hosts and runs no tmux itself. The example compose
+  file runs the web service and two pane hosts, `alpha` and `beta`, in three
+  containers; the pane hosts have no network.
+
+### Own tmux server
+
+Every pane host — and the web service in the one-process layout — talks only
+to its own tmux server: a dedicated socket (`-S`), its own configuration
+(`fleet/tmux.conf`, `-f`), and no `TMUX*` variables in the environment. The
+default tmux server of the account and its configuration are never touched.
+Only sessions whose names match `[a-z0-9][a-z0-9-]{0,39}` are listed or
+addressed.
+
+### Profiles instead of commands
+
+A session is started from a named profile (`shell`, `clock`, `demo-agent`).
+The command line comes from the pane host's own table; no API takes a command,
+an argument vector, a path or an environment. A pane host runs at most 8
+sessions.
+
+## How the parts talk
+
+**Browser to web service.** HTTP with a session cookie. State-changing
+requests also need an acceptable `Origin` and the CSRF token. The UI polls:
+the session list every 2 seconds, the selected pane about every 0.7 seconds.
+See [developer/api.md](developer/api.md).
+
+**Web service to pane host.** HTTP/1.0 with JSON over the pane host's Unix
+socket, one request per connection. The pane host offers seven calls: list
+profiles, list sessions, create a session from a profile, end a session,
+capture a pane, send literal text to a pane, send one key to a pane. It does
+not authenticate its client; access is the file mode of the socket (0660,
+owner and one group). It checks every argument again. See
+[developer/api.md](developer/api.md#pane-host-api).
+
+The web service treats every answer of a pane host as untrusted: one 12-second
+deadline per call, size limits per answer, only well-formed records accepted,
+error texts cut and cleaned.
+
+**Several pane hosts.** Each pane host is a name and a socket fixed at start.
+A session is addressed by pane host and name
+(`/api/hosts/{host}/sessions/{name}`); the same name on two pane hosts is two
+sessions. List requests ask all pane hosts in parallel and answer within
+3 seconds, reporting each pane host as `ok`, `slow` or `down`. A guard per
+pane host allows at most 4 calls in flight and stops asking for 15 seconds
+after a failure, so one slow pane host does not block the others.
+
+## Writing to a pane
+
+1. **Prepare.** The browser sends text and named keys. The web service checks
+   them and returns a one-time ticket bound to the browser session, the pane
+   host, the tmux server process, the session id and creation time, the pane
+   id and a hash of the input.
+2. **Confirm.** The browser shows the exact input and sends the ticket back
+   with the same input. Within 120 seconds, once, from the same browser
+   session, for the same pane and input, the web service writes
+   `input.attempt` to the audit log, sends the text literally and then the
+   keys to the pane id, and writes `input.sent`.
+
+If the audit log cannot be written, nothing is sent. `fleetd` never sends a
+key on its own; the state badge (`running`, `trust_prompt`, `auth_prompt`,
+`exited`) is a hint for the person watching. Details:
+[tenant-admin/README.md](tenant-admin/README.md#approving-input).
+
+## Data and state
+
+| Data | Where | Lifetime |
+|---|---|---|
+| Password hash | file (`--password-file`), read at start | until replaced |
+| Audit log | JSON-lines file (`--audit`), appended with `O_APPEND`, mode 0600 | grows without bound, not rotated |
+| Browser sessions, CSRF tokens, tickets | memory of the web service | 8 hours (sessions), 120 seconds (tickets); lost on restart |
+| Pane host configuration | command line or environment of the web service | fixed until restart |
+| tmux sessions and their programs | the pane host's tmux server | until ended, or until the pane host stops |
+| Pane host trace | standard output of the pane host, one line per changing call | as kept by the container runtime |
+| Work files of the session programs | working directory of the pane host (`/work`, tmpfs in the example) | lost with the container in the example |
+
+Screen content is never written to the audit log; input records keep SHA-256
+hashes of the screen before and after.
+
+## Limits of this version
+
+- **State detection is a hint.** A text-pattern match over the last three
+  non-empty lines of the visible screen. It lags by one polling interval,
+  misses prompts not in its list, and any program can print matching text.
+- **Polling view, no live stream.** Output between two snapshots can be
+  missed; there is no scrollback.
+- **Single user.** One user name and one password hash; no roles.
+- **Fixed profiles.** Sessions start only from the built-in list. Starting real
+  agent CLIs is not part of this version.
+- **No TLS in the service.** Run it behind a TLS-terminating proxy, or on
+  loopback or a trusted LAN only.
+- **In-memory browser sessions and tickets.** A restart of the web service
+  signs everyone out and voids open tickets.
+- **A pane host is one trust domain.** A program in a session can type into
+  the other sessions of the same pane host without ticket or audit record, and
+  can give the web service false answers. Run one pane host per trust level.
+  See [operator/security.md](operator/security.md#residual-risks).
+- **Pane hosts are fixed at start.** Adding one means restarting the web
+  service.
+- **A pane host that does not answer disappears from the list** while it is
+  `slow` or `down`.
+- **No separation in the one-process layout.** Session programs then reach the
+  audit file, the password hash and the web service itself.
+- **No network for session programs in the example compose file.** Programs
+  that need the network do not work there as it is.
+- **The confirmation is two steps, not proof of a human.** Whoever holds the
+  session cookie can perform both.
+- **Input text is logged in clear unless marked secret.** A secret still passes
+  through the pane host in clear and may be echoed on the pane's screen.
+- **Behind a proxy, `source` is the proxy's address.** Forwarding headers are
+  not evaluated; the per-source sign-in lock-out then applies to all clients
+  together.
+- **The audit log grows without bound.**
+
+## Planned: flotte as an i3cm module
+
+> **Planned, not built.** This section describes a design in progress for
+> the `flotte` module of i3cm. Nothing in it exists in 0.3.0, names and
+> details may change, and no release date is promised. The decision is
+> recorded as proposed in [decisions/0011](decisions/0011-become-an-i3cm-module-with-a-fleet-drone.md).
+
+The built-in sign-in, storage, audit log and web UI of `fleetd` are
+transitional. In the planned design the i3cm kernel
+([i3cm-base](https://github.com/i3cm-org/i3cm-base), see its
+[documentation](https://github.com/i3cm-org/i3cm-base/tree/main/docs) for
+kernel, rooms, profiles and drones) provides them, and
+`fleetd` splits into two pieces:
+
+- **The module `flotte`** brings types, operations, profiles and pages into
+  the kernel. It runs no service of its own.
+- **A fleet drone** per fleet runs the pane host: the tmux servers, the agent
+  programs and the fixed start profiles. The drone's runner starts the session
+  host in tmux; each tmux session holds one agent harness (the program that
+  runs an AI agent, such as a coding-agent CLI). It opens only outgoing connections
+  to the kernel and has no port reachable from outside.
+
+What carries over from 0.3: the pane host with its own tmux server and fixed
+profiles, state detection, binding an input to one exact pane, limits on what
+a pane host may answer, and the container hardening.
+
+**The kernel holds the objects.** Fleets, agents and sessions with their state
+become kernel objects with versions. Requests to the drone (show a screen,
+start or stop a session) and approved inputs are objects too; the drone reads
+them from the kernel and reports results back. The drone trusts no message,
+only the kernel object.
+
+**Pane view and keystrokes go through the kernel**, with its rights and its
+audit:
+
+- **Viewers** get a snapshot of the pane: the state always, the screen at
+  state changes and on request. A live view is a later step.
+- **The person who started a session may write to it** and can pass that
+  right on to others.
+- **Every input is audited** in the kernel: who asked, what was shown, who
+  approved, what the drone reported. The rule "prepare, show, confirm, then
+  send to the pane that was seen or to none" stays.
+
+**Isolation per agent.**
+
+- **One agent harness per tmux session**, so that one session is one agent.
+- **One isolated uid per agent.** Session programs then reach neither the
+  pane host's socket nor another agent's home directory. This closes the
+  0.3 gap that a program can type into its neighbours' sessions.
+
+The rights to view a fleet and start sessions then come from kernel profiles
+assigned to people and groups on the room of a fleet, instead of the single
+user of 0.3; the right to write to a session follows its starter, who may
+pass it on.

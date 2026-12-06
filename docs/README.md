@@ -1,0 +1,21 @@
+# Documentation
+
+Where to start, by what you want to do. The documentation describes `fleetd`
+0.3.0 as it is built. Parts marked **planned** are designed but not built.
+
+| You want to | Read |
+|---|---|
+| Understand how the parts fit together | [architecture.md](architecture.md), then [decisions/](decisions/README.md) for why |
+| Run fleetd | [operator/README.md](operator/README.md), [operator/configuration.md](operator/configuration.md) |
+| Upgrade from 0.2 | [operator/README.md](operator/README.md#upgrade-from-02-to-03) |
+| Know what is protected and what is not | [operator/security.md](operator/security.md) |
+| Decide who may start sessions and send input | [tenant-admin/README.md](tenant-admin/README.md) |
+| Call the HTTP API from a program | [developer/README.md](developer/README.md), [developer/api.md](developer/api.md) |
+| See where fleetd is going | [architecture.md](architecture.md#planned-flotte-as-an-i3cm-module), [decisions/0011](decisions/0011-become-an-i3cm-module-with-a-fleet-drone.md) |
+
+## Quickstart
+
+Run `fleetd` on your machine in a few commands: see
+[operator/README.md](operator/README.md#run-locally) (local run with Python and
+`tmux`) or [operator/README.md](operator/README.md#install-with-compose) (two
+containers with compose).

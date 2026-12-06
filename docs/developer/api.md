@@ -39,7 +39,8 @@ sessions are under `/api/hosts/local/sessions/…`.
 - `HEAD` is handled like `GET` without a response body.
 - The server answers with HTTP/1.0 and closes the connection after each
   response. A connection times out after 15 seconds of inactivity.
-- Every response carries the security headers listed in `security.md`,
+- Every response carries the security headers listed in
+  [operator/security.md](../operator/security.md#browser-hardening),
   including `Cache-Control: no-store`.
 - `Authorization` headers are ignored; there are no API tokens.
 - `{host}` is the name of a pane host and `{name}` a session name; both match
@@ -248,7 +249,7 @@ from one pane host.
 | `created`, `activity` | Unix time in seconds, as reported by tmux for the session. |
 | `command` | Current command of the pane, as reported by tmux. From a separate pane host: cut to 64 characters, control characters replaced. |
 | `state` | `running`, `trust_prompt`, `auth_prompt` or `exited`. A hint derived from the last three non-empty lines of the visible text. |
-| `preview` | Last 8 lines of the visible screen as plain text without control characters other than newline and tab, each cut to 300 characters; empty if the capture failed. |
+| `preview` | Last 8 lines of the visible screen, captured as plain text and each cut to 300 characters, then filtered like `content` of the screen endpoint (SGR sequences, newline and tab are the only control sequences that can remain, and only if a separate pane host sends them); empty if the capture failed. |
 
 ### POST /api/sessions
 
@@ -336,8 +337,9 @@ Audit event on success: `session.killed`.
 
 ## Input
 
-Input needs both calls, in this order, from the same browser session. See the
-README for the concept.
+Input needs both calls, in this order, from the same browser session. The
+concept is described in
+[tenant-admin/README.md](../tenant-admin/README.md#approving-input).
 
 Both calls take the same input fields:
 
@@ -430,7 +432,8 @@ skipped.
 ]
 ```
 
-Record fields per event are listed in the README.
+Record fields per event are listed in
+[operator/README.md](../operator/README.md#audit-log).
 
 ## Pane host API
 

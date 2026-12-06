@@ -212,7 +212,8 @@ badge in the UI.
 
 Sign-in, failed sign-in, sign-out, rejected requests, session start and end,
 and every attempted, sent, failed or rejected input are appended to a
-JSON-lines file, created with mode 0600 at the first event. The format is described in the README.
+JSON-lines file, created with mode 0600 at the first event. The format is described in
+[README.md](README.md#audit-log).
 
 - The intent is logged first: `input.attempt` is written before anything is
   sent. If that write fails, the request ends with 503 `audit.unavailable`
