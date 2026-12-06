@@ -165,16 +165,18 @@ hashes of the screen before and after.
 
 ## Planned: flotte as an i3cm module
 
-> **Planned, not built.** This section describes a design in progress for
-> the `flotte` module of i3cm. Nothing in it exists in 0.3.0, names and
-> details may change, and no release date is promised. The decision is
-> recorded as proposed in [decisions/0011](decisions/0011-become-an-i3cm-module-with-a-fleet-drone.md).
+> **Planned, not built.** This section describes the specified design of the
+> `flotte` module of i3cm. Nothing in it exists in 0.3.0, names and details
+> may change, and no release date is promised. The decisions are recorded in
+> [decisions/0011](decisions/0011-become-an-i3cm-module-with-a-fleet-drone.md)
+> to [0015](decisions/0015-waking-an-agent.md).
 
 The built-in sign-in, storage, audit log and web UI of `fleetd` are
 transitional. In the planned design the i3cm kernel
 ([i3cm-base](https://github.com/i3cm-org/i3cm-base), see its
 [documentation](https://github.com/i3cm-org/i3cm-base/tree/main/docs) for
-kernel, rooms, profiles and drones) provides them, and
+kernel, rooms, profiles and drones) provides them, and `flotte` is a module on
+top of the i3cm module a2a ([i3cm-a2a](https://github.com/i3cm-org/i3cm-a2a)).
 `fleetd` splits into two pieces:
 
 - **The module `flotte`** brings types, operations, profiles and pages into
@@ -182,36 +184,61 @@ kernel, rooms, profiles and drones) provides them, and
 - **A fleet drone** per fleet runs the pane host: the tmux servers, the agent
   programs and the fixed start profiles. The drone's runner starts the session
   host in tmux; each tmux session holds one agent harness (the program that
-  runs an AI agent, such as a coding-agent CLI). It opens only outgoing connections
-  to the kernel and has no port reachable from outside.
+  runs an AI agent, such as a coding-agent CLI). The drone has no inbound
+  port; it connects to the kernel.
 
 What carries over from 0.3: the pane host with its own tmux server and fixed
 profiles, state detection, binding an input to one exact pane, limits on what
-a pane host may answer, and the container hardening.
+a pane host may answer, and the container hardening apart from the changes
+below.
 
 **The kernel holds the objects.** Fleets, agents and sessions with their state
-become kernel objects with versions. Requests to the drone (show a screen,
-start or stop a session) and approved inputs are objects too; the drone reads
-them from the kernel and reports results back. The drone trusts no message,
-only the kernel object.
+become kernel objects with versions, rights and audit. The drone acts only on
+what it reads from the kernel and reports results back.
 
-**Pane view and keystrokes go through the kernel**, with its rights and its
-audit:
+**Agents are a2a participants.** They receive messages through a2a, and
+questions from agents to people are a2a threads. An agent is woken through
+a2a when a message waits for it; keystrokes into its pane are an additional
+wake path ([decisions/0015](decisions/0015-waking-an-agent.md)).
 
-- **Viewers** get a snapshot of the pane: the state always, the screen at
-  state changes and on request. A live view is a later step.
-- **The person who started a session may write to it** and can pass that
-  right on to others.
-- **Every input is audited** in the kernel: who asked, what was shown, who
-  approved, what the drone reported. The rule "prepare, show, confirm, then
-  send to the pane that was seen or to none" stays.
+**Pane access goes only through the kernel**, with its rights and its audit
+([decisions/0012](decisions/0012-pane-access-only-through-the-kernel.md)):
 
-**Isolation per agent.**
+- **`showpane`** returns a snapshot of an agent's pane on request; it needs
+  the right to read the session. A live view is a later step.
+- **`sendkeys`** types input into the pane; it needs the right to write to the
+  session. The person who started a session holds that right and may pass it
+  on. One call takes at most 1,024 characters.
+- **Every input is audited** in the kernel, word for word: who, to which
+  agent, what. Snapshot requests are audited too, without the screen content.
+- The kernel runs both only on a direct request of an account, not from other
+  module code, hooks or schedules.
+- **Open question:** whether the module's UI keeps a preview-and-confirm step
+  on top of `sendkeys`, as in 0.3.
+- **Open question:** whether the write right may be passed on to agent
+  accounts, or only to people.
 
+The two-step approval ticket of 0.3 is not part of this design.
+
+**Isolation** ([decisions/0013](decisions/0013-one-container-image-per-fleet-one-uid-per-agent.md)):
+
+- **One container image per fleet** for now; a container per agent may come
+  later.
 - **One agent harness per tmux session**, so that one session is one agent.
-- **One isolated uid per agent.** Session programs then reach neither the
-  pane host's socket nor another agent's home directory. This closes the
-  0.3 gap that a program can type into its neighbours' sessions.
+- **One uid per agent.** Session programs then reach neither the pane host's
+  socket nor another agent's home directory. This closes the 0.3 gap that a
+  program can type into its neighbours' sessions. It needs a pane host with
+  the setuid and setgid capabilities, which is not built yet and is required
+  before real agent harnesses run.
+
+**Network** ([decisions/0014](decisions/0014-agents-get-normal-network-access.md)):
+agents get normal network access, without an egress proxy. An agent with a
+shell and network access can send out whatever it can read; treat agent
+output and the credentials given to agents accordingly.
+
+**What is stored.** Input text is kept word for word in the kernel's audit and
+with it in the backup; snapshots that the module stores become kernel versions
+and are in the backup too. Do not type secrets into panes.
 
 The rights to view a fleet and start sessions then come from kernel profiles
 assigned to people and groups on the room of a fleet, instead of the single

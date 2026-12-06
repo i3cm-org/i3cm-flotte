@@ -494,3 +494,21 @@ In addition:
   lock-out.
 - **Dependencies.** The image contains Debian packages, tmux and Python, and
   the UI a vendored xterm.js; they need the usual updates.
+
+## Planned: the i3cm module
+
+> **Planned, not built.** The i3cm module `flotte`
+> ([architecture.md](../architecture.md#planned-flotte-as-an-i3cm-module))
+> changes this model. Agents get normal network access, without an egress
+> proxy ([decisions/0014](../decisions/0014-agents-get-normal-network-access.md)):
+> an agent with a shell and network access can send out whatever it can
+> read, so treat agent output and the credentials given to agents
+> accordingly. The fleet drone has no inbound port. Each agent runs under a
+> uid of its own, which needs a pane host with the setuid and setgid
+> capabilities; this is not built and is required before real agent
+> harnesses run
+> ([decisions/0013](../decisions/0013-one-container-image-per-fleet-one-uid-per-agent.md)).
+> Pane access goes only through the kernel with its rights and audit; input
+> text is kept word for word in the kernel's audit and backup, so do not type
+> secrets into panes
+> ([decisions/0012](../decisions/0012-pane-access-only-through-the-kernel.md)).

@@ -1,6 +1,7 @@
 # 0003 — Sign-in gives a browser session with CSRF, not a bearer token
 
 - Status: accepted
+- Superseded when the module is built: see [0011](0011-become-an-i3cm-module-with-a-fleet-drone.md). Valid for 0.3.
 - Date: 2026-12-04
 
 ## Context

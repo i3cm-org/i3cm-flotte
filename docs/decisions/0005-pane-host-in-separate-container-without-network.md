@@ -1,6 +1,7 @@
 # 0005 — Session programs run in a separate pane host without network
 
 - Status: accepted
+- Item 3 superseded when the module is built: see [0013](0013-one-container-image-per-fleet-one-uid-per-agent.md) and [0014](0014-agents-get-normal-network-access.md). Valid for 0.3.
 - Date: 2026-12-04
 
 ## Context

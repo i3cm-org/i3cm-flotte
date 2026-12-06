@@ -1,6 +1,7 @@
 # 0010 — The intent is audited before input is sent
 
 - Status: accepted
+- Superseded when the module is built: see [0012](0012-pane-access-only-through-the-kernel.md). Valid for 0.3.
 - Date: 2026-12-04
 
 ## Context

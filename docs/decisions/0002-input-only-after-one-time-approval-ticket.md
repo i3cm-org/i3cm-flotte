@@ -1,6 +1,7 @@
 # 0002 — Input reaches a pane only after a one-time approval ticket
 
 - Status: accepted
+- Superseded when the module is built: see [0012](0012-pane-access-only-through-the-kernel.md). Valid for 0.3.
 - Date: 2026-12-04
 
 ## Context

@@ -136,6 +136,22 @@ The audit records are described in
 > ([architecture.md](../architecture.md#planned-flotte-as-an-i3cm-module)),
 > sign-in and rights come from the i3cm kernel. Rights to view fleets and to
 > start sessions are then given by kernel profiles to people and groups, per
-> fleet. Viewers get snapshots of the panes. The right to write to a session
-> follows its starter, who may pass it on; every input is audited in the
-> kernel. The single user and password file of 0.3 then go away.
+> fleet. Viewers get snapshots of the panes through the kernel's `showpane`.
+> The right to write to a session through `sendkeys` follows its starter, who
+> may pass it on; every input is audited word for word in the kernel, and
+> snapshot requests are audited too
+> ([decisions/0012](../decisions/0012-pane-access-only-through-the-kernel.md)).
+> The single user and password file of 0.3 then go away.
+>
+> - **Open question:** whether the write right may be passed on to agent
+>   accounts, or only to people.
+> - **Open question:** whether the UI keeps a preview-and-confirm step on top
+>   of `sendkeys`; the two-step approval ticket of 0.3 is not part of the
+>   planned design.
+>
+> Input text stays in the kernel's audit and backup: tell users not to type
+> secrets into panes. Agents get normal network access
+> ([decisions/0014](../decisions/0014-agents-get-normal-network-access.md)),
+> so give them only credentials they may lose, and put agents that must not
+> see each other's data into different fleets
+> ([decisions/0013](../decisions/0013-one-container-image-per-fleet-one-uid-per-agent.md)).

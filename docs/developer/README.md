@@ -55,7 +55,17 @@ Tests run in the container build; see
 > **Planned, not built.** When `fleetd` becomes the i3cm module `flotte`
 > ([architecture.md](../architecture.md#planned-flotte-as-an-i3cm-module)),
 > integrations will use the kernel's API instead of this HTTP API: fleets,
-> agents and sessions as kernel types, operations to start and stop sessions
-> and to prepare and approve input, and the kernel's rights and audit around
-> them. The type and operation names are not fixed yet and will be documented
-> here when they are built. The HTTP API of 0.3 is then transitional.
+> agents and sessions as kernel types, operations to start and stop sessions,
+> and the kernel's rights and audit around them. Pane access goes only through
+> the kernel's `showpane` (snapshot) and `sendkeys` (input, at most 1,024
+> characters, audited word for word), with the write right held by the
+> person who started the session
+> ([decisions/0012](../decisions/0012-pane-access-only-through-the-kernel.md)).
+> Agents are participants of the i3cm module a2a
+> ([i3cm-a2a](https://github.com/i3cm-org/i3cm-a2a)); messages to and from
+> them, and waking them, go through a2a
+> ([decisions/0015](../decisions/0015-waking-an-agent.md)). The two-step
+> approval ticket of 0.3 is not part of the planned API. **Open question:**
+> whether the UI keeps a preview-and-confirm step on top of `sendkeys`. The
+> type and operation names are not fixed yet and will be documented here when
+> they are built. The HTTP API of 0.3 is then transitional.
