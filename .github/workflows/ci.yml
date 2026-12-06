@@ -1,0 +1,25 @@
+# CI for every push: builds the container image, whose build runs the test suite
+# (the runtime stage depends on the test stage). Uses the shared workflows of i3cm-org.
+# The release job (signing, publishing to ghcr.io) is added before the first tag,
+# together with pinning the workflow to a commit SHA.
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v[0-9]*"]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: i3cm-org/.github/.github/workflows/push.yml@main
+    with:
+      kind: image
+      public: false
+      tag-runner: github
+      image-name: ghcr.io/i3cm-org/i3cm-flotte
+      dockerfile: Dockerfile
+      image-context: .
+      image-on-push: true
