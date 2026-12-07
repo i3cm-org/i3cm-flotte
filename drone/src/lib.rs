@@ -27,6 +27,16 @@ pub const WAIT_S: u32 = 30;
 pub const LIST_EVERY: Duration = Duration::from_secs(2);
 /// How often the token file is read again (besides at once after a 401).
 pub const TOKEN_EVERY: Duration = Duration::from_secs(60);
+/// How often the open jobs are read while the kernel has no event stream to spare.
+pub const SCAN_EVERY: Duration = Duration::from_secs(5);
+/// How long after typing the screen is read for the job's outcome.
+pub const KEYS_SETTLE: Duration = Duration::from_secs(1);
+/// Longest pause between two attempts at start.
+pub const RETRY_MAX: Duration = Duration::from_secs(30);
+/// Objects per batch read with references (the kernel's limit).
+pub const BATCH_REFS: usize = 50;
+/// Objects per page of a type listing (the kernel's limit).
+pub const LIST_PAGE: usize = 500;
 
 /// Exit codes.
 pub const EXIT_USAGE: i32 = 2;
@@ -101,6 +111,67 @@ pub struct Drone {
     /// by session id
     pub agents: Mutex<BTreeMap<String, Agent>>,
     token_read: Mutex<Instant>,
+    /// why the drone ends, once it knows
+    stop: Mutex<Option<Stop>>,
+    /// reading the open jobs every few seconds instead of waiting for events
+    scanning: Mutex<bool>,
+}
+
+/// Lists the ids of a type's objects, page by page.
+pub fn list_ids(client: &Client, ty: &str, filter: Option<&str>) -> Result<Vec<String>, Error> {
+    let mut ids = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let mut path = format!("/v1/types/{ty}/objects?limit={LIST_PAGE}");
+        if let Some(w) = filter {
+            path.push_str(&format!("&where={w}"));
+        }
+        if let Some(a) = &after {
+            path.push_str(&format!("&after={a}"));
+        }
+        let r = client.get(&path)?;
+        let page: Vec<String> = r
+            .body
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(id_of)
+            .filter(|i| !i.is_empty())
+            .collect();
+        let full = page.len() >= LIST_PAGE;
+        after = page.last().cloned();
+        ids.extend(page);
+        if !full || after.is_none() {
+            return Ok(ids);
+        }
+    }
+}
+
+/// Reads objects with their references, in batches the kernel accepts; unreadable ones are left
+/// out.
+pub fn batch(client: &Client, ids: &[String]) -> Result<Vec<Value>, Error> {
+    let mut out = Vec::new();
+    for chunk in ids.chunks(BATCH_REFS) {
+        let r = client.post(
+            "/v1/objects/batch",
+            &json!({ "ids": chunk, "references": true }),
+            None,
+        )?;
+        out.extend(
+            r.body
+                .get("objects")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+        );
+    }
+    Ok(out)
+}
+
+fn pause(attempt: &mut u32) {
+    let s = Duration::from_secs(1u64 << (*attempt).min(5)).min(RETRY_MAX);
+    *attempt += 1;
+    std::thread::sleep(s);
 }
 
 fn is_auth(e: &Error) -> bool {
@@ -108,41 +179,52 @@ fn is_auth(e: &Error) -> bool {
 }
 
 impl Drone {
-    /// Reads the token, checks it with the kernel, finds the fleet.
+    /// Reads the token, checks it with the kernel, finds the fleet. Infrastructure errors are
+    /// tried again; it ends only on a refused token or a missing fleet.
     pub fn connect(cfg: &Config) -> Result<Drone, Stop> {
         let client = Client::from_token_file(&cfg.server, &cfg.token_file)
             .map_err(|e| Stop::Token(format!("token file: {}", e.kind())))?;
-        let mut me = client.drone_me();
-        if me.as_ref().is_err_and(is_auth) {
-            // a token being replaced: read the file once more
-            if let Ok(Reload::Taken) = client.reload_token_file(&cfg.token_file) {
-                let _ = client.confirm_token();
+        let mut attempt = 0;
+        let me = loop {
+            let mut me = client.drone_me();
+            if me.as_ref().is_err_and(is_auth) {
+                // a token being replaced: read the file once more
+                if let Ok(Reload::Taken) = client.reload_token_file(&cfg.token_file) {
+                    let _ = client.confirm_token();
+                }
+                me = client.drone_me();
             }
-            me = client.drone_me();
-        }
-        let me = match me {
-            Ok(v) => v,
-            Err(e) if is_auth(&e) => return Err(Stop::Token(e.to_string())),
-            Err(e) => return Err(Stop::Fleet(format!("drone account: {e}"))),
+            match me {
+                Ok(v) => break v,
+                Err(e) if is_auth(&e) || e.error_id() == "drone.not_a_drone" => {
+                    return Err(Stop::Token(e.to_string()));
+                }
+                Err(e) => {
+                    log(&format!("drone account: {e}; trying again"));
+                    pause(&mut attempt);
+                }
+            }
         };
         let account = me
-            .get("account")
+            .get("id")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
         let fleet = match &cfg.fleet {
             Some(f) => f.clone(),
             None => {
-                let r = client
-                    .get(&format!("/v1/types/{FLEET}/objects"))
-                    .map_err(|e| Stop::Fleet(format!("fleets: {e}")))?;
-                let list = r
-                    .body
-                    .get("objects")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let mine: Vec<String> = list
+                let mut attempt = 0;
+                let fleets = loop {
+                    match list_ids(&client, FLEET, None).and_then(|ids| batch(&client, &ids)) {
+                        Ok(f) => break f,
+                        Err(e) if is_auth(&e) => return Err(Stop::Token(e.to_string())),
+                        Err(e) => {
+                            log(&format!("fleets: {e}; trying again"));
+                            pause(&mut attempt);
+                        }
+                    }
+                };
+                let mine: Vec<String> = fleets
                     .iter()
                     .filter(|f| first_ref(f, "drone").as_deref() == Some(account.as_str()))
                     .map(id_of)
@@ -169,22 +251,57 @@ impl Drone {
             fleet,
             agents: Mutex::new(BTreeMap::new()),
             token_read: Mutex::new(Instant::now()),
+            stop: Mutex::new(None),
+            scanning: Mutex::new(false),
         })
     }
 
-    fn reload_token(&self) {
+    /// Why the drone ends, once a lasting refusal said so.
+    pub fn stopped(&self) -> Option<Stop> {
+        self.stop.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
+
+    fn give_up(&self, s: Stop) {
+        let mut stop = self.stop.lock().unwrap_or_else(|p| p.into_inner());
+        if stop.is_none() {
+            *stop = Some(s);
+        }
+    }
+
+    /// Reads the token file; whether a new token was taken.
+    fn reload_token(&self) -> bool {
         *self.token_read.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
         match self.client.reload_token_file(&self.token_file) {
             Ok(Reload::Taken) => match self.client.confirm_token() {
                 Ok(TokenCheck::RolledBack) => {
-                    log("the new token was refused; keeping the previous one")
+                    log("the new token was refused; keeping the previous one");
+                    false
                 }
-                Ok(_) => log("took a new token"),
-                Err(e) => log(&format!("confirming the new token: {e}")),
+                Ok(_) => {
+                    log("took a new token");
+                    true
+                }
+                Err(e) => {
+                    log(&format!("confirming the new token: {e}"));
+                    true
+                }
             },
-            Ok(_) => {}
-            Err(e) => log(&format!("token file: {}", e.kind())),
+            Ok(_) => false,
+            Err(e) => {
+                log(&format!("token file: {}", e.kind()));
+                false
+            }
         }
+    }
+
+    /// After a refused bearer: true when a new token was taken and the call may be repeated;
+    /// otherwise the drone ends.
+    fn renew_or_stop(&self, e: &Error) -> bool {
+        if self.reload_token() {
+            return true;
+        }
+        self.give_up(Stop::Token(e.to_string()));
+        false
     }
 
     /// Reads the token file when it is due.
@@ -196,7 +313,7 @@ impl Drone {
             .elapsed()
             >= TOKEN_EVERY;
         if due {
-            self.reload_token();
+            let _ = self.reload_token();
         }
     }
 
@@ -204,31 +321,55 @@ impl Drone {
     /// repeated once.
     pub fn op(&self, op: &str, body: Value, key: &str) -> Result<Value, Error> {
         let mut r = self.client.module_op("flotte", op, &body, key, None);
-        if r.as_ref().is_err_and(is_auth) {
-            self.reload_token();
+        if let Err(e) = &r
+            && is_auth(e)
+            && self.renew_or_stop(e)
+        {
             r = self.client.module_op("flotte", op, &body, key, None);
+            if let Err(e) = &r
+                && is_auth(e)
+            {
+                self.give_up(Stop::Token(e.to_string()));
+            }
+        }
+        if let Err(e) = &r
+            && ["flotte.not_bound", "flotte.fleet_retired"].contains(&e.error_id())
+        {
+            self.give_up(Stop::Fleet(e.to_string()));
         }
         r.map(|x| x.body)
     }
 
-    /// `registerDrone` with the pane host's profiles; fills the agent table.
+    /// `registerDrone` with the pane host's profiles; fills the agent table. Other errors than a
+    /// refused token, an unbound or a retired fleet are tried again.
     pub fn register(&self) -> Result<(), Stop> {
-        let profiles = self.host.profiles().unwrap_or_else(|e| {
-            log(&format!("profiles: {e}"));
-            Vec::new()
-        });
-        let started = now_ms().to_string();
-        let key = idempotency_key(&["flotte", "registerDrone", &self.fleet, &started]);
-        let r = self.op(
-            "registerDrone",
-            json!({ "fleet": self.fleet, "profiles": profiles, "droneVersion": VERSION }),
-            &key,
-        );
-        let v = match r {
-            Ok(v) => v,
-            Err(e) if is_auth(&e) => return Err(Stop::Token(e.to_string())),
-            Err(e) => return Err(Stop::Fleet(e.to_string())),
+        let mut attempt = 0;
+        let (v, profiles) = loop {
+            let profiles = self.host.profiles().unwrap_or_else(|e| {
+                log(&format!("profiles: {e}"));
+                Vec::new()
+            });
+            let started = now_ms().to_string();
+            let key = idempotency_key(&["flotte", "registerDrone", &self.fleet, &started]);
+            let r = self.op(
+                "registerDrone",
+                json!({ "fleet": self.fleet, "profiles": profiles, "droneVersion": VERSION }),
+                &key,
+            );
+            match r {
+                Ok(v) => break (v, profiles),
+                Err(e) if is_auth(&e) => return Err(Stop::Token(e.to_string())),
+                Err(e) if ["flotte.not_bound", "flotte.fleet_retired"].contains(&e.error_id()) => {
+                    return Err(Stop::Fleet(e.to_string()));
+                }
+                Err(e) => {
+                    log(&format!("registerDrone: {e}; trying again"));
+                    pause(&mut attempt);
+                }
+            }
         };
+        // a refusal during the attempts that was not lasting is forgotten
+        self.stop.lock().unwrap_or_else(|p| p.into_inner()).take();
         let mut agents = self.agents.lock().unwrap_or_else(|p| p.into_inner());
         agents.clear();
         for s in v
@@ -266,17 +407,15 @@ impl Drone {
         {
             return Some(a.clone());
         }
-        let s = self
-            .client
-            .get(&format!("/v1/objects/{session}"))
+        let s = batch(&self.client, &[session.to_string()])
             .ok()?
-            .body;
+            .into_iter()
+            .next()?;
         let agent_id = first_ref(&s, "agent")?;
-        let a = self
-            .client
-            .get(&format!("/v1/objects/{agent_id}"))
+        let a = batch(&self.client, std::slice::from_ref(&agent_id))
             .ok()?
-            .body;
+            .into_iter()
+            .next()?;
         let agent = Agent {
             id: agent_id,
             session: session.to_string(),
@@ -412,7 +551,7 @@ impl Drone {
                         r = self.host.key(&agent.name, pane_ref, "Enter");
                     }
                     match r {
-                        Ok(()) => json!({ "outcome": "done" }),
+                        Ok(()) => self.after_keys(&agent.name, pane_ref),
                         Err(e) => Self::host_failure(&e),
                     }
                 };
@@ -443,6 +582,22 @@ impl Drone {
         }
     }
 
+    /// The outcome of typed keys: the screen a moment later, with the state the pane host sees.
+    fn after_keys(&self, name: &str, pane_ref: &str) -> Value {
+        std::thread::sleep(KEYS_SETTLE);
+        let mut out = json!({ "outcome": "done", "paneRef": pane_ref });
+        if let Ok(c) = self.host.capture(name, pane_ref) {
+            out["screen"] = json!(c.content);
+            if rules::REPORTED_STATES.contains(&c.state.as_str()) {
+                out["state"] = json!(c.state);
+            }
+            if !c.pane_ref.is_empty() {
+                out["paneRef"] = json!(c.pane_ref);
+            }
+        }
+        out
+    }
+
     fn set_reported(&self, session: &str, state: &str, pane_ref: &str) {
         if let Some(a) = self
             .agents
@@ -454,21 +609,13 @@ impl Drone {
         }
     }
 
-    /// Reads every open job (at start and after `events.gone`).
+    /// Reads every open job (at start, after `events.gone`, and while there is no event stream).
     pub fn scan(&self) {
-        let path = format!(
-            "/v1/types/{JOB}/objects?where={}",
-            "state%20%3D%20%27open%27"
-        );
-        match self.client.get(&path) {
-            Ok(r) => {
-                for j in r
-                    .body
-                    .get("objects")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
+        let open = list_ids(&self.client, JOB, Some("state%20%3D%20%27open%27"))
+            .and_then(|ids| batch(&self.client, &ids));
+        match open {
+            Ok(jobs) => {
+                for j in &jobs {
                     self.handle_job(j);
                 }
             }
@@ -483,13 +630,23 @@ impl Drone {
             .wait_events(JOBS_FILTER, after.as_deref(), WAIT_S)
         {
             Ok(ev) => {
-                for e in &ev.events {
-                    if e.kind == "leave" {
-                        continue;
-                    }
-                    match self.client.get(&format!("/v1/objects/{}", e.object)) {
-                        Ok(r) => self.handle_job(&r.body),
-                        Err(err) => log(&format!("job {}: {}", e.object, err.error_id())),
+                if std::mem::take(&mut *self.scanning.lock().unwrap_or_else(|p| p.into_inner())) {
+                    log("events again");
+                }
+                let ids: Vec<String> = ev
+                    .events
+                    .iter()
+                    .filter(|e| e.kind != "leave")
+                    .map(|e| e.object.clone())
+                    .collect();
+                if !ids.is_empty() {
+                    match batch(&self.client, &ids) {
+                        Ok(jobs) => {
+                            for j in &jobs {
+                                self.handle_job(j);
+                            }
+                        }
+                        Err(err) => log(&format!("jobs: {err}")),
                     }
                 }
                 let first = after.is_none();
@@ -503,9 +660,20 @@ impl Drone {
                 log("events gone: reading the open jobs again");
                 None
             }
+            Err(e) if e.error_id() == "events.too_many" => {
+                let mut scanning = self.scanning.lock().unwrap_or_else(|p| p.into_inner());
+                if !*scanning {
+                    log("no event stream free: reading the open jobs every few seconds");
+                    *scanning = true;
+                }
+                drop(scanning);
+                self.scan();
+                std::thread::sleep(SCAN_EVERY);
+                None
+            }
             Err(e) => {
-                if is_auth(&e) {
-                    self.reload_token();
+                if is_auth(&e) && !self.renew_or_stop(&e) {
+                    return after;
                 }
                 log(&format!("events: {e}"));
                 std::thread::sleep(Duration::from_secs(2));

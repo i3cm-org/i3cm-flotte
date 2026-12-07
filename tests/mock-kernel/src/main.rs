@@ -1,6 +1,7 @@
 //! A kernel mock for the integration tests of the fleet module.
 //!
-//! Models kernel 0.12 pane routes as specified on 2026-12-05. It is test code: it runs in CI and
+//! Answers in the kernel's forms where the kernel has them; the pane routes, which no kernel
+//! release has yet, follow their specification. It is test code: it runs in CI and
 //! in test images only, never in front of real users, and it has no real authentication (a token
 //! names an account).
 //!
@@ -12,8 +13,10 @@
 //! - `GET /v1/agents/{account}/pane` and `POST /v1/agents/{account}/pane/keys`: the pane routes,
 //!   with the rights check of the table below, the limit of 1,024 characters and the error ids
 //!   `pane.no_provider`, `pane.keys_too_long`, `pane.bad_request`, `rights.denied`.
-//! - `GET /v1/drones/me`, `GET /v1/objects/{id}`, `GET /v1/types/{t}/objects?where=`,
-//!   `PATCH /v1/objects/{id}` (a direct write, refused for the module's types).
+//! - `GET /v1/drones/me`, `GET /v1/objects/{id}`, `POST /v1/objects/batch`,
+//!   `GET /v1/types/{t}/objects?where=&after=&limit=`, `PATCH /v1/objects/{id}` (a direct write,
+//!   refused for the module's types), in the answer forms of the kernel: object reads without
+//!   `references` except from the batch with `references: true`, lists as bare arrays of summaries.
 //! - `GET /v1/ui/pages`: the module's pages as the kernel would list them for the caller.
 //! - `/mock/...`: test control (accounts, assignments, clock, schedule, audit, events).
 //!
@@ -52,6 +55,8 @@ struct State {
     started: Instant,
     offset: i64,
     last_tick: i64,
+    /// answer every long poll with `409 events.too_many` (test control)
+    streams_full: bool,
 }
 
 impl State {
@@ -280,6 +285,10 @@ fn control(s: &mut State, req: &Request, p: &[&str]) -> Response {
             s.k.drop_events();
             ok(json!({}))
         }
+        ("POST", "streams-full") => {
+            s.streams_full = b.get("on").and_then(Value::as_bool).unwrap_or(true);
+            ok(json!({ "on": s.streams_full }))
+        }
         ("POST", "revoke") => {
             let token = str_of("token");
             s.tokens.remove(&token);
@@ -349,15 +358,61 @@ fn handle(s: &mut State, req: &Request) -> Response {
         }
         ("GET", ["v1", "drones", "me"]) => {
             if !s.k.w.borrow().is(&who, "base:DroneAccount") {
-                return refuse(404, "rights.denied", "not a drone account");
+                return refuse(404, "drone.not_a_drone", "not a drone account");
             }
             let login = s.k.w.borrow().attr(&who, "login");
-            ok(json!({ "account": who, "login": login }))
+            let name = login
+                .as_str()
+                .unwrap_or("")
+                .trim_start_matches("drone:")
+                .to_string();
+            ok(
+                json!({ "id": who, "name": name, "profiles": [], "state": "active", "deactivated": false }),
+            )
         }
+        // as the kernel: the readable parts, without references
         ("GET", ["v1", "objects", id]) => match s.k.get(&who, id) {
-            Ok(v) => ok(v),
+            Ok(mut v) => {
+                if let Some(m) = v.as_object_mut() {
+                    m.remove("references");
+                }
+                ok(v)
+            }
             Err(e) => fail(&e),
         },
+        ("POST", ["v1", "objects", "batch"]) => {
+            let ids: Vec<String> = req
+                .body
+                .get("ids")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let with_refs = req
+                .body
+                .get("references")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if ids.len() > if with_refs { 50 } else { 200 } {
+                return refuse(400, "objects.too_many", "too many ids");
+            }
+            let (mut objects, mut missing) = (Vec::new(), Vec::new());
+            for id in ids {
+                match s.k.get(&who, &id) {
+                    Ok(mut v) => {
+                        if !with_refs && let Some(m) = v.as_object_mut() {
+                            m.remove("references");
+                        }
+                        objects.push(v);
+                    }
+                    Err(_) => missing.push(id),
+                }
+            }
+            ok(json!({ "objects": objects, "missing": missing }))
+        }
         ("PATCH", ["v1", "objects", id]) => {
             let Some((t, attrs)) = req
                 .body
@@ -376,10 +431,41 @@ fn handle(s: &mut State, req: &Request) -> Response {
                 Err(e) => fail(&e),
             }
         }
+        // as the kernel: a bare array of summaries, ordered by id, paged with after and limit
         ("GET", ["v1", "types", t, "objects"]) => {
             let where_ = req.query.get("where").cloned().unwrap_or_default();
+            let after = req.query.get("after").cloned().unwrap_or_default();
+            let limit = req
+                .query
+                .get("limit")
+                .and_then(|l| l.parse::<usize>().ok())
+                .unwrap_or(100)
+                .clamp(1, 500);
             match s.k.list(&who, t, &where_) {
-                Ok(v) => ok(json!({ "objects": v })),
+                Ok(v) => {
+                    let mut items: Vec<Value> = v
+                        .iter()
+                        .map(|o| {
+                            let id = o
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let name = o
+                                .pointer("/parts/0/attributes/name")
+                                .and_then(Value::as_str)
+                                .unwrap_or(&id)
+                                .to_string();
+                            json!({ "id": id, "displayName": name, "types": [t] })
+                        })
+                        .filter(|o| {
+                            after.is_empty() || o["id"].as_str().unwrap_or("") > after.as_str()
+                        })
+                        .collect();
+                    items.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+                    items.truncate(limit);
+                    ok(json!(items))
+                }
                 Err(e) => fail(&e),
             }
         }
@@ -411,6 +497,13 @@ fn events(shared: &Shared, req: &Request, name: &str) -> Response {
             let Some(who) = caller(&s, req) else {
                 return refuse(401, "auth.invalid_token", "no or unknown bearer token");
             };
+            if s.streams_full {
+                return refuse(
+                    409,
+                    "events.too_many",
+                    "too many open event streams in this tenant",
+                );
+            }
             s.k.events(&who, name, after)
         };
         match r {
@@ -461,6 +554,7 @@ fn main() {
         started: Instant::now(),
         offset: 0,
         last_tick: start_clock,
+        streams_full: false,
     }));
     let listener = TcpListener::bind(&listen).unwrap_or_else(|e| {
         eprintln!("cannot listen on {listen}: {e}");

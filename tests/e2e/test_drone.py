@@ -222,6 +222,12 @@ class DroneTests(World):
             return s == 200 and j["parts"][0]["attributes"]["state"] == "done"
         self.assertTrue(wait_for(typed), self.output(self.procs[-1]))
 
+        # the outcome of typing carries the screen a moment later: no new snapshot needed
+        def echoed():
+            s, v = self.http.call("GET", f"/v1/agents/{acct}/pane", token=self.op["token"])
+            return s == 200 and "hello-fleet" in (v.get("screen") or "")
+        self.assertTrue(wait_for(echoed, timeout=5), self.output(self.procs[-1]))
+
         # a fresh snapshot shows what was typed
         def shown():
             self.ctl("advance", {"ms": 11_000})
@@ -261,6 +267,17 @@ class DroneTests(World):
         self.ctl("drop-events")
         self.ok(self.op, "startSession", {"agent": r["agent"]})
         self.wait_state(self.op, session, "running", timeout=60)
+
+    def test_without_a_free_event_stream_the_drone_reads_open_jobs(self):
+        self.ctl("streams-full", {"on": True})
+        self.running_drone()
+        r = self.add_agent("epsilon", "shell")
+        self.ok(self.op, "startSession", {"agent": r["agent"]})
+        self.wait_state(self.op, r["session"], "running")
+        self.assertIn("no event stream free", self.output(self.procs[-1]))
+        self.ctl("streams-full", {"on": False})
+        self.ok(self.op, "stopSession", {"agent": r["agent"]})
+        self.wait_state(self.op, r["session"], "stopped")
 
     def test_removing_an_agent_wipes_its_home(self):
         self.running_drone()

@@ -4,16 +4,22 @@
 //! - `I3CM_FLOTTE_SOCKET`: the pane host's socket (default `/run/i3cm-flotte/panehost.sock`)
 //! - `I3CM_FLOTTE_FLEET`: the fleet's id (default: the one fleet the drone account is bound to)
 //!
-//! Exit codes: 2 usage, 3 no fleet (or not bound, or retired), 4 no token accepted.
+//! Exit codes: 2 usage, 3 no fleet (or not bound, or retired), 4 no token accepted (also later,
+//! when the kernel keeps refusing it). Infrastructure errors at start are tried again.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use i3cm_flotte_drone::{Config, Drone, EXIT_USAGE, LIST_EVERY, log};
+use i3cm_flotte_drone::{Config, Drone, EXIT_USAGE, LIST_EVERY, Stop, log};
 
 fn usage() -> ! {
     eprintln!("usage: i3cm-flotte-drone --server URL --token-file FILE");
     std::process::exit(EXIT_USAGE)
+}
+
+fn end(stop: Stop) -> ! {
+    log(&stop.to_string());
+    std::process::exit(stop.code())
 }
 
 fn main() {
@@ -49,21 +55,24 @@ fn main() {
     };
     let drone = match Drone::connect(&cfg).and_then(|d| d.register().map(|_| d)) {
         Ok(d) => Arc::new(d),
-        Err(stop) => {
-            log(&stop.to_string());
-            std::process::exit(stop.code());
-        }
+        Err(stop) => end(stop),
     };
     let lister = drone.clone();
     std::thread::spawn(move || {
         loop {
             lister.token_due();
             lister.list_once();
+            if let Some(stop) = lister.stopped() {
+                end(stop);
+            }
             std::thread::sleep(LIST_EVERY);
         }
     });
     let mut after = None;
     loop {
         after = drone.poll(after);
+        if let Some(stop) = drone.stopped() {
+            end(stop);
+        }
     }
 }
