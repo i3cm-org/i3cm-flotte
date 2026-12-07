@@ -7,7 +7,8 @@ substance: a later decision supersedes it and the old record points to its
 successor. Status `proposed` marks a decision that is not yet taken.
 
 Records 0011 to 0015 are accepted decisions for the planned i3cm module
-`flotte`, which is specified but not built. Until it is built, the records
+`flotte`, which is specified; of it, only the pane host is built so far (in
+development). Until it is built, the records
 about 0.3 stay valid; records that the module will supersede say so in their
 header.
 
@@ -26,7 +27,7 @@ New records start from [the template](0000-template.md).
 | [0009](0009-refuse-to-start-on-an-old-or-bad-setting.md) | Refuse to start on an old or bad setting | accepted |
 | [0010](0010-audit-before-input.md) | The intent is audited before input is sent | accepted; superseded by 0012 when the module is built |
 | [0011](0011-become-an-i3cm-module-with-a-fleet-drone.md) | fleetd becomes the i3cm module flotte on a2a, with a fleet drone per fleet | accepted, not built |
-| [0012](0012-pane-access-only-through-the-kernel.md) | Pane access only through the kernel | accepted, not built; open questions |
+| [0012](0012-pane-access-only-through-the-kernel.md) | Pane access only through the kernel | accepted, not built; open questions decided 2026-12-07 |
 | [0013](0013-one-container-image-per-fleet-one-uid-per-agent.md) | One container image per fleet, one uid per agent | accepted, not built |
 | [0014](0014-agents-get-normal-network-access.md) | Agents get normal network access | accepted, not built |
 | [0015](0015-waking-an-agent.md) | Waking an agent through a2a, keystrokes as an extra path | accepted, not built |

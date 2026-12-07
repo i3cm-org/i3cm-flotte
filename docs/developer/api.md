@@ -437,6 +437,9 @@ Record fields per event are listed in
 
 ## Pane host API
 
+The pane host of the planned module has its own protocol, described in
+[panehost-api.md](panehost-api.md); this section is about 0.3.0 only.
+
 Internal API of `python3 -m fleet pane-host`, spoken over its Unix socket
 (HTTP/1.0, JSON, one request per connection). Its only intended client is the
 web service started with `--pane-host`. It is documented here to show what

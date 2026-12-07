@@ -10,7 +10,7 @@ In 0.3 a pane host and the programs in its sessions are one trust domain: they r
 ## Decision
 
 1. For now, each fleet runs in one instance of the fleet's container image, started by the fleet drone. A container per agent may come later without changing the module.
-2. Each agent runs under a uid of its own, with its own home directory. Session programs then reach neither the pane host's socket nor another agent's home directory.
+2. Each agent runs under a uid of its own, with its own home directory. Session programs then reach neither the pane host's socket nor another agent's home directory. They do reach their own agent's tmux server, so an agent can type into its own pane.
 3. One agent harness per tmux session.
 4. Starting session programs under separate uids needs a pane host that may change uid and gid, for example through the setuid and setgid capabilities in its container; the exact mechanism is not specified yet. This mechanism is not built yet. It is required before real agent harnesses run in a fleet.
 5. When built, this record supersedes the part of item 3 of [0005](0005-pane-host-in-separate-container-without-network.md) that runs the pane host without capabilities; [0014](0014-agents-get-normal-network-access.md) supersedes its part about network. 0005 stays valid for 0.3.

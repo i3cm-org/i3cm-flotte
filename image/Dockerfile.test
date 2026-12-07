@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: Apache-2.0
+# Test image of the flotte module: the pane host with tmux and Python for test
+# sessions. Build context: the repository root.
+#   docker build -f image/Dockerfile.test --target test .   runs the tests only
+#   docker build -f image/Dockerfile.test .                 runs them and builds the image
+FROM debian:trixie-slim AS base
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends tmux python3 ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+ENV LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1
+COPY panehost /opt/i3cm-flotte/panehost
+COPY --chmod=0755 image/i3cm-flotte-panehost /usr/local/bin/i3cm-flotte-panehost
+COPY LICENSE /opt/i3cm-flotte/LICENSE
+
+FROM base AS test
+# Black-box tests against the socket, with real tmux; they never import the package.
+COPY tests/protocol /opt/i3cm-flotte-tests/protocol
+RUN useradd -m -u 10010 tester
+USER tester
+WORKDIR /home/tester
+RUN python3 -I -B -m unittest discover -v -s /opt/i3cm-flotte-tests/protocol -p 'test_*.py' \
+ && touch /tmp/tests-passed
+
+FROM base AS runtime
+# Depends on the test stage, so a plain build runs the tests too.
+COPY --from=test /tmp/tests-passed /opt/i3cm-flotte/.tests-passed
+# The pane host (uid 10020) shares only group 10030 with the control program,
+# for the socket in /run/i3cm-flotte. Homes of the agents live in /home/agents.
+RUN groupadd -g 10030 flotteshare \
+ && useradd -M -d /home/agents -u 10020 -g 10030 -s /usr/sbin/nologin panehost \
+ && install -d -o panehost -g flotteshare -m 0750 /run/i3cm-flotte \
+ && install -d -o panehost -g flotteshare -m 0700 /home/agents
+USER 10020:10030
+WORKDIR /home/agents
+HEALTHCHECK --interval=30s --timeout=3s CMD ["/usr/bin/python3", "-I", "-c", "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect('/run/i3cm-flotte/panehost.sock'); s.sendall(b'GET /v1/health HTTP/1.0\\r\\n\\r\\n'); assert s.recv(16).startswith(b'HTTP/1.0 200')"]
+ENTRYPOINT ["/usr/local/bin/i3cm-flotte-panehost"]
+CMD ["--socket", "/run/i3cm-flotte/panehost.sock", "--homes", "/home/agents"]

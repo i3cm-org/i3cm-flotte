@@ -9,6 +9,7 @@ and the audit log. Who may do what in the UI is in
 | this page | image, install with compose, local run, upgrade, audit log, tests |
 | [configuration.md](configuration.md) | every option and environment variable, defaults, fixed limits |
 | [security.md](security.md) | threat model, controls, residual risks |
+| [panehost.md](panehost.md) | the module's pane host and its test image (in development) |
 
 ## Image
 

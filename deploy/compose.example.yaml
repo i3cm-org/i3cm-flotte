@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: Apache-2.0
+# Example: the pane host of one fleet, started by hand with Compose.
+# Placeholders only; set PANEHOST_IMAGE in .env next to this file.
+#
+# The pane host listens on a Unix socket in a small tmpfs volume (mode 0660,
+# group 10030). Only the fleet's control program may mount that volume; the
+# file mode of the socket is the only access control. The pane host has no
+# network port and opens no connection itself.
+#
+# This stage runs every agent under the pane host's own uid. Programs in the
+# sessions can therefore reach each other and the socket: run one fleet per
+# trust level, and only test sessions until agents get their own uids.
+name: flotte
+services:
+  panehost:
+    image: ${PANEHOST_IMAGE:?image reference, e.g. ghcr.io/i3cm-org/i3cm-flotte-test@sha256:...}
+    restart: unless-stopped
+    # Reaps ended tmux servers and session programs; without it they stay as zombies.
+    init: true
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    network_mode: none
+    user: "10020:10030"
+    # Slots for agents, 1 to 64; give the container room for each of them.
+    command: ["--socket", "/run/i3cm-flotte/panehost.sock", "--homes", "/home/agents",
+              "--max-agents", "${PANEHOST_MAX_AGENTS:-10}"]
+    mem_limit: ${PANEHOST_MEM:-2g}
+    cpus: ${PANEHOST_CPUS:-1.5}
+    pids_limit: 1024
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    volumes:
+      - socket:/run/i3cm-flotte
+      - homes:/home/agents
+volumes:
+  socket:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,mode=0750,uid=10020,gid=10030,nosuid,nodev,noexec"
+  homes:

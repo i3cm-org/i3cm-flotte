@@ -1,0 +1,557 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The pane host: one tmux server per agent, sessions only from fixed profiles.
+
+The pane host listens on a Unix socket and speaks HTTP/1.0 with JSON, one
+request per connection. Its only client is the fleet's control program; access
+is the file mode of the socket (owner and one shared group). It never takes a
+command line, a path or an environment from its client, checks every argument
+itself, and opens no network connection.
+
+Every call that touches a pane names the agent and the ``paneRef`` the caller
+last saw: ``<server-pid>:<session-id>:<created>:<pane-id>``. If the agent's
+pane is no longer that pane (the session was restarted), the call fails with
+409 ``pane_changed`` and nothing is typed or read. The check and the action run
+under the agent's lock, so they form one step for the pane host.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import socketserver
+import stat
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from . import __version__
+from .state import classify, sanitize_screen, strip_ansi
+from .asagent import AgentFileError, AsAgent
+from .tmux import (AGENT_RE, ALLOWED_KEYS, AgentTmux, Pane, TmuxError, check_agent, check_pane, check_ref,
+                   check_text)
+
+MAX_BODY = 64 * 1024
+MAX_CONNECTIONS = 16
+MAX_AGENTS_LIMIT = 64
+DEFAULT_MAX_AGENTS = 10
+REQUEST_TIMEOUT = 10
+MAX_PROFILES = 32
+MAX_DESC = 200
+MAX_DRAIN = 128 * 1024        # a refused body is read and dropped up to this size
+REGISTRY_DIR = ".panehost"
+REGISTRY_FILE = "slots.json"
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+class Rejected(Exception):
+    """A refused call: HTTP status, error code, description."""
+
+    def __init__(self, status: int, error: str, description: str):
+        super().__init__(description)
+        self.status = status
+        self.error = error
+        self.description = description
+
+
+def load_profiles(path: str) -> dict[str, dict]:
+    """Profiles are fixed when the pane host starts; no call can add or change one.
+
+    ``{pkgdir}`` in an argument stands for the directory of this package."""
+    with open(path, encoding="utf-8") as fh:
+        raw = json.load(fh)
+    if not isinstance(raw, dict) or not raw or len(raw) > MAX_PROFILES:
+        raise ValueError(f"profiles: an object with 1 to {MAX_PROFILES} entries")
+    pkgdir = os.path.dirname(os.path.abspath(__file__))
+    out = {}
+    for name, prof in raw.items():
+        check_agent(name)
+        argv = prof.get("argv") if isinstance(prof, dict) else None
+        desc = prof.get("description", "") if isinstance(prof, dict) else None
+        if not (isinstance(argv, list) and argv and all(isinstance(a, str) for a in argv)):
+            raise ValueError(f"profile {name}: argv must be a non-empty list of strings")
+        if not isinstance(desc, str):
+            raise ValueError(f"profile {name}: description must be a string")
+        argv = [a.replace("{pkgdir}", pkgdir) for a in argv]
+        if not os.path.isabs(argv[0]):
+            raise ValueError(f"profile {name}: the program must be an absolute path")
+        out[name] = {"argv": argv, "description": desc[:MAX_DESC]}
+    return out
+
+
+class PaneHost:
+    def __init__(self, homes: str, profiles: dict[str, dict], tmux: str, max_agents: int = DEFAULT_MAX_AGENTS,
+                 log=None):
+        if not (1 <= max_agents <= MAX_AGENTS_LIMIT):
+            raise ValueError(f"max agents must be 1 to {MAX_AGENTS_LIMIT}")
+        if not os.path.isabs(homes):
+            raise ValueError("homes must be an absolute path")
+        self.homes = homes
+        self.profiles = profiles
+        self.tmux = tmux
+        self.max_agents = max_agents
+        self.log = log or (lambda msg: print(json.dumps({"ts": _now(), "event": msg}), flush=True))
+        self._lock = threading.Lock()                 # guards the registry
+        self._agent_locks: dict[str, threading.Lock] = {}
+        self._slots: dict[str, int] = {}              # agent -> slot
+        self._leftovers: set[str] = set()             # homes without a slot
+        self._registry = os.path.join(homes, REGISTRY_DIR, REGISTRY_FILE)
+        self._load()
+
+    # -- registry ----------------------------------------------------------
+    #
+    # The slots live in the pane host's own file next to the homes, never in a
+    # home: an agent must not be able to claim another slot. The directory
+    # name starts with a dot, so it can never be an agent's name.
+
+    def _home(self, agent: str) -> str:
+        return os.path.join(self.homes, check_agent(agent))
+
+    def _load(self) -> None:
+        os.makedirs(os.path.dirname(self._registry), mode=0o700, exist_ok=True)
+        try:
+            with open(self._registry, encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except FileNotFoundError:
+            raw = {}
+        except (OSError, ValueError):
+            raise ValueError(f"slot registry {self._registry} is unreadable") from None
+        if not isinstance(raw, dict):
+            raise ValueError(f"slot registry {self._registry} is not an object")
+        homes = set()
+        for name in os.listdir(self.homes):
+            if AGENT_RE.fullmatch(name) and stat.S_ISDIR(os.lstat(os.path.join(self.homes, name)).st_mode):
+                homes.add(name)
+        for name, slot in raw.items():
+            valid = (isinstance(name, str) and AGENT_RE.fullmatch(name) and isinstance(slot, int)
+                     and not isinstance(slot, bool) and 0 <= slot < self.max_agents
+                     and slot not in self._slots.values())
+            if valid and name in homes:
+                self._slots[name] = slot
+            else:
+                self.log(f"slot entry dropped: {str(name)[:40]}")
+        self._leftovers = homes - set(self._slots)
+        for name in sorted(self._leftovers):
+            self.log(f"home without a slot: {name}; remove it with DELETE /v1/agents/{name}")
+        self._save()
+
+    def _save(self) -> None:
+        """Write the registry atomically; call with the registry lock held or at start."""
+        tmp = self._registry + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(dict(sorted(self._slots.items())), fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, self._registry)
+
+    def _agent_lock(self, agent: str) -> threading.Lock:
+        with self._lock:
+            return self._agent_locks.setdefault(agent, threading.Lock())
+
+    def _tmux(self, agent: str) -> AgentTmux:
+        return AgentTmux(self.tmux, self._home(agent), agent)
+
+    def _known(self, agent: str) -> None:
+        with self._lock:
+            if agent not in self._slots:
+                raise Rejected(404, "not_found", f"no agent {agent}")
+
+    # -- calls ---------------------------------------------------------------
+
+    def health(self) -> dict:
+        records = self.sessions()
+        return {"version": __version__, "sessions": sum(1 for r in records if r["paneRef"]),
+                "agents": sum(1 for r in records if r["slot"] is not None), "maxAgents": self.max_agents}
+
+    def profile_list(self) -> dict[str, str]:
+        return {k: v["description"] for k, v in self.profiles.items()}
+
+    def _session(self, agent: str, slot: int | None) -> dict:
+        """One record per agent; a failing tmux of one agent affects only its own record."""
+        record = {"agent": agent, "slot": slot, "paneRef": None, "state": "stopped", "dead": False}
+        if slot is None:
+            record["state"] = "leftover"
+            return record
+        try:
+            pane = self._tmux(agent).pane()
+            if pane is None:
+                return record
+            record.update(paneRef=pane.ref, dead=pane.dead)
+            if pane.dead:
+                record["state"] = "exited"
+            else:
+                plain = strip_ansi(self._tmux(agent).capture(pane.pane_id, escapes=False))
+                record["state"] = classify(plain, False)
+        except TmuxError:
+            record["state"] = "unknown"
+        return record
+
+    def sessions(self) -> list[dict]:
+        with self._lock:
+            agents = sorted(self._slots.items()) + [(name, None) for name in sorted(self._leftovers)]
+        if not agents:
+            return []
+        with ThreadPoolExecutor(max_workers=min(8, len(agents))) as pool:
+            return sorted(pool.map(lambda item: self._session(*item), agents), key=lambda r: r["agent"])
+
+    def create(self, agent: str, slot: int, profile: str) -> dict:
+        check_agent(agent)
+        if isinstance(slot, bool) or not isinstance(slot, int) or not (0 <= slot < MAX_AGENTS_LIMIT):
+            raise Rejected(400, "invalid", f"slot must be an integer from 0 to {MAX_AGENTS_LIMIT - 1}")
+        if slot >= self.max_agents:
+            raise Rejected(409, "limit", f"slot must be below {self.max_agents} (max agents)")
+        if not isinstance(profile, str) or profile not in self.profiles:
+            raise Rejected(400, "profile", "unknown profile")
+        with self._agent_lock(agent):
+            with self._lock:
+                if agent in self._leftovers:
+                    raise Rejected(409, "leftover", f"a home of {agent} without a slot remains; remove the agent first")
+                if agent in self._slots:
+                    if self._slots[agent] != slot:
+                        raise Rejected(409, "slot_mismatch", f"agent {agent} has slot {self._slots[agent]}")
+                else:
+                    if len(self._slots) >= self.max_agents:
+                        raise Rejected(409, "limit", f"at most {self.max_agents} agents")
+                    if slot in self._slots.values():
+                        raise Rejected(409, "slot_taken", f"slot {slot} is taken")
+                    self._new_home(agent, slot)
+            tm = self._tmux(agent)
+            if tm.pane() is not None:
+                raise Rejected(409, "exists", f"agent {agent} has a session")
+            tm.kill_server()  # a leftover server without our session
+            if tm.alive():
+                raise TmuxError("an old tmux server of the agent does not end")
+            tm.start(list(self.profiles[profile]["argv"]))
+            pane = tm.pane()
+            if pane is None:
+                raise TmuxError("session did not start")
+            return {"agent": agent, "slot": slot, "paneRef": pane.ref}
+
+    def _new_home(self, agent: str, slot: int) -> None:
+        """Create the home and record the slot; call with the registry lock held. Undone on failure."""
+        home = self._home(agent)
+        os.mkdir(home, 0o700)
+        try:
+            AsAgent(home).prepare()
+            self._slots[agent] = slot
+            self._save()
+        except BaseException:
+            self._slots.pop(agent, None)
+            shutil.rmtree(home, ignore_errors=True)
+            raise
+
+    def _end_server(self, tm: AgentTmux) -> None:
+        """End the agent's tmux server and check that it is gone."""
+        tm.kill_server()
+        if tm.alive():
+            raise TmuxError("the agent's tmux server did not end")
+
+    def stop(self, agent: str) -> dict:
+        check_agent(agent)
+        self._known(agent)
+        with self._agent_lock(agent):
+            tm = self._tmux(agent)
+            had = os.path.lexists(tm.socket) and tm.alive()
+            self._end_server(tm)
+            if not had:
+                raise Rejected(404, "not_found", f"no session for {agent}")
+        return {"ok": True}
+
+    def remove(self, agent: str) -> dict:
+        check_agent(agent)
+        with self._lock:
+            if agent not in self._slots and agent not in self._leftovers:
+                raise Rejected(404, "not_found", f"no agent {agent}")
+        with self._agent_lock(agent):
+            home = self._home(agent)
+            self._end_server(self._tmux(agent))
+            try:
+                AsAgent(home).wipe()
+                os.rmdir(home)
+            except OSError:
+                raise TmuxError("the home could not be removed; the slot stays taken") from None
+            with self._lock:
+                self._slots.pop(agent, None)
+                self._leftovers.discard(agent)
+                self._save()
+        return {"ok": True}
+
+    def _bound(self, agent: str, pane_id: str, ref: str) -> AgentTmux:
+        """The agent's tmux, if its current pane is exactly ``ref``; call under the agent's lock."""
+        tm = self._tmux(agent)
+        pane: Pane | None = tm.pane()
+        if pane is None or pane.ref != ref or pane.pane_id != pane_id:
+            raise Rejected(409, "pane_changed", "the pane is not the one named by paneRef")
+        if pane.dead:
+            raise Rejected(409, "pane_dead", "the program in the pane has ended")
+        return tm
+
+    def capture(self, agent: str, pane_id: str, ref: str, escapes: bool) -> dict:
+        check_agent(agent), check_pane(pane_id), check_ref(ref)
+        self._known(agent)
+        with self._agent_lock(agent):
+            tm = self._tmux(agent)
+            pane = tm.pane()
+            if pane is None or pane.ref != ref or pane.pane_id != pane_id:
+                raise Rejected(409, "pane_changed", "the pane is not the one named by paneRef")
+            raw = tm.capture(pane_id, escapes=escapes)
+        content = sanitize_screen(raw) if escapes else strip_ansi(raw)
+        return {"content": content, "paneRef": ref,
+                "state": classify(strip_ansi(raw), pane.dead), "dead": pane.dead}
+
+    def send_text(self, agent: str, pane_id: str, ref: str, text: str) -> dict:
+        check_agent(agent), check_pane(pane_id), check_ref(ref), check_text(text)
+        self._known(agent)
+        with self._agent_lock(agent):
+            self._bound(agent, pane_id, ref).send_text(pane_id, text)
+        return {"ok": True}
+
+    def send_key(self, agent: str, pane_id: str, ref: str, key: str) -> dict:
+        check_agent(agent), check_pane(pane_id), check_ref(ref)
+        if key not in ALLOWED_KEYS:
+            raise ValueError("key not allowed")
+        self._known(agent)
+        with self._agent_lock(agent):
+            self._bound(agent, pane_id, ref).send_key(pane_id, key)
+        return {"ok": True}
+
+    def wake(self, agent: str) -> dict:
+        check_agent(agent)
+        self._known(agent)
+        with self._agent_lock(agent):
+            try:
+                AsAgent(self._home(agent)).touch_wake()
+            except AgentFileError as exc:
+                raise Rejected(409, "wake_failed", str(exc)) from None
+        return {"ok": True}
+
+
+# ---- HTTP over the Unix socket ---------------------------------------------
+
+def _known_path(parts: list[str]) -> bool:
+    """Whether the path names an endpoint, whatever the method."""
+    if parts in (["health"], ["profiles"], ["sessions"]):
+        return True
+    if len(parts) == 2 and parts[0] in ("sessions", "agents"):
+        return True
+    if len(parts) == 3 and parts[0] == "panes" and parts[2] in ("capture", "text", "key"):
+        return True
+    return len(parts) == 3 and parts[0] == "agents" and parts[2] in ("wake", "redeem-code")
+
+
+class _Handler(BaseHTTPRequestHandler):
+    host: PaneHost
+    protocol_version = "HTTP/1.0"
+    server_version = "i3cm-flotte-panehost"
+    sys_version = ""
+    timeout = REQUEST_TIMEOUT
+
+    def address_string(self) -> str:
+        return "unix"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def send_response(self, code, message=None):
+        # The pane host's own trace of changing calls; never with a body.
+        if getattr(self, "command", None) not in ("GET", None, ""):
+            print(json.dumps({"ts": _now(),
+                              "method": self.command, "path": urlsplit(self.path).path[:120],
+                              "status": code}), flush=True)
+        super().send_response(code, message)
+
+    def send_error(self, code, message=None, explain=None):
+        # Malformed request lines and headers: a JSON error like every other one.
+        self.close_connection = True
+        self.request_version = "HTTP/1.0"  # always send a status line, even for a broken request line
+        error = "not_implemented" if code == 501 else "bad_request"
+        try:
+            self._reply(code, {"error": error, "description": "malformed or unsupported request"})
+        except OSError:
+            pass
+
+    def _reply(self, status: int, body) -> None:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _body(self) -> dict:
+        if self.headers.get("Transfer-Encoding"):
+            raise Rejected(400, "invalid", "Transfer-Encoding is not supported")
+        raw_len = self.headers.get("Content-Length", "0").strip()
+        if not raw_len.isdigit():
+            raise Rejected(400, "invalid", "bad Content-Length")
+        if int(raw_len) > MAX_BODY:
+            self._drain(min(int(raw_len), MAX_DRAIN))
+            raise Rejected(413, "too_large", f"body larger than {MAX_BODY} bytes")
+        data = self.rfile.read(int(raw_len))
+        if len(data) != int(raw_len):
+            raise Rejected(400, "invalid", "body shorter than Content-Length")
+        body = json.loads(data.decode("utf-8") or "{}")
+        if not isinstance(body, dict):
+            raise Rejected(400, "invalid", "body must be a JSON object")
+        return body
+
+    def _drain(self, size: int) -> None:
+        """Read and drop a refused body, so the client can read the answer; one second at most."""
+        deadline = time.monotonic() + 1.0
+        try:
+            self.connection.settimeout(0.2)
+            while size > 0 and time.monotonic() < deadline:
+                try:
+                    chunk = self.rfile.read1(min(size, 65536))
+                except TimeoutError:
+                    continue
+                if not chunk:
+                    break
+                size -= len(chunk)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _only(body: dict, *fields: str) -> list:
+        extra = sorted(set(body) - set(fields))
+        if extra:
+            raise Rejected(400, "invalid", "unknown field: " + ", ".join(extra)[:100])
+        return [body.get(f) for f in fields]
+
+    def _handle(self, method: str) -> None:
+        try:
+            self._reply(200, self._route(method))
+        except Rejected as exc:
+            self.close_connection = True
+            self._reply(exc.status, {"error": exc.error, "description": exc.description})
+        except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+            self._reply(400, {"error": "invalid", "description": str(exc)[:200]})
+        except TmuxError as exc:
+            self._reply(502, {"error": "tmux", "description": str(exc)[:200]})
+        except Exception:  # noqa: BLE001 - never leak a traceback to the client
+            self._reply(500, {"error": "internal", "description": "internal error"})
+
+    def _route(self, method: str):
+        url = urlsplit(self.path)
+        parts = [unquote(p) for p in url.path.split("/") if p]
+        h = self.host
+        if parts[:1] != ["v1"]:
+            raise Rejected(404, "not_found", "no such endpoint")
+        parts = parts[1:]
+        if method == "GET" and parts == ["health"]:
+            return h.health()
+        if method == "GET" and parts == ["profiles"]:
+            return h.profile_list()
+        if parts == ["sessions"]:
+            if method == "GET":
+                return h.sessions()
+            if method == "POST":
+                agent, slot, profile = self._only(self._body(), "agent", "slot", "profile")
+                return h.create(agent, slot, profile)
+        if method == "DELETE" and len(parts) == 2 and parts[0] == "sessions":
+            return h.stop(check_agent(parts[1]))
+        if len(parts) == 3 and parts[0] == "panes":
+            pane = check_pane(parts[1])
+            if method == "GET" and parts[2] == "capture":
+                q = parse_qs(url.query)
+                agent = q.get("agent", [None])[0]
+                ref = q.get("ref", [None])[0]
+                escapes = q.get("escapes", ["1"])[0] == "1"
+                return h.capture(check_agent(agent), pane, check_ref(ref), escapes)
+            if method == "POST" and parts[2] == "text":
+                agent, text, ref = self._only(self._body(), "agent", "text", "paneRef")
+                return h.send_text(check_agent(agent), pane, check_ref(ref), check_text(text))
+            if method == "POST" and parts[2] == "key":
+                agent, key, ref = self._only(self._body(), "agent", "key", "paneRef")
+                return h.send_key(check_agent(agent), pane, check_ref(ref), key)
+        if len(parts) >= 2 and parts[0] == "agents":
+            agent = check_agent(parts[1])
+            if method == "DELETE" and len(parts) == 2:
+                return h.remove(agent)
+            if method == "POST" and parts[2:] == ["wake"]:
+                return h.wake(agent)
+            if method == "PUT" and parts[2:] == ["redeem-code"]:
+                raise Rejected(501, "not_implemented", "redeeming a code is not available in this version")
+        if _known_path(parts):
+            raise Rejected(405, "method_not_allowed", "method not allowed for this endpoint")
+        raise Rejected(404, "not_found", "no such endpoint")
+
+    def do_GET(self):
+        self._handle("GET")
+
+    def do_POST(self):
+        self._handle("POST")
+
+    def do_PUT(self):
+        self._handle("PUT")
+
+    def do_DELETE(self):
+        self._handle("DELETE")
+
+
+_BUSY_BODY = b'{"error": "busy", "description": "too many connections"}'
+BUSY = (b"HTTP/1.0 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+        b"Content-Length: " + str(len(_BUSY_BODY)).encode() + b"\r\nConnection: close\r\n\r\n" + _BUSY_BODY)
+
+
+class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    request_queue_size = 64  # a burst of connections is accepted and answered, not refused by the kernel
+
+    def __init__(self, path: str, host: PaneHost, mode: int = 0o660, max_connections: int = MAX_CONNECTIONS):
+        self._slots = threading.BoundedSemaphore(max_connections)
+        handler = type("BoundHandler", (_Handler,), {"host": host})
+        if os.path.lexists(path):
+            if not stat.S_ISSOCK(os.lstat(path).st_mode):
+                raise ValueError(f"{path} exists and is not a socket")
+            os.unlink(path)
+        old = os.umask(0o177)
+        try:
+            super().__init__(path, handler)
+        finally:
+            os.umask(old)
+        os.chmod(path, mode)
+        self.path = path
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            # Over the limit: answer at once and close, never queue.
+            try:
+                request.settimeout(0.5)
+                request.sendall(BUSY)
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
+def serve(path: str, host: PaneHost, mode: int = 0o660) -> None:
+    srv = Server(path, host, mode=mode)
+    try:
+        srv.serve_forever()
+    finally:
+        srv.server_close()
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+__all__ = ["PaneHost", "Rejected", "Server", "load_profiles", "serve"]

@@ -1,0 +1,14 @@
+{
+  "shell": {
+    "argv": ["/bin/bash", "--norc", "--noprofile", "-i"],
+    "description": "Interactive bash without rc files"
+  },
+  "clock": {
+    "argv": ["/bin/sh", "-c", "while :; do date -u +%H:%M:%S; sleep 1; done"],
+    "description": "Prints the time every second"
+  },
+  "demo-agent": {
+    "argv": ["/usr/bin/python3", "-I", "{pkgdir}/demo.py"],
+    "description": "Stand-in agent that asks a trust question"
+  }
+}

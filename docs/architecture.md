@@ -167,7 +167,11 @@ hashes of the screen before and after.
 
 > **Planned, not built.** This section describes the specified design of the
 > `flotte` module of i3cm. Nothing in it exists in 0.3.0, names and details
-> may change, and no release date is promised. The decisions are recorded in
+> may change, and no release date is promised. The one part built so far is
+> the module's pane host, in development and not released
+> ([developer/panehost-api.md](developer/panehost-api.md)): one tmux server
+> per agent, every pane call bound to the exact pane the caller saw, still
+> without a uid per agent. The decisions are recorded in
 > [decisions/0011](decisions/0011-become-an-i3cm-module-with-a-fleet-drone.md)
 > to [0015](decisions/0015-waking-an-agent.md).
 
@@ -205,18 +209,25 @@ wake path ([decisions/0015](decisions/0015-waking-an-agent.md)).
 ([decisions/0012](decisions/0012-pane-access-only-through-the-kernel.md)):
 
 - **`showpane`** returns a snapshot of an agent's pane on request; it needs
-  the right to read the session. A live view is a later step.
+  the right to read the session, and for the snapshot itself a pane profile
+  for that agent. With the read right alone, an account sees the session's
+  state and no snapshot. A live view is a later step.
 - **`sendkeys`** types input into the pane; it needs the right to write to the
-  session. The person who started a session holds that right and may pass it
-  on. One call takes at most 1,024 characters.
+  session. The account that started a session holds that right until the
+  run ends; as specified, that may be an agent account too (may change). Only a person passes it on, and only to
+  other people. Every account with the right of its own, an agent account
+  too, types with the same audit. One call takes at most 1,024 characters.
+  The answer means "accepted": the input becomes a job for the fleet drone,
+  which expires if the drone does not take it up in time (specified as 30
+  seconds; may change).
 - **Every input is audited** in the kernel, word for word: who, to which
   agent, what. Snapshot requests are audited too, without the screen content.
 - The kernel runs both only on a direct request of an account, not from other
   module code, hooks or schedules.
-- **Open question:** whether the module's UI keeps a preview-and-confirm step
-  on top of `sendkeys`, as in 0.3.
-- **Open question:** whether the write right may be passed on to agent
-  accounts, or only to people.
+- **Preview and confirm** before sending is a step of the module's UI only;
+  the command line and agents send directly.
+- **Open question:** keys other than Enter (Escape, Tab, arrows, Ctrl-C),
+  which some trust questions need, are not available through `sendkeys` yet.
 
 The two-step approval ticket of 0.3 is not part of this design.
 
@@ -227,7 +238,8 @@ The two-step approval ticket of 0.3 is not part of this design.
 - **One agent harness per tmux session**, so that one session is one agent.
 - **One uid per agent.** Session programs then reach neither the pane host's
   socket nor another agent's home directory. This closes the 0.3 gap that a
-  program can type into its neighbours' sessions. It needs a pane host with
+  program can type into its neighbours' sessions. An agent still reaches its
+  own tmux server and can type into its own pane. It needs a pane host with
   the setuid and setgid capabilities, which is not built yet and is required
   before real agent harnesses run.
 
@@ -237,10 +249,10 @@ shell and network access can send out whatever it can read; treat agent
 output and the credentials given to agents accordingly.
 
 **What is stored.** Input text is kept word for word in the kernel's audit and
-with it in the backup; snapshots that the module stores become kernel versions
+in the job that carries it to the drone, and with them in the backup; snapshots that the module stores become kernel versions
 and are in the backup too. Do not type secrets into panes.
 
 The rights to view a fleet and start sessions then come from kernel profiles
 assigned to people and groups on the room of a fleet, instead of the single
-user of 0.3; the right to write to a session follows its starter, who may
-pass it on.
+user of 0.3; the right to write to a session follows the account that
+started it, and only a person passes it on, to people.

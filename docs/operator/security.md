@@ -508,7 +508,11 @@ In addition:
 > capabilities; this is not built and is required before real agent
 > harnesses run
 > ([decisions/0013](../decisions/0013-one-container-image-per-fleet-one-uid-per-agent.md)).
+> The module's pane host is built (in development) and still runs all agents
+> under one uid; its limits are in
+> [panehost.md](panehost.md#limits-of-this-stage).
 > Pane access goes only through the kernel with its rights and audit; input
-> text is kept word for word in the kernel's audit and backup, so do not type
+> text is kept word for word in the kernel's audit, in the job that carries
+> it to the drone, and with them in the backup, so do not type
 > secrets into panes
 > ([decisions/0012](../decisions/0012-pane-access-only-through-the-kernel.md)).

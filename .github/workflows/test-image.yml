@@ -1,0 +1,26 @@
+# CI of the test image (pane host with tmux and Python for test sessions).
+# Every push builds image/Dockerfile.test; its build runs the black-box tests of
+# the pane host protocol with real tmux (the runtime stage depends on the test
+# stage). Uses the shared workflows of i3cm-org. Publishing and signing on tags
+# are added before the first module release, together with pinning the shared
+# workflow to a commit SHA.
+name: test-image
+
+on:
+  push:
+    branches: ["**"]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: i3cm-org/.github/.github/workflows/push.yml@main
+    with:
+      kind: image
+      public: false
+      tag-runner: github
+      image-name: ghcr.io/i3cm-org/i3cm-flotte-test
+      dockerfile: image/Dockerfile.test
+      image-context: .
+      image-on-push: true

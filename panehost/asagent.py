@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Everything the pane host does with an agent's things goes through here.
+
+That is every tmux call for the agent, and every file access inside the
+agent's home: preparing it, the wake file, deleting its content. The pane
+host itself only creates the empty home and removes the empty directory
+afterwards.
+
+In this version all of it runs in the pane host's own process, under its own
+uid. When agents get uids of their own, this is the one place that runs these
+steps in a child process under the agent's uid and gid instead.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import stat
+import subprocess
+
+STATE_DIR = ".i3cm-flotte"
+WAKE_FILE = "wake"
+
+
+class AgentFileError(Exception):
+    pass
+
+
+class AsAgent:
+    def __init__(self, home: str):
+        if not os.path.isabs(home):
+            raise ValueError("home must be an absolute path")
+        self.home = home
+
+    def run(self, argv: list[str], env: dict[str, str], timeout: float) -> subprocess.CompletedProcess:
+        """Run a program for the agent, in its home, with exactly ``env``."""
+        return subprocess.run(argv, capture_output=True, timeout=timeout, env=env, cwd=self.home,
+                              stdin=subprocess.DEVNULL)
+
+    def prepare(self) -> None:
+        """The pane host's directory in the home, with a private temporary directory."""
+        for path in (os.path.join(self.home, STATE_DIR), os.path.join(self.home, STATE_DIR, "tmp")):
+            try:
+                os.mkdir(path, 0o700)
+            except FileExistsError:
+                if not stat.S_ISDIR(os.lstat(path).st_mode):
+                    raise AgentFileError(f"{os.path.basename(path)} in the home is not a directory") from None
+
+    def touch_wake(self) -> None:
+        """Create the wake file; never follow a link, never block on a FIFO."""
+        try:
+            dirfd = os.open(os.path.join(self.home, STATE_DIR), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            raise AgentFileError("no state directory in the home") from None
+        try:
+            fd = os.open(WAKE_FILE, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600,
+                         dir_fd=dirfd)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise AgentFileError("the wake file is not a regular file")
+            finally:
+                os.close(fd)
+        except OSError:
+            raise AgentFileError("the wake file cannot be created") from None
+        finally:
+            os.close(dirfd)
+
+    def wipe(self) -> None:
+        """Delete everything inside the home, never following links out of it."""
+        with os.scandir(self.home) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    shutil.rmtree(entry.path)
+                else:
+                    os.unlink(entry.path)

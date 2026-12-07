@@ -74,6 +74,18 @@ docker compose -f deploy/compose.yaml up -d          # after deploy/.env and dep
 | Know the threat model and residual risks | [docs/operator/security.md](docs/operator/security.md) |
 | Set up users, profiles and input approval | [docs/tenant-admin/README.md](docs/tenant-admin/README.md) |
 | Call the HTTP API | [docs/developer/README.md](docs/developer/README.md), [docs/developer/api.md](docs/developer/api.md) |
+| Run or integrate the module's pane host (in development) | [docs/operator/panehost.md](docs/operator/panehost.md), [docs/developer/panehost-api.md](docs/developer/panehost-api.md) |
+
+## Pane host of the module (in development)
+
+The first part of the module is built: `i3cm-flotte-panehost` in `panehost/`
+runs one tmux server per agent, starts sessions only from fixed profiles and
+types into a pane only if the caller names the exact pane it saw. Black-box
+tests in `tests/protocol/` specify its protocol; `image/Dockerfile.test` runs
+them and builds the test image. It is not released yet, and the fleet drone
+that will use it is planned. See
+[docs/developer/panehost-api.md](docs/developer/panehost-api.md) and
+[docs/operator/panehost.md](docs/operator/panehost.md).
 
 ## License
 

@@ -1,0 +1,4 @@
+#!/bin/sh
+# Starts the pane host from its installed package; -I keeps the environment
+# and the current directory out of Python's module search.
+exec /usr/bin/python3 -I -B -c 'import sys; sys.path.insert(0, "/opt/i3cm-flotte"); from panehost.__main__ import main; sys.exit(main())' "$@"
