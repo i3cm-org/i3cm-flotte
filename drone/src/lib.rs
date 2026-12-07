@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use flotte_logic::rules::{self, Debounce};
 use flotte_logic::{AGENT, FLEET, JOB, SESSION, attr_i64, attr_str, first_ref, id_of};
-use i3cm_core_client::{Client, Error, idempotency_key, is_bearer_refused};
+use i3cm_core_client::{Client, Error, Reload, TokenCheck, idempotency_key, is_bearer_refused};
 use serde_json::{Value, json};
 
 use panehost::{HostError, PaneHost};
@@ -115,7 +115,9 @@ impl Drone {
         let mut me = client.drone_me();
         if me.as_ref().is_err_and(is_auth) {
             // a token being replaced: read the file once more
-            let _ = client.reload_token_file(&cfg.token_file);
+            if let Ok(Reload::Taken) = client.reload_token_file(&cfg.token_file) {
+                let _ = client.confirm_token();
+            }
             me = client.drone_me();
         }
         let me = match me {
@@ -173,8 +175,14 @@ impl Drone {
     fn reload_token(&self) {
         *self.token_read.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
         match self.client.reload_token_file(&self.token_file) {
-            Ok(true) => log("took a new token"),
-            Ok(false) => {}
+            Ok(Reload::Taken) => match self.client.confirm_token() {
+                Ok(TokenCheck::RolledBack) => {
+                    log("the new token was refused; keeping the previous one")
+                }
+                Ok(_) => log("took a new token"),
+                Err(e) => log(&format!("confirming the new token: {e}")),
+            },
+            Ok(_) => {}
             Err(e) => log(&format!("token file: {}", e.kind())),
         }
     }
