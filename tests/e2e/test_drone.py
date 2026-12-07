@@ -157,6 +157,14 @@ class World(unittest.TestCase):
         env = dict(os.environ, I3CM_FLOTTE_SOCKET=self.socket)
         return self.start(DRONE + ["--server", self.http.base, "--token-file", token_file], "drone.log", env)
 
+    def running_drone(self):
+        """Starts the drone and waits until it has registered (agents need its profiles)."""
+        p = self.start_drone()
+        fleet = lambda: self.http.call("GET", f"/v1/objects/{self.fleet}", token=self.admin["token"])[1]
+        self.assertTrue(wait_for(lambda: fleet()["parts"][0]["attributes"].get("state") == "running"),
+                        self.output(p))
+        return p
+
     def fleet_state(self):
         return self.ok(self.admin, "overview", {})
 
@@ -195,9 +203,9 @@ class DroneTests(World):
         self.assertEqual(sorted(attrs["profiles"]), ["demo-agent", "shell"])
 
     def test_start_show_type_stop(self):
+        self.running_drone()
         r = self.add_agent("alpha", "shell")
         session = r["session"]
-        self.start_drone()
         self.ok(self.op, "startSession", {"agent": r["agent"]})
         self.wait_state(self.op, session, "running")
         # the operator who started holds the pane: show and type through the kernel's routes
@@ -231,9 +239,9 @@ class DroneTests(World):
         self.wait_state(self.op, session, "stopped")
 
     def test_trust_prompt_is_reported_with_a_snapshot(self):
+        self.running_drone()
         r = self.add_agent("beta", "demo-agent")
         session = r["session"]
-        self.start_drone()
         self.ok(self.op, "startSession", {"agent": r["agent"]})
         self.wait_state(self.op, session, "trust_prompt")
         status, v = self.http.call("GET", f"/v1/agents/{self.agent_account['id']}/pane", token=self.op["token"])
@@ -245,9 +253,9 @@ class DroneTests(World):
         self.wait_state(self.op, session, "running")
 
     def test_drone_survives_events_gone(self):
+        self.running_drone()
         r = self.add_agent("gamma", "shell")
         session = r["session"]
-        self.start_drone()
         fleet = lambda: self.http.call("GET", f"/v1/objects/{self.fleet}", token=self.admin["token"])[1]
         self.assertTrue(wait_for(lambda: fleet()["parts"][0]["attributes"].get("state") == "running"))
         self.ctl("drop-events")
@@ -255,8 +263,8 @@ class DroneTests(World):
         self.wait_state(self.op, session, "running", timeout=60)
 
     def test_removing_an_agent_wipes_its_home(self):
+        self.running_drone()
         r = self.add_agent("delta", "shell")
-        self.start_drone()
         self.ok(self.op, "startSession", {"agent": r["agent"]})
         self.wait_state(self.op, r["session"], "running")
         home = os.path.join(self.tmp, "homes", "delta")
