@@ -23,6 +23,15 @@ test("a snapshot is split into text runs; SGR becomes classes, nothing else surv
   assert.deepEqual(runs(`${ESC}[38;5;200mx${ESC}[38;2;1;2;3my`), [{ text: "x", classes: [] }, { text: "y", classes: [] }]);
 });
 
+test("sub-parameters after a colon belong to their parameter", () => {
+  assert.deepEqual(runs(`${ESC}[38:5:1mx${ESC}[4:3;1my`), [
+    { text: "x", classes: ["flotte-fg1"] },
+    { text: "y", classes: ["flotte-b", "flotte-u", "flotte-fg1"] },
+  ]);
+  assert.deepEqual(runs(`${ESC}[38:2::1:2:3;1mz`), [{ text: "z", classes: ["flotte-b"] }]);
+  assert.deepEqual(runs(`${ESC}[38:5:200;4mw`), [{ text: "w", classes: ["flotte-u"] }]);
+});
+
 test("the screen shows text as text and always its age", () => {
   const s = document.createElement("flotte-screen");
   s.show(`${ESC}[7m<script>alert(1)</script>${ESC}[0m`, 42, false);
@@ -31,6 +40,7 @@ test("the screen shows text as text and always its age", () => {
   assert.equal(pre.textContent, "<script>alert(1)</script>");
   assert.equal(pre.querySelector("span").getAttribute("class"), "flotte-inv");
   assert.equal(pre.querySelectorAll("script").length, 0);
+  assert.equal(pre.getAttribute("role"), null);
   s.show(null, null, true);
   assert.equal(s.textContent, "flotte-ui-screen-waiting");
   assert.equal(age(600), "10 min");
@@ -38,7 +48,8 @@ test("the screen shows text as text and always its age", () => {
 });
 
 test("special characters of an input are made visible", () => {
-  assert.equal(visible("a b\t\u0007​"), "a·b⇥<07><U+200B>");
+  assert.equal(visible("a b\t\u0007\u200b"), "a·b⇥<07><U+200B>");
+  assert.equal(visible("\u2060\u00ad\u{e0041}x"), "<U+2060><U+AD><U+E0041>x");
   assert.equal(signal("trust_prompt"), "attention");
   assert.equal(signal("running"), "ok");
 });
@@ -110,4 +121,89 @@ test("an input is shown with visible characters first and sent through the pane 
   await settle(); await settle();
   const sent = api.calls.find((c) => c.path === `/v1/agents/${ACC}/pane/keys`);
   assert.deepEqual(sent.body, { keys: "ls -la", enter: true });
+});
+
+const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+const paneCalls = (api) => api.calls.filter((c) => c.path === `/v1/agents/${ACC}/pane`).length;
+
+test("rendering again does not fetch the pane again", async () => {
+  const { p, api } = page({
+    "POST /v1/modules/flotte/ops/overview": { body: overview(agent({ canScreen: true, canWrite: true })) },
+    [`GET /v1/agents/${ACC}/pane`]: { body: { screen: "hello", ageSeconds: 3 } },
+    "POST /v1/modules/flotte/ops/jobs": { body: { jobs: [] } },
+  });
+  await settle(); await settle();
+  click(find(p, "data-agent", A1));
+  await settle(); await settle();
+  assert.equal(paneCalls(api), 1);
+  const field = p.querySelector("textarea");
+  field.value = "x";
+  field.dispatchEvent({ type: "input" });
+  click(find(p, "data-do", "preview"));
+  await settle(); await settle();
+  assert.equal(paneCalls(api), 2);
+  click(find(p, "data-agent", A1));
+  click(find(p, "data-agent", A1));
+  await settle(); await settle();
+  assert.equal(paneCalls(api), 3);
+});
+
+test("without a linked account the detail says so and calls nothing for the pane", async () => {
+  const { p, api } = page({
+    "POST /v1/modules/flotte/ops/overview": { body: overview(agent({ account: null, canScreen: true, canWrite: true, canShare: true })) },
+    "POST /v1/modules/flotte/ops/jobs": { body: { jobs: [] } },
+  });
+  await settle(); await settle();
+  click(find(p, "data-agent", A1));
+  await settle(); await settle();
+  assert.match(p.textContent, /flotte-ui-no-account/);
+  assert.equal(p.querySelector("textarea"), null);
+  assert.ok(!api.calls.some((c) => c.path.includes("/pane") || /showPane|sendKeys/.test(c.path)));
+  // sharing offers read and write
+  assert.ok(find(p, "value", "read"));
+  assert.equal(find(p, "value", "view"), null);
+});
+
+test("a snapshot on its way and a sent input are followed to their end", async () => {
+  let shown = 0;
+  let asked = 0;
+  const { p, api } = page({
+    "POST /v1/modules/flotte/ops/overview": { body: overview(agent({ canScreen: true, canWrite: true })) },
+    [`GET /v1/agents/${ACC}/pane`]: () => (++shown === 1 ? { body: { screen: "old", ageSeconds: 30, job: "s1" } } : { body: { screen: `new${shown}`, ageSeconds: 0 } }),
+    [`POST /v1/agents/${ACC}/pane/keys`]: { body: { job: "k1" } },
+    "POST /v1/modules/flotte/ops/jobs": () => ({ body: { jobs: [{ id: "k1", kind: "keys", state: ++asked > 2 ? "done" : "open", error: null, payload: "ls", requestedAt: "2026-12-07T10:00:00.000Z" }] } }),
+  });
+  await settle(); await settle();
+  click(find(p, "data-agent", A1));
+  await settle(); await settle();
+  assert.match(p.querySelector("flotte-screen").textContent, /old/);
+  await wait(2200);
+  await settle(); await settle();
+  assert.match(p.querySelector("flotte-screen").textContent, /new2/);
+  const field = p.querySelector("textarea");
+  field.value = "ls";
+  field.dispatchEvent({ type: "input" });
+  click(find(p, "data-do", "preview"));
+  await settle(); await settle();
+  click(find(p, "data-do", "send"));
+  await settle(); await settle();
+  const before = asked;
+  await wait(2200);
+  await settle(); await settle();
+  assert.ok(asked > before, "the job is read again");
+  assert.ok(api.calls.findLastIndex((c) => c.path === `/v1/agents/${ACC}/pane`) > api.calls.findIndex((c) => c.path.endsWith("/pane/keys")));
+});
+
+test("sessions shared outside the visible fleets come in a list of their own", async () => {
+  const { p } = page({
+    "POST /v1/modules/flotte/ops/overview": { body: { fleets: [], shared: [agent({ canStart: false, canScreen: true })], canAdmin: false, now: "2026-12-07T10:00:00.000Z" } },
+    [`GET /v1/agents/${ACC}/pane`]: { body: { screen: "shared screen", ageSeconds: 1 } },
+    "POST /v1/modules/flotte/ops/jobs": { body: { jobs: [] } },
+  });
+  await settle(); await settle();
+  assert.match(p.textContent, /flotte-ui-shared/);
+  assert.doesNotMatch(p.textContent, /flotte-ui-no-fleets/);
+  click(find(p, "data-agent", A1));
+  await settle(); await settle();
+  assert.match(p.querySelector("flotte-screen").textContent, /shared screen/);
 });

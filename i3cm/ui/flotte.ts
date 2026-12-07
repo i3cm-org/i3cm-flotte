@@ -2,8 +2,10 @@
 // - "Fleets" (flotte/main, work): one tile per agent with its session's state, how long it has been
 //   in it, mail waiting, a drone that does not answer. The detail starts and stops the session;
 //   with a pane profile it shows the snapshot with its age, fetches a new one, takes an input
-//   (shown first with visible special characters, sent only on "Send"), shares the pane, and lists
-//   the last inputs with their outcome.
+//   (shown first with visible special characters, sent only on "Send"), follows it to its outcome,
+//   shares the pane, and lists the last inputs with their outcome. Sessions shared with the user
+//   outside the fleets they can see come in a list of their own. The overview is read again every
+//   15 s.
 // - "Manage fleets" (flotte/fleets, moduleadmin): create and retire fleets, bind the drone account,
 //   add and remove agents, link agent accounts.
 // Everything goes through the module's operations and the kernel's pane routes; the server checks
@@ -49,6 +51,8 @@ export interface FleetView {
 
 export interface Overview {
   fleets: FleetView[];
+  /** sessions shared with the caller whose fleet it cannot see */
+  shared?: AgentView[];
   canAdmin: boolean;
   now: string;
 }
@@ -72,7 +76,9 @@ export function visible(keys: string): string {
       if (c === " ") return "·";
       if (c === "\t") return "⇥";
       if (n < 0x20 || n === 0x7f || (n >= 0x80 && n < 0xa0)) return `<${n.toString(16).padStart(2, "0")}>`;
-      if (/[​-‏‪-‮⁦-⁩﻿]/u.test(c)) return `<U+${n.toString(16).toUpperCase()}>`;
+      if (/[\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff\u{e0000}-\u{e007f}]/u.test(c)) {
+        return `<U+${n.toString(16).toUpperCase()}>`;
+      }
       return c;
     })
     .join("");
@@ -89,6 +95,34 @@ export function since(iso: string | null, now: string): string {
 }
 
 const READS = ["overview", "jobs"];
+/** How often the overview is read again, and how a job is followed. */
+export const TICK_MS = 15_000;
+export const FOLLOW_MS = 2_000;
+export const FOLLOW_TIMES = 5;
+const OPEN_JOB = ["open", "claimed"];
+
+/** A pause that does not keep a test run alive. */
+export function pause(ms: number): Promise<void> {
+  return new Promise((done) => {
+    const h = setTimeout(done, ms);
+    (h as unknown as { unref?: () => void }).unref?.();
+  });
+}
+
+interface PaneView {
+  screen: string | null;
+  ageSeconds: number | null;
+  job?: string;
+}
+
+interface JobView {
+  id: string;
+  kind: string;
+  state: string;
+  error: string | null;
+  payload: string | null;
+  requestedAt: string;
+}
 
 /** A link to an object; text only for what is not an object id. */
 export function link(id: string, text: string = id): HTMLElement | string {
@@ -108,7 +142,17 @@ abstract class FlottePage extends I3cmElement {
     if (!this.loaded) {
       this.loaded = true;
       void this.reload();
+      const h = setInterval(() => {
+        if (!this.isConnected) clearInterval(h);
+        else if (this.quiet()) void this.reload();
+      }, TICK_MS);
+      (h as unknown as { unref?: () => void }).unref?.();
     }
+  }
+
+  /** Whether the regular reading may render now (not while the user is typing). */
+  protected quiet(): boolean {
+    return true;
   }
 
   protected async op<T>(name: string, params: Record<string, unknown>): Promise<T> {
@@ -160,12 +204,20 @@ export class FlotteMain extends FlottePage {
   private draft = "";
   private enter = true;
   private confirming = false;
+  /** per agent: the snapshot and the last inputs, kept across renders */
+  private screens = new Map<string, FlotteScreen>();
+  private jobLists = new Map<string, HTMLElement>();
+
+  protected override quiet(): boolean {
+    return !this.draft && !this.confirming;
+  }
 
   protected render(): void {
     const d = this.data;
     if (!d) return;
     const body = el("div", { class: "flotte-body" });
-    if (d.fleets.length === 0) body.append(el("p", {}, this.t("flotte-ui-no-fleets")));
+    const shared = d.shared ?? [];
+    if (d.fleets.length === 0 && shared.length === 0) body.append(el("p", {}, this.t("flotte-ui-no-fleets")));
     for (const f of d.fleets) {
       const tiles = el("div", { class: "flotte-tiles", role: "list" });
       for (const a of f.agents) tiles.append(this.tile(f, a, d.now));
@@ -176,16 +228,22 @@ export class FlotteMain extends FlottePage {
           tiles),
       );
     }
+    if (shared.length > 0) {
+      const tiles = el("div", { class: "flotte-tiles", role: "list" });
+      for (const a of shared) tiles.append(this.tile(null, a, d.now));
+      body.append(el("section", { class: "flotte-fleet", "data-shared": "" }, el("h3", {}, this.t("flotte-ui-shared")), tiles));
+    }
     const agent = this.agent();
     this.replaceChildren(this.note, body, ...(agent ? [this.detail(agent[0], agent[1])] : []));
   }
 
-  private agent(): [FleetView, AgentView] | null {
+  private agent(): [FleetView | null, AgentView] | null {
     for (const f of this.data?.fleets ?? []) for (const a of f.agents) if (a.id === this.open) return [f, a];
+    for (const a of this.data?.shared ?? []) if (a.id === this.open) return [null, a];
     return null;
   }
 
-  private tile(f: FleetView, a: AgentView, now: string): HTMLElement {
+  private tile(f: FleetView | null, a: AgentView, now: string): HTMLElement {
     const s = a.session;
     const st = s?.state ?? "stopped";
     const lines: (HTMLElement | string)[] = [
@@ -194,7 +252,7 @@ export class FlotteMain extends FlottePage {
       el("span", { class: "flotte-since" }, `${this.t("flotte-ui-since")} ${since(s?.stateSince ?? null, now)}`),
     ];
     if (s?.mailSince) lines.push(el("span", { class: "flotte-mail" }, `${this.t("flotte-ui-mail-since")} ${since(s.mailSince, now)}`));
-    if (s?.droneSilent || f.state !== "running") lines.push(el("span", { class: "flotte-silent" }, this.t("flotte-ui-drone"), ": ", this.state("Fleet", f.state)));
+    if (f && (s?.droneSilent || f.state !== "running")) lines.push(el("span", { class: "flotte-silent" }, this.t("flotte-ui-drone"), ": ", this.state("Fleet", f.state)));
     if (a.state === "removing") lines.push(el("span", {}, this.state("Agent", a.state)));
     return el("button", {
       type: "button", role: "listitem", class: `flotte-tile flotte-signal-${signal(st)}`, "data-agent": a.id,
@@ -204,14 +262,40 @@ export class FlotteMain extends FlottePage {
         this.draft = "";
         this.confirming = false;
         this.render();
+        if (this.open) this.opened(a);
       },
     }, ...lines);
   }
 
-  private detail(f: FleetView, a: AgentView): HTMLElement {
+  /** What an opened detail reads once: the snapshot and the last inputs. */
+  private opened(a: AgentView): void {
+    if (a.canScreen && a.account) void this.show(a);
+    if (a.canScreen && a.session) void this.jobs(a);
+  }
+
+  private screenOf(a: AgentView): FlotteScreen {
+    let screen = this.screens.get(a.id);
+    if (!screen) {
+      screen = document.createElement("flotte-screen") as FlotteScreen;
+      this.screens.set(a.id, screen);
+    }
+    Object.assign(screen, { api: this.api, t: this.t, lang: this.lang, theme: this.theme });
+    return screen;
+  }
+
+  private jobsOf(a: AgentView): HTMLElement {
+    let box = this.jobLists.get(a.id);
+    if (!box) {
+      box = el("div", { class: "flotte-jobs" });
+      this.jobLists.set(a.id, box);
+    }
+    return box;
+  }
+
+  private detail(f: FleetView | null, a: AgentView): HTMLElement {
     const s = a.session;
     const box = el("section", { class: "flotte-detail", "data-detail": a.id },
-      el("h3", {}, link(a.id, a.name), ` · ${f.name} · ${this.t("flotte-ui-slot")} ${a.slot} · ${a.profile}`));
+      el("h3", {}, link(a.id, a.name), f ? ` · ${f.name} · ${this.t("flotte-ui-slot")} ${a.slot} · ${a.profile}` : ""));
     if (!s) return box;
     const st = s.state;
     if (a.canStart) {
@@ -225,37 +309,38 @@ export class FlotteMain extends FlottePage {
       box.append(el("p", { class: "flotte-no-screen" }, this.t("flotte-ui-screen-none")));
       return box;
     }
-    const screen = document.createElement("flotte-screen") as FlotteScreen;
-    Object.assign(screen, { api: this.api, t: this.t, lang: this.lang, theme: this.theme });
-    box.append(el("div", { class: "flotte-actions" },
-      el("button", { type: "button", "data-do": "show", onclick: () => void this.show(a, screen) }, this.t("flotte-ui-refresh"))),
-      screen);
-    void this.show(a, screen);
-    if (a.canWrite) box.append(this.input(a, screen));
+    if (!a.account) {
+      // the pane routes go through the agent's account; without one there is nothing to show
+      box.append(el("p", { class: "flotte-no-account" }, this.t("flotte-ui-no-account")));
+    } else {
+      box.append(el("div", { class: "flotte-actions" },
+        el("button", { type: "button", "data-do": "show", onclick: () => void this.show(a) }, this.t("flotte-ui-refresh"))),
+        this.screenOf(a));
+      if (a.canWrite) box.append(this.input(a));
+    }
     if (a.canShare) box.append(this.share(a));
-    const jobs = el("div", { class: "flotte-jobs" });
-    box.append(jobs);
-    void this.jobs(s.id, jobs);
+    box.append(this.jobsOf(a));
     return box;
   }
 
-  /** The snapshot, through the kernel's pane route when the agent has an account. */
-  async show(a: AgentView, screen: FlotteScreen): Promise<void> {
+  /** The snapshot through the kernel's pane route; a newer one on its way is waited for. */
+  async show(a: AgentView): Promise<void> {
+    if (!a.account) return;
+    const screen = this.screenOf(a);
     try {
-      let v: { screen: string | null; ageSeconds: number | null; job?: string };
-      if (a.account) {
+      for (let n = 0; ; n++) {
         const r = await this.api(`/v1/agents/${encodeURIComponent(a.account)}/pane`);
-        v = (await r.json()) as typeof v;
-      } else {
-        v = await this.op("showPane", { session: a.session?.id });
+        const v = (await r.json()) as PaneView;
+        screen.show(v.screen, v.ageSeconds, !!v.job);
+        if (!v.job || n >= FOLLOW_TIMES) return;
+        await pause(FOLLOW_MS);
       }
-      screen.show(v.screen, v.ageSeconds, !!v.job);
     } catch (e) {
       this.fail(e);
     }
   }
 
-  private input(a: AgentView, screen: FlotteScreen): HTMLElement {
+  private input(a: AgentView): HTMLElement {
     const field = el("textarea", { maxlength: String(MAX_KEYS), rows: "2", "aria-label": this.t("flotte-ui-input") }) as HTMLTextAreaElement;
     field.value = this.draft;
     const count = el("span", { class: "flotte-count" }, `${[...this.draft].length}/${MAX_KEYS}`);
@@ -275,8 +360,8 @@ export class FlotteMain extends FlottePage {
         onclick: () => {
           if (!this.draft) return;
           this.confirming = true;
-          void this.show(a, screen);
           this.render();
+          void this.show(a);
         },
       }, this.t("flotte-ui-send")));
     } else {
@@ -289,29 +374,37 @@ export class FlotteMain extends FlottePage {
     return form;
   }
 
+  /** Sends the input through the pane route and follows its job to the end. */
   async send(a: AgentView): Promise<void> {
+    if (!a.account) return;
     const body = JSON.stringify({ keys: this.draft, enter: this.enter });
+    let job: string | undefined;
     try {
-      if (a.account) {
-        await this.api(`/v1/agents/${encodeURIComponent(a.account)}/pane/keys`, {
-          method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": crypto.randomUUID() }, body,
-        });
-      } else {
-        await this.op("sendKeys", { session: a.session?.id, keys: this.draft, enter: this.enter });
-      }
+      const r = await this.api(`/v1/agents/${encodeURIComponent(a.account)}/pane/keys`, {
+        method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": crypto.randomUUID() }, body,
+      });
+      job = ((await r.json()) as { job?: string }).job;
       this.draft = "";
       this.confirming = false;
       this.note.replaceChildren();
-      await this.reload();
+      this.render();
     } catch (e) {
       this.fail(e);
+      return;
     }
+    for (let n = 0; n < FOLLOW_TIMES; n++) {
+      const jobs = await this.jobs(a);
+      const mine = jobs?.find((j) => j.id === job);
+      if (!mine || !OPEN_JOB.includes(mine.state)) break;
+      await pause(FOLLOW_MS);
+    }
+    await this.show(a);
   }
 
   private share(a: AgentView): HTMLElement {
     const to = el("input", { type: "text", "aria-label": this.t("flotte-ui-share-account") }) as HTMLInputElement;
     const mode = el("select", { "aria-label": this.t("flotte-ui-share-mode") },
-      el("option", { value: "view" }, this.t("flotte-ui-mode-view")),
+      el("option", { value: "read" }, this.t("flotte-ui-mode-read")),
       el("option", { value: "write" }, this.t("flotte-ui-mode-write"))) as HTMLSelectElement;
     const list = el("ul", {});
     for (const h of a.session?.holders ?? []) {
@@ -320,22 +413,29 @@ export class FlotteMain extends FlottePage {
     }
     return el("div", { class: "flotte-share" }, el("h4", {}, this.t("flotte-ui-share")), list,
       el("label", {}, this.t("flotte-ui-share-account"), " ", to), mode,
-      el("button", { type: "button", onclick: () => void this.act("sharePane", { agent: a.id, to: to.value.trim(), mode: mode.value }) }, this.t("flotte-ui-share")));
+      el("button", { type: "button", "data-do": "share", onclick: () => void this.act("sharePane", { agent: a.id, to: to.value.trim(), mode: mode.value }) }, this.t("flotte-ui-share")));
   }
 
-  private async jobs(session: string, box: HTMLElement): Promise<void> {
+  /** Reads the session's last jobs and lists its inputs; the jobs, or null without the right. */
+  private async jobs(a: AgentView): Promise<JobView[] | null> {
+    const box = this.jobsOf(a);
     try {
-      const v = await this.op<{ jobs: { id: string; kind: string; state: string; error: string | null; payload: string | null; requestedAt: string }[] }>("jobs", { session, limit: 10 });
+      const v = await this.op<{ jobs: JobView[] }>("jobs", { session: a.session?.id, limit: 10 });
       const keys = v.jobs.filter((j) => j.kind === "keys");
-      if (keys.length === 0) return;
+      if (keys.length === 0) {
+        box.replaceChildren();
+        return v.jobs;
+      }
       const list = el("ul", {});
       for (const j of keys) {
-        list.append(el("li", {}, el("code", {}, visible(j.payload ?? "")), " → ",
+        list.append(el("li", { "data-job": j.id }, el("code", {}, visible(j.payload ?? "")), " → ",
           this.t(`flotte-Job-state-${j.state}`), j.error ? ` (${this.t(`flotte-Job-error-${j.error}`)})` : ""));
       }
       box.replaceChildren(el("h4", {}, this.t("flotte-ui-last-inputs")), list);
+      return v.jobs;
     } catch {
       // without the right to read jobs the list stays empty
+      return null;
     }
   }
 }

@@ -1361,7 +1361,9 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
             if seen.contains(&sid) {
                 continue;
             }
-            let mut entry = json!({ "id": first_ref(&s, "agent"), "name": attr_str(&s, SESSION, "agentName"), "account": first_ref(&s, "account") });
+            // the agent may not be readable: the session stands in for it
+            let id = first_ref(&s, "agent").unwrap_or_else(|| sid.clone());
+            let mut entry = json!({ "id": id, "name": attr_str(&s, SESSION, "agentName"), "account": first_ref(&s, "account") });
             session_entry(caller, &mut entry, &sid, &s, t);
             shared.push(entry);
         }

@@ -29,10 +29,27 @@ function classesOf(p: Pen): string[] {
   return c;
 }
 
-function apply(p: Pen, params: number[]): void {
-  if (params.length === 0) params = [0];
-  for (let i = 0; i < params.length; i++) {
-    const n = params[i];
+/** Applies the parameters of one SGR sequence. A parameter may carry sub-parameters after `:`
+ *  (`38:5:n`, `38:2::r:g:b`, `4:3`); they belong to it and never count as parameters of their own. */
+function apply(p: Pen, groups: number[][]): void {
+  if (groups.length === 0) groups = [[0]];
+  for (let g = 0; g < groups.length; g++) {
+    const [n, ...sub] = groups[g];
+    if ((n === 38 || n === 48) && sub.length > 0) {
+      // colour with sub-parameters: 5 is a palette index, the rest is dropped
+      const c = sub[0] === 5 ? sub[1] : undefined;
+      if (c !== undefined && c < 16) {
+        if (n === 38) p.fg = c;
+        else p.bg = c;
+      }
+      continue;
+    }
+    if (n === 4 && sub.length > 0) {
+      p.underline = sub[0] !== 0;
+      continue;
+    }
+    const params = groups.map((x) => x[0]);
+    const i = g;
     if (n === 0) Object.assign(p, plain());
     else if (n === 1) p.bold = true;
     else if (n === 4) p.underline = true;
@@ -53,9 +70,9 @@ function apply(p: Pen, params: number[]): void {
         if (n === 38) p.fg = c;
         else p.bg = c;
       }
-      i += 2;
+      g += 2;
     } else if ((n === 38 || n === 48) && params[i + 1] === 2) {
-      i += 4; // true colour is dropped
+      g += 4; // true colour is dropped
     }
   }
 }
@@ -74,10 +91,11 @@ export function runs(screen: string): Run[] {
   while (i < screen.length) {
     const ch = screen[i];
     if (ch === "\u001b") {
-      const m = /^\u001b\[([0-9;]*)m/.exec(screen.slice(i, i + 200));
+      const m = /^\u001b\[([0-9;:]*)m/.exec(screen.slice(i, i + 200));
       flush();
       if (m) {
-        apply(pen, m[1] === "" ? [] : m[1].split(";").map((x) => (x === "" ? 0 : Number(x))));
+        const num = (x: string) => (x === "" ? 0 : Number(x));
+        apply(pen, m[1] === "" ? [] : m[1].split(";").map((x) => x.split(":").map(num)));
         i += m[0].length;
       } else {
         i += 1;
@@ -142,7 +160,7 @@ export class FlotteScreen extends I3cmElement {
     }
     head.append(`${this.t("flotte-ui-screen-at")}: ${age(this.ageSeconds)}`);
     if (this.waiting) head.append(` · ${this.t("flotte-ui-screen-waiting")}`);
-    const pre = el("pre", { class: "flotte-screen-text", role: "img", "aria-label": this.t("flotte-ui-screen-at") });
+    const pre = el("pre", { class: "flotte-screen-text" });
     for (const r of runs(this.screen)) {
       pre.append(r.classes.length ? el("span", { class: r.classes.join(" ") }, r.text) : r.text);
     }

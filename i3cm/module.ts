@@ -10,8 +10,8 @@ export const module = { name: "flotte", requires: ["base"], version: "0.4.0" };
  * the agent's room. Rights act at these rooms: nothing of the module carries a condition. */
 export const rooms: string[] = ["flotte"];
 
-/** Who a profile is meant for (kernel 0.12): `person` is assigned to people by hand, `account` to
- * drones and carriers, `data` arises from data (the module's code assigns it). */
+/** Who a profile is meant for (not yet in a kernel release): `person` is assigned to people by
+ * hand, `account` to drones and carriers, `data` arises from data (the module's code assigns it). */
 type Assign = "person" | "account" | "data";
 
 /** Profiles. `create` on a marker type (`flotte:AdminRight`, `StartRight`, `ShareRight`,
@@ -72,8 +72,8 @@ export const profiles: (ProfileDef & { assign?: Assign })[] = [
 export const carriers: CarrierDef[] = [ { name: "system", profiles: ["system"] } ];
 
 /** `directOnly`: run only when an account called it itself, never through `call`, a hook or a
- * schedule. `humanOnly`: only person accounts (kernel 0.12). The two flags are declared here
- * ahead of the kernel's type definitions. */
+ * schedule. `humanOnly`: only person accounts (not yet in a kernel release). The two flags are
+ * declared here ahead of the kernel's type definitions. */
 type Op = OperationDef & { directOnly?: boolean; humanOnly?: boolean };
 
 export const operations: Op[] = [
@@ -113,7 +113,7 @@ export const filters: Record<string, FilterDef> = {
 
 export const schedules: ScheduleDef[] = [ { op: "tick", rrule: "FREQ=MINUTELY" } ];
 
-/** Pages of the module (kernel 0.12, pages per level). */
+/** Pages of the module, one per level (not yet in a kernel release). */
 interface PageDef {
   name: string;
   level: "work" | "self" | "useradmin" | "moduleadmin" | "tenantadmin" | "operator";
