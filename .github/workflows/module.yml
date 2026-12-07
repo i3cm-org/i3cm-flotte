@@ -1,6 +1,7 @@
 # CI of the fleet module (i3cm/ declarative part, ops/ WASM component). Checks every push on the
 # shared runners: format, clippy and the unit tests of the pure logic (ops/logic, including the
-# acceptance cases run against the in-memory tenant), the component for wasm32-wasip2.
+# acceptance cases run against the in-memory tenant), the component for wasm32-wasip2, and the
+# component tests of the pages (job ui; no browser).
 #
 # The module is built against a kernel mock until kernel 0.12 provides the pane routes
 # (`directOnly`, `humanOnly`, the `pane` declaration). typecat checks module.ts only against such a
@@ -30,6 +31,26 @@ jobs:
       typecat: false
       test-command: cargo test --locked -p flotte-logic
       clippy-args: -p flotte-logic --all-targets -- -D warnings
+
+  ui:
+    # Component tests of the pages under node --test, with the kernel's UI library.
+    name: ui
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","rustcompile"]') || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: i3cm-org/i3cm-base
+          ref: 2fe922f54de3d4a3a858715732aa16babc340f7d
+          path: .i3cm-kernel
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Component tests
+        run: |
+          (cd .i3cm-kernel/tools/typecat && npm ci --no-audit --no-fund)
+          node tests/ui/run.mjs .i3cm-kernel
 
   typecat:
     # Expected to fail until the kernel provides the pane routes; never blocks the run.
