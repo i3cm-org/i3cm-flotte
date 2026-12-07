@@ -54,6 +54,10 @@ export class Session {
   lastReportAt?: DateTime;
   /** The pane profiles the module assigned for this run, `<mode>:<account>:<assignment>`. */
   holders?: string[];
+  /** The agent's name and its account's id, copied here for holders of a pane profile, who may
+   * read neither the agent nor the account. */
+  agentName?: string;
+  accountId?: string;
   agent!: Ref<Agent, "session", "0..1">;
   account?: Ref<AgentAccount, "flotteSession">;
   startedBy?: Ref<Account, "flotteStarted">;

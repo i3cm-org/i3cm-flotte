@@ -615,7 +615,7 @@ pub fn add_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, 
         json!({ "op": "create", "ref": "room", "room": fleet_room, "types": { "base:Room": { "name": name } } }),
         json!({ "op": "create", "ref": "agent", "room": fleet_room, "types": { AGENT: { "name": name, "slot": slot, "profile": profile, "state": "active" } } }),
         json!({ "op": "link", "reference": "flotte:Agent.fleet", "from": "agent", "to": fleet_id }),
-        json!({ "op": "create", "ref": "session", "room": "room", "types": { SESSION: { "state": "stopped", "stateSince": t, "paneRef": "", "holders": [], "reportCount": 0 } } }),
+        json!({ "op": "create", "ref": "session", "room": "room", "types": { SESSION: { "state": "stopped", "stateSince": t, "paneRef": "", "holders": [], "reportCount": 0, "agentName": name } } }),
         json!({ "op": "link", "reference": "flotte:Session.agent", "from": "session", "to": "agent" }),
         json!({ "op": "create", "ref": "screen", "room": "room", "types": { SCREEN: { "paneRef": "" } } }),
         json!({ "op": "link", "reference": "flotte:Screen.session", "from": "screen", "to": "session" }),
@@ -665,6 +665,12 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     }
     ops.push(json!({ "op": "link", "reference": "flotte:Agent.account", "from": agent_id, "to": account }));
     ops.push(json!({ "op": "link", "reference": "flotte:Session.account", "from": ctx.session_id, "to": account }));
+    // the id as an attribute too: holders of a pane profile may not read the account itself
+    ops.push(update(
+        &ctx.session_id,
+        SESSION,
+        json!({ "accountId": account }),
+    ));
     sys.order(&json!(ops))?;
     Ok(json!({ "agent": agent_id, "account": account }))
 }
@@ -876,33 +882,33 @@ pub fn unshare_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
 /// Screen jobs created today, for the session and for its whole fleet.
 fn screen_jobs_today(sys: &dyn Host, ctx: &Ctx, now: i64) -> Result<(usize, usize, bool), String> {
     let today = time::day(now);
-    let mut fleet_sessions = Vec::new();
-    for a in all_ends(sys, &ctx.fleet_id, "agents")? {
-        if let Ok(agent) = sys.get(&a) {
-            fleet_sessions.extend(first_ref(&agent, "session"));
-        }
-    }
     let (mut mine, mut fleet, mut open) = (0, 0, false);
-    for j in query_all(
-        sys,
-        JOB,
-        json!({ "where": "kind = 'screen'", "references": true, "limit": 500 }),
-    )? {
-        let Some(s) = first_ref(&j, "session") else {
+    // counted per session over its own jobs, never across the tenant
+    for a in all_ends(sys, &ctx.fleet_id, "agents")? {
+        let Some(sid) = sys
+            .get(&a)
+            .ok()
+            .and_then(|agent| first_ref(&agent, "session"))
+        else {
             continue;
         };
-        let is_today =
-            attr_time(&j, JOB, "requestedAt").map(time::day).as_deref() == Some(today.as_str());
-        if s == ctx.session_id {
+        for j in session_jobs(sys, &sid)? {
+            if attr_str(&j, JOB, "kind") != "screen" {
+                continue;
+            }
+            let is_today =
+                attr_time(&j, JOB, "requestedAt").map(time::day).as_deref() == Some(today.as_str());
             if is_today {
-                mine += 1;
+                fleet += 1;
             }
-            if job_state(&j) == JobState::Open {
-                open = true;
+            if sid == ctx.session_id {
+                if is_today {
+                    mine += 1;
+                }
+                if job_state(&j) == JobState::Open {
+                    open = true;
+                }
             }
-        }
-        if is_today && fleet_sessions.contains(&s) {
-            fleet += 1;
         }
     }
     Ok((mine, fleet, open))
@@ -1218,8 +1224,13 @@ pub fn report_state(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     if pane_ref.is_empty() != (state == "stopped") {
         return Err(bad_report("paneRef", json!({ "state": state })));
     }
+    let old_mail = attr(&ctx.session, SESSION, "mailSince")
+        .and_then(Value::as_str)
+        .map(String::from);
+    // missing: unchanged; null: cleared
     let mail = match p.get("mailSince") {
-        None | Some(Value::Null) => None,
+        None => old_mail.clone(),
+        Some(Value::Null) => None,
         Some(Value::String(m)) if time::parse(m).is_some() => Some(m.clone()),
         Some(_) => return Err(bad_report("mailSince", json!({}))),
     };
@@ -1232,9 +1243,6 @@ pub fn report_state(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     if shot.is_some() && (state == old || !rules::notable(&state)) {
         return Err(bad_report("screen_not_allowed", json!({ "state": state })));
     }
-    let old_mail = attr(&ctx.session, SESSION, "mailSince")
-        .and_then(Value::as_str)
-        .map(String::from);
     let old_ref = attr_str(&ctx.session, SESSION, "paneRef");
     let counters = rules::Counters {
         day: attr_str(&ctx.session, SESSION, "reportDay"),
@@ -1271,6 +1279,35 @@ pub fn report_state(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
 // ---------------------------------------------------------------------------------------------
 // Data sources for the pages (as the caller)
 
+/// The session part of an overview entry, with the actions the caller may take.
+fn session_entry(caller: &dyn Host, entry: &mut Value, sid: &str, s: &Value, t: i64) {
+    let state = attr_str(s, SESSION, "state");
+    let since = attr_time(s, SESSION, "stateSince");
+    let room = rooms_of(s).into_iter().next().unwrap_or_default();
+    let can_share = holds(caller, &room, SHARE_RIGHT).unwrap_or(false);
+    let screen_ok = first_ref(s, "screen").is_some_and(|sc| caller.get(&sc).is_ok());
+    entry["session"] = json!({
+        "id": sid, "state": state, "stateSince": since.map(time::iso),
+        "mailSince": attr(s, SESSION, "mailSince"), "startedBy": first_ref(s, "startedBy"),
+        "startedAt": attr(s, SESSION, "startedAt"),
+        // a start still pending after 30 s: the drone does not answer
+        "droneSilent": state == "starting" && since.is_some_and(|x| t - x > rules::KEYS_TTL_MS),
+        "holders": if can_share { json!(holders(s).iter().map(|h| json!({ "mode": h.mode, "account": h.account })).collect::<Vec<_>>()) } else { Value::Null },
+    });
+    if entry.get("account").is_none_or(Value::is_null) {
+        let id = attr_str(s, SESSION, "accountId");
+        entry["account"] = if id.is_empty() {
+            Value::Null
+        } else {
+            json!(id)
+        };
+    }
+    entry["canStart"] = json!(holds(caller, &room, START_RIGHT).unwrap_or(false));
+    entry["canShare"] = json!(can_share);
+    entry["canWrite"] = json!(caller.may(sid, "write").unwrap_or(false));
+    entry["canScreen"] = json!(screen_ok);
+}
+
 pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
     let only = opt_str(p, "fleet")?;
     let t = now(caller)?;
@@ -1283,6 +1320,7 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
         Some(r) => holds(caller, r, ADMIN_RIGHT).unwrap_or(false),
         None => false,
     };
+    let mut seen = std::collections::BTreeSet::new();
     let mut fleets = Vec::new();
     for f in query_all(caller, FLEET, json!({ "references": true, "limit": 100 }))? {
         let fid = id_of(&f);
@@ -1300,23 +1338,8 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
             if let Some(sid) = first_ref(&a, "session")
                 && let Ok(s) = caller.get(&sid)
             {
-                let state = attr_str(&s, SESSION, "state");
-                let since = attr_time(&s, SESSION, "stateSince");
-                let room = rooms_of(&s).into_iter().next().unwrap_or_default();
-                let can_share = holds(caller, &room, SHARE_RIGHT).unwrap_or(false);
-                let screen_ok = first_ref(&s, "screen").is_some_and(|sc| caller.get(&sc).is_ok());
-                entry["session"] = json!({
-                    "id": sid, "state": state, "stateSince": since.map(time::iso),
-                    "mailSince": attr(&s, SESSION, "mailSince"), "startedBy": first_ref(&s, "startedBy"),
-                    "startedAt": attr(&s, SESSION, "startedAt"),
-                    // a start still pending after 30 s: the drone does not answer
-                    "droneSilent": state == "starting" && since.is_some_and(|x| t - x > rules::KEYS_TTL_MS),
-                    "holders": if can_share { json!(holders(&s).iter().map(|h| json!({ "mode": h.mode, "account": h.account })).collect::<Vec<_>>()) } else { Value::Null },
-                });
-                entry["canStart"] = json!(holds(caller, &room, START_RIGHT).unwrap_or(false));
-                entry["canShare"] = json!(can_share);
-                entry["canWrite"] = json!(caller.may(&sid, "write").unwrap_or(false));
-                entry["canScreen"] = json!(screen_ok);
+                seen.insert(sid.clone());
+                session_entry(caller, &mut entry, &sid, &s, t);
             }
             agents.push(entry);
         }
@@ -1330,7 +1353,21 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
         }));
     }
     fleets.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-    Ok(json!({ "fleets": fleets, "canAdmin": can_admin, "now": time::iso(t) }))
+    // sessions shared with the caller (pane profiles only) whose fleet it cannot see
+    let mut shared = Vec::new();
+    if only.is_none() {
+        for s in query_all(caller, SESSION, json!({ "references": true, "limit": 100 }))? {
+            let sid = id_of(&s);
+            if seen.contains(&sid) {
+                continue;
+            }
+            let mut entry = json!({ "id": first_ref(&s, "agent"), "name": attr_str(&s, SESSION, "agentName"), "account": first_ref(&s, "account") });
+            session_entry(caller, &mut entry, &sid, &s, t);
+            shared.push(entry);
+        }
+        shared.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    }
+    Ok(json!({ "fleets": fleets, "shared": shared, "canAdmin": can_admin, "now": time::iso(t) }))
 }
 
 /// The last jobs of a session (inputs with their outcome), for readers of the session's jobs.

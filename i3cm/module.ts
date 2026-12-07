@@ -43,13 +43,13 @@ export const profiles: (ProfileDef & { assign?: Assign })[] = [
   /** At an agent's room, assigned by `sharePane` (mode write): reads the snapshot and the jobs,
    * types into the pane (`write` on the session). */
   { name: "paneWriter", assign: "data", rights: [
-    { sign: "+", art: ["read"], types: ["flotte:Screen", "flotte:Job"], room: "flotte" },
+    { sign: "+", art: ["read"], types: ["flotte:Session", "flotte:Screen", "flotte:Job"], room: "flotte" },
     { sign: "+", art: ["write"], types: ["flotte:Session"], room: "flotte" },
   ] },
   /** At an agent's room, assigned by `startSession` to whoever started the run: as paneWriter;
    * stops the session and passes the right on to people. */
   { name: "paneOwner", assign: "data", rights: [
-    { sign: "+", art: ["read"], types: ["flotte:Screen", "flotte:Job"], room: "flotte" },
+    { sign: "+", art: ["read"], types: ["flotte:Session", "flotte:Screen", "flotte:Job"], room: "flotte" },
     { sign: "+", art: ["write"], types: ["flotte:Session"], room: "flotte" },
     { sign: "+", art: ["create"], types: ["flotte:ShareRight"], room: "flotte" },
   ] },

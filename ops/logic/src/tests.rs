@@ -183,6 +183,57 @@ impl T {
 // ---------------------------------------------------------------------------------------------
 // Declarations
 
+/// The rights of the profiles the simulated kernel uses are exactly those `i3cm/module.ts`
+/// declares (the module's own account aside), read from the file, not copied.
+#[test]
+fn simulated_profiles_match_module_ts() {
+    use std::collections::BTreeSet;
+    let ts = include_str!("../../../i3cm/module.ts");
+    let start = ts
+        .find("export const profiles")
+        .expect("profiles in module.ts");
+    let end = start + ts[start..].find("\n];").unwrap();
+    let list = |line: &str, key: &str| -> Vec<String> {
+        let i = line.find(&format!("{key}: [")).unwrap() + key.len() + 3;
+        line[i..]
+            .split(']')
+            .next()
+            .unwrap()
+            .split(',')
+            .map(|x| x.trim().trim_matches('"').to_string())
+            .filter(|x| !x.is_empty())
+            .collect()
+    };
+    let mut declared: Vec<(String, BTreeSet<(String, String)>)> = Vec::new();
+    for line in ts[start..end].lines() {
+        if let Some(i) = line.find("{ name: \"") {
+            let name = line[i + 9..].split('"').next().unwrap();
+            declared.push((format!("flotte:{name}"), BTreeSet::new()));
+        }
+        if line.contains("sign: \"+\"") {
+            let (_, rights) = declared.last_mut().unwrap();
+            for art in list(line, "art") {
+                for t in list(line, "types") {
+                    rights.insert((art.clone(), t));
+                }
+            }
+        }
+    }
+    let mut checked = 0;
+    for (name, rights) in declared.iter().filter(|(n, _)| n != "flotte:system") {
+        let sim: BTreeSet<(String, String)> = crate::sim::profile_rights(name)
+            .into_iter()
+            .flat_map(|(arts, types)| {
+                arts.iter()
+                    .flat_map(move |a| types.iter().map(move |t| (a.to_string(), t.to_string())))
+            })
+            .collect();
+        assert_eq!(&sim, rights, "{name}");
+        checked += 1;
+    }
+    assert_eq!(checked, 7);
+}
+
 /// The operations as `i3cm/module.ts` declares them match the table the code dispatches on, and
 /// the expected typecat warnings are exactly the operations that impersonate a carrier with
 /// `grant` and lack `humanOnly` (the part that can be checked without the kernel).
@@ -246,7 +297,7 @@ fn declarations_match_the_code() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// S1 acceptance cases, as far as they hold against the simulated kernel
+// Acceptance cases, as far as they hold against the simulated kernel
 
 #[test]
 fn direct_writes_are_refused() {

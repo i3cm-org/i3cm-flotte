@@ -13,10 +13,12 @@ pub const MAX_BYTES: usize = 65_536;
 /// Parameter characters of one SGR sequence at most.
 pub const MAX_SGR_PARAMS: usize = 32;
 
-/// Characters that never appear in a snapshot (besides other control characters).
+/// Characters that never appear in a snapshot (besides other control characters): C1 controls,
+/// zero-width and direction marks, invisible separators, soft hyphen, tag characters.
 pub fn forbidden(c: char) -> bool {
     matches!(c as u32,
-        0x7f..=0x9f | 0x200b..=0x200f | 0x202a..=0x202e | 0x2066..=0x2069 | 0xfeff)
+        0x7f..=0x9f | 0xad | 0x061c | 0x180e | 0x200b..=0x200f | 0x2028 | 0x2029 | 0x202a..=0x202e
+        | 0x2060..=0x2064 | 0x2066..=0x2069 | 0xfeff | 0xe0000..=0xe007f)
         || ((c as u32) < 0x20 && c != '\n' && c != '\t')
 }
 
