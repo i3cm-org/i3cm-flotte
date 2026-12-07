@@ -436,10 +436,8 @@ impl Drone {
                 self.report(&id, outcome);
             }
             // enrolment codes come with a later version
-            "enroll" => {
-                if self.claim(&id).is_some() {
-                    self.report(&id, Self::failed("rejected"));
-                }
+            "enroll" if self.claim(&id).is_some() => {
+                self.report(&id, Self::failed("rejected"));
             }
             _ => {}
         }
@@ -566,10 +564,12 @@ impl Drone {
             .as_ref()
             .map(|(s, _)| s.as_str())
             .unwrap_or("");
-        if rules::notable(state) && state != old && !pane_ref.is_empty() {
-            if let Ok(c) = self.host.capture(&a.name, pane_ref) {
-                body["screen"] = json!(c.content);
-            }
+        if rules::notable(state)
+            && state != old
+            && !pane_ref.is_empty()
+            && let Ok(c) = self.host.capture(&a.name, pane_ref)
+        {
+            body["screen"] = json!(c.content);
         }
         let key = idempotency_key(&[
             "flotte",

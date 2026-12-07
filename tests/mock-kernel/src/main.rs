@@ -308,14 +308,14 @@ fn handle(s: &mut State, req: &Request) -> Response {
     match (req.method.as_str(), p.as_slice()) {
         ("POST", ["v1", "modules", "flotte", "ops", op]) => {
             let key = req.headers.get("idempotency-key").cloned();
-            if let Some(k) = &key {
-                if let Some((status, body)) = s.replay.get(&(who.clone(), k.clone())) {
-                    return Response {
-                        status: *status,
-                        body: body.clone(),
-                        replay: true,
-                    };
-                }
+            if let Some(k) = &key
+                && let Some((status, body)) = s.replay.get(&(who.clone(), k.clone()))
+            {
+                return Response {
+                    status: *status,
+                    body: body.clone(),
+                    replay: true,
+                };
             }
             let params = if req.body.is_null() {
                 json!({})
