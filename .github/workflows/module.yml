@@ -1,0 +1,67 @@
+# CI of the fleet module (i3cm/ declarative part, ops/ WASM component). Checks every push on the
+# shared runners: format, clippy and the unit tests of the pure logic (ops/logic, including the
+# acceptance cases run against the in-memory tenant), the component for wasm32-wasip2.
+#
+# The module is built against a kernel mock until kernel 0.12 provides the pane routes
+# (`directOnly`, `humanOnly`, the `pane` declaration). typecat checks module.ts only against such a
+# kernel, so the job `typecat` below is expected to fail until then: it runs, reports, and is
+# marked as allowed to fail. Once the kernel has the pane routes, set `typecat: true` with
+# `kernel-ref` here and drop the job.
+name: module
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v[0-9]*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    # Before the first tag: pin to a commit SHA of i3cm-org/.github instead of @main.
+    uses: i3cm-org/.github/.github/workflows/push.yml@main
+    with:
+      kind: module
+      public: false
+      tag-runner: github
+      rust-toolchain: stable
+      typecat: false
+      test-command: cargo test --locked -p flotte-logic
+      clippy-args: -p flotte-logic --all-targets -- -D warnings
+
+  typecat:
+    # Expected to fail until the kernel provides the pane routes; never blocks the run.
+    name: typecat (expected to fail until the kernel has the pane routes)
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","rustcompile"]') || 'ubuntu-latest' }}
+    continue-on-error: true
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: i3cm-org/i3cm-base
+          ref: main
+          path: .i3cm-kernel
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: typecat check and expected warnings
+        run: |
+          (cd .i3cm-kernel/tools/typecat && npm ci --no-audit --no-fund)
+          rc=0
+          node .i3cm-kernel/tools/typecat/typecat.mjs check .i3cm-kernel/types --module . --server none > "$RUNNER_TEMP/typecat.json" || rc=$?
+          node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));for(const i of r.issues){console.log(`${i.severity}: ${i.error_id}: ${i.description}`)}' "$RUNNER_TEMP/typecat.json" || true
+          if [ "$rc" -ne 0 ]; then
+            echo "::warning::typecat fails as expected until the kernel provides the pane routes (exit $rc)"
+            exit "$rc"
+          fi
+          # compare warnings with tests/typecat/expected-warnings.txt
+          node -e '
+            const fs=require("fs");
+            const r=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));
+            const got=r.issues.filter(i=>i.severity==="warning").map(i=>`${i.error_id} ${(i.params&&(i.params.operation||i.params.name))||""}`.trim()).sort();
+            const want=fs.readFileSync("tests/typecat/expected-warnings.txt","utf8").split("\n").map(l=>l.trim()).filter(l=>l&&!l.startsWith("#")).sort();
+            if(JSON.stringify(got)!==JSON.stringify(want)){console.log("expected:",want,"got:",got);process.exit(1)}
+          ' "$RUNNER_TEMP/typecat.json"
