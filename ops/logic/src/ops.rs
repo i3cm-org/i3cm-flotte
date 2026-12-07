@@ -1185,11 +1185,11 @@ pub fn report_job(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
         _ => {}
     }
     let mut s = Map::new();
-    if let Some(ns) = &new_state {
-        if *ns != old {
-            s.insert("state".into(), json!(ns));
-            s.insert("stateSince".into(), json!(time::iso(t)));
-        }
+    if let Some(ns) = &new_state
+        && *ns != old
+    {
+        s.insert("state".into(), json!(ns));
+        s.insert("stateSince".into(), json!(time::iso(t)));
     }
     if let Some(r) = &new_ref {
         s.insert("paneRef".into(), json!(r));
@@ -1297,27 +1297,26 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
                 "profile": attr_str(&a, AGENT, "profile"), "state": attr_str(&a, AGENT, "state"),
                 "account": first_ref(&a, "account"),
             });
-            if let Some(sid) = first_ref(&a, "session") {
-                if let Ok(s) = caller.get(&sid) {
-                    let state = attr_str(&s, SESSION, "state");
-                    let since = attr_time(&s, SESSION, "stateSince");
-                    let room = rooms_of(&s).into_iter().next().unwrap_or_default();
-                    let can_share = holds(caller, &room, SHARE_RIGHT).unwrap_or(false);
-                    let screen_ok =
-                        first_ref(&s, "screen").is_some_and(|sc| caller.get(&sc).is_ok());
-                    entry["session"] = json!({
-                        "id": sid, "state": state, "stateSince": since.map(time::iso),
-                        "mailSince": attr(&s, SESSION, "mailSince"), "startedBy": first_ref(&s, "startedBy"),
-                        "startedAt": attr(&s, SESSION, "startedAt"),
-                        // a start still pending after 30 s: the drone does not answer
-                        "droneSilent": state == "starting" && since.is_some_and(|x| t - x > rules::KEYS_TTL_MS),
-                        "holders": if can_share { json!(holders(&s).iter().map(|h| json!({ "mode": h.mode, "account": h.account })).collect::<Vec<_>>()) } else { Value::Null },
-                    });
-                    entry["canStart"] = json!(holds(caller, &room, START_RIGHT).unwrap_or(false));
-                    entry["canShare"] = json!(can_share);
-                    entry["canWrite"] = json!(caller.may(&sid, "write").unwrap_or(false));
-                    entry["canScreen"] = json!(screen_ok);
-                }
+            if let Some(sid) = first_ref(&a, "session")
+                && let Ok(s) = caller.get(&sid)
+            {
+                let state = attr_str(&s, SESSION, "state");
+                let since = attr_time(&s, SESSION, "stateSince");
+                let room = rooms_of(&s).into_iter().next().unwrap_or_default();
+                let can_share = holds(caller, &room, SHARE_RIGHT).unwrap_or(false);
+                let screen_ok = first_ref(&s, "screen").is_some_and(|sc| caller.get(&sc).is_ok());
+                entry["session"] = json!({
+                    "id": sid, "state": state, "stateSince": since.map(time::iso),
+                    "mailSince": attr(&s, SESSION, "mailSince"), "startedBy": first_ref(&s, "startedBy"),
+                    "startedAt": attr(&s, SESSION, "startedAt"),
+                    // a start still pending after 30 s: the drone does not answer
+                    "droneSilent": state == "starting" && since.is_some_and(|x| t - x > rules::KEYS_TTL_MS),
+                    "holders": if can_share { json!(holders(&s).iter().map(|h| json!({ "mode": h.mode, "account": h.account })).collect::<Vec<_>>()) } else { Value::Null },
+                });
+                entry["canStart"] = json!(holds(caller, &room, START_RIGHT).unwrap_or(false));
+                entry["canShare"] = json!(can_share);
+                entry["canWrite"] = json!(caller.may(&sid, "write").unwrap_or(false));
+                entry["canScreen"] = json!(screen_ok);
             }
             agents.push(entry);
         }
@@ -1405,16 +1404,16 @@ pub fn tick(h: &dyn Host, _p: &Value) -> Result<Value, String> {
                     JOB,
                     json!({ "state": to.as_str(), "error": err, "closedAt": time::iso(t) }),
                 ));
-                if kind == "start" && matches!(to, JobState::Failed | JobState::Expired) {
-                    if let Some(s) = first_ref(&j, "session").and_then(|s| h.get(&s).ok()) {
-                        if attr_str(&s, SESSION, "state") == "starting" {
-                            ops.push(update(
-                                &id_of(&s),
-                                SESSION,
-                                json!({ "state": "stopped", "stateSince": time::iso(t) }),
-                            ));
-                        }
-                    }
+                if kind == "start"
+                    && matches!(to, JobState::Failed | JobState::Expired)
+                    && let Some(s) = first_ref(&j, "session").and_then(|s| h.get(&s).ok())
+                    && attr_str(&s, SESSION, "state") == "starting"
+                {
+                    ops.push(update(
+                        &id_of(&s),
+                        SESSION,
+                        json!({ "state": "stopped", "stateSince": time::iso(t) }),
+                    ));
                 }
             }
             rules::Tick::Delete => {

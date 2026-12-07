@@ -178,12 +178,12 @@ fn cut_line(line: &str) -> String {
     let mut visible = 0;
     let mut i = 0;
     while i < chars.len() {
-        if chars[i] == '\u{1b}' {
-            if let Some(Ok(len)) = sgr_len(&chars[i..]) {
-                out.extend(&chars[i..i + len]);
-                i += len;
-                continue;
-            }
+        if chars[i] == '\u{1b}'
+            && let Some(Ok(len)) = sgr_len(&chars[i..])
+        {
+            out.extend(&chars[i..i + len]);
+            i += len;
+            continue;
         }
         if visible == MAX_LINE_CHARS {
             break;

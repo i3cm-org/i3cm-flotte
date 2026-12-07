@@ -333,12 +333,10 @@ pub fn report_state(
                 retry_after: secs(OVER_BUDGET_GAP_MS - s),
             };
         }
-    } else if !notable_change {
-        if let Some(s) = since.filter(|s| *s < REPORT_GAP_MS) {
-            return Report::Budget {
-                retry_after: secs(REPORT_GAP_MS - s),
-            };
-        }
+    } else if !notable_change && let Some(s) = since.filter(|s| *s < REPORT_GAP_MS) {
+        return Report::Budget {
+            retry_after: secs(REPORT_GAP_MS - s),
+        };
     }
     Report::Accept(Counters {
         day: today,
