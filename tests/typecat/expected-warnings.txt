@@ -1,0 +1,14 @@
+# Warnings typecat is expected to give for the flotte module, one per line as
+# "<error_id> <operation>". These operations act as the module's carrier, whose profile
+# may grant, and are not limited to people: the drone's operations (a drone account is no
+# person), the pane operations (agents may read and type), and startSession (an agent
+# account may start a session and then holds the pane right itself). Any other warning
+# is a fault of the build.
+operation.grants_without_human registerDrone
+operation.grants_without_human startSession
+operation.grants_without_human stopSession
+operation.grants_without_human showPane
+operation.grants_without_human sendKeys
+operation.grants_without_human claimJob
+operation.grants_without_human reportJob
+operation.grants_without_human reportState

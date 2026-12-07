@@ -1,0 +1,1452 @@
+//! The operations. Each takes the caller's handle (`caller`, the kernel's identity of the
+//! request) and, where it writes, the carrier's handle (`sys`). Every operation checks who asks
+//! with the kernel (`get`, `may`) before it writes as the carrier; nothing of the drone's reports
+//! is trusted without a check.
+
+use serde_json::{Map, Value, json};
+
+use crate::rules::{self, Fetch, JobState, JobTimes, Report};
+use crate::{
+    ADMIN_RIGHT, AGENT, DRONE, DRONE_RIGHT, FLEET, Host, JOB, MARKERS, MODULE_ROOM, OPERATOR,
+    PANE_OWNER, PANE_VIEWER, PANE_WRITER, SCREEN, SCREEN_TEXT, SESSION, SHARE_RIGHT, START_RIGHT,
+    all_ends, attr, attr_i64, attr_list, attr_str, attr_time, denied, error, first_ref, has_type,
+    id_of, query_all, refs, rooms_of, screen, time, version_of,
+};
+
+// ---------------------------------------------------------------------------------------------
+// Parameters and small helpers
+
+fn bad_parameters(what: &str, hint: &str) -> String {
+    error(
+        "flotte.bad_parameters",
+        400,
+        "a parameter is missing or malformed",
+        hint,
+        json!({ "parameter": what }),
+    )
+}
+
+fn param<'a>(p: &'a Value, k: &str) -> Result<&'a str, String> {
+    p.get(k)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| bad_parameters(k, &format!("Give `{k}` as a non-empty string.")))
+}
+
+fn opt_str<'a>(p: &'a Value, k: &str) -> Result<Option<&'a str>, String> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(bad_parameters(k, &format!("Give `{k}` as a string."))),
+    }
+}
+
+fn now(h: &dyn Host) -> Result<i64, String> {
+    h.now_ms()
+}
+
+fn module_room(sys: &dyn Host) -> Result<String, String> {
+    sys.rooms()?
+        .get(MODULE_ROOM)
+        .and_then(Value::as_str)
+        .map(String::from)
+        .ok_or_else(|| inconsistent("module room", MODULE_ROOM, &[]))
+}
+
+fn inconsistent(what: &str, id: &str, found: &[String]) -> String {
+    error(
+        "flotte.inconsistent",
+        409,
+        "the rooms or objects of the module are not as the module built them",
+        "Ask a tenant administrator to undo changes made by hand; params name the object.",
+        json!({ "what": what, "id": id, "found": found }),
+    )
+}
+
+fn only_room(obj: &Value) -> Result<String, String> {
+    let r = rooms_of(obj);
+    match r.as_slice() {
+        [one] => Ok(one.clone()),
+        _ => Err(inconsistent("room", &id_of(obj), &r)),
+    }
+}
+
+/// The object as the caller reads it; `rights.denied` when it cannot.
+fn readable(caller: &dyn Host, id: &str, t: &str) -> Result<Value, String> {
+    match caller.get(id) {
+        Ok(o) if has_type(&o, t) => Ok(o),
+        _ => Err(denied(t)),
+    }
+}
+
+/// The object as the carrier reads it, of the given type.
+fn object(sys: &dyn Host, id: &str, t: &str) -> Result<Value, String> {
+    match sys.get(id) {
+        Ok(o) if has_type(&o, t) => Ok(o),
+        _ => Err(denied(t)),
+    }
+}
+
+/// Whether the caller holds the marker right at `room` (a profile with `create` on the marker).
+fn holds(caller: &dyn Host, room: &str, marker: &str) -> Result<bool, String> {
+    caller.may(room, &format!("create@{marker}"))
+}
+
+fn require(caller: &dyn Host, room: &str, marker: &str) -> Result<(), String> {
+    if holds(caller, room, marker)? {
+        Ok(())
+    } else {
+        Err(denied(marker))
+    }
+}
+
+/// The id of a profile object by its name.
+fn profile_id(sys: &dyn Host, name: &str) -> Result<String, String> {
+    let found = sys.query("base:Profile", &json!({ "equals": { "name": name } }))?;
+    found
+        .as_array()
+        .and_then(|a| a.first())
+        .map(id_of)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| inconsistent("profile", name, &[]))
+}
+
+/// Order operations that assign `profile` to `holder` at `room`.
+fn assignment_ops(local: &str, profile: &str, holder: &str, room: &str) -> Vec<Value> {
+    vec![
+        json!({ "op": "create", "ref": local, "room": room, "types": { "base:Assignment": { "profileRooms": false } } }),
+        json!({ "op": "link", "reference": "base:Assignment.profile", "from": local, "to": profile }),
+        json!({ "op": "link", "reference": "base:Assignment.holder", "from": local, "to": holder }),
+    ]
+}
+
+/// Creates one assignment in its own order and answers its id.
+fn assign(sys: &dyn Host, profile: &str, holder: &str, room: &str) -> Result<String, String> {
+    let pid = profile_id(sys, profile)?;
+    let r = sys.order(&json!(assignment_ops("asg", &pid, holder, room)))?;
+    r.get("asg")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .ok_or_else(|| inconsistent("assignment", holder, &[]))
+}
+
+/// Any attribute of any part (the base's account attributes lie in the part of `base:Account`).
+fn any_attr<'a>(obj: &'a Value, name: &str) -> Option<&'a Value> {
+    obj.get("parts")?
+        .as_array()?
+        .iter()
+        .find_map(|p| p.get("attributes")?.get(name))
+        .filter(|v| !v.is_null())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccountKind {
+    Person,
+    Agent,
+    Drone,
+    Other,
+}
+
+fn account_kind(obj: &Value) -> AccountKind {
+    if has_type(obj, "base:DroneAccount") {
+        AccountKind::Drone
+    } else if has_type(obj, "base:PersonAccount") {
+        AccountKind::Person
+    } else if has_type(obj, "base:AgentAccount") {
+        AccountKind::Agent
+    } else {
+        AccountKind::Other
+    }
+}
+
+fn deactivated(obj: &Value) -> bool {
+    any_attr(obj, "deactivated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pane rights recorded on the session
+
+/// One assignment the module made at an agent's room: `owner`, `write` or `read`, the account
+/// and the assignment's id, kept on the session as `<mode>:<account>:<assignment>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holder {
+    pub mode: String,
+    pub account: String,
+    pub assignment: String,
+}
+
+pub fn holders(session: &Value) -> Vec<Holder> {
+    attr_list(session, SESSION, "holders")
+        .iter()
+        .filter_map(|h| {
+            let mut it = h.splitn(3, ':');
+            Some(Holder {
+                mode: it.next()?.into(),
+                account: it.next()?.into(),
+                assignment: it.next()?.into(),
+            })
+        })
+        .collect()
+}
+
+fn holder_strings(hs: &[Holder]) -> Vec<String> {
+    hs.iter()
+        .map(|h| format!("{}:{}:{}", h.mode, h.account, h.assignment))
+        .collect()
+}
+
+/// Order operations that end the given assignments (those that still exist).
+fn end_assignments(sys: &dyn Host, hs: &[Holder]) -> Vec<Value> {
+    hs.iter()
+        .filter(|h| sys.get(&h.assignment).is_ok())
+        .map(|h| json!({ "op": "delete", "id": h.assignment }))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Context of an agent: its fleet, rooms, session and screen
+
+pub struct Ctx {
+    pub fleet: Value,
+    pub fleet_id: String,
+    pub fleet_room: String,
+    pub agent: Value,
+    pub agent_id: String,
+    pub agent_room: String,
+    pub session: Value,
+    pub session_id: String,
+    pub screen_id: Option<String>,
+}
+
+impl Ctx {
+    fn session_state(&self) -> String {
+        attr_str(&self.session, SESSION, "state")
+    }
+    fn drone(&self) -> Option<String> {
+        first_ref(&self.fleet, "drone")
+    }
+}
+
+pub fn ctx_of_agent(sys: &dyn Host, agent_id: &str) -> Result<Ctx, String> {
+    let agent = object(sys, agent_id, AGENT)?;
+    let fleet_id = first_ref(&agent, "fleet")
+        .ok_or_else(|| inconsistent("agent without fleet", agent_id, &[]))?;
+    let fleet = object(sys, &fleet_id, FLEET)?;
+    let session_id = first_ref(&agent, "session")
+        .ok_or_else(|| inconsistent("agent without session", agent_id, &[]))?;
+    let session = object(sys, &session_id, SESSION)?;
+    Ok(Ctx {
+        fleet_room: only_room(&fleet)?,
+        agent_room: only_room(&session)?,
+        screen_id: first_ref(&session, "screen"),
+        fleet,
+        fleet_id,
+        agent,
+        agent_id: agent_id.into(),
+        session,
+        session_id,
+    })
+}
+
+pub fn ctx_of_session(sys: &dyn Host, session_id: &str) -> Result<Ctx, String> {
+    let session = object(sys, session_id, SESSION)?;
+    let agent_id = first_ref(&session, "agent")
+        .ok_or_else(|| inconsistent("session without agent", session_id, &[]))?;
+    ctx_of_agent(sys, &agent_id)
+}
+
+/// The drone's checks: the caller is the drone bound to the object's fleet and holds the drone's
+/// profile at the fleet's room. A drone of another fleet cannot read the object at all.
+fn drone_ctx(caller: &dyn Host, sys: &dyn Host, ctx: Ctx) -> Result<Ctx, String> {
+    if ctx.drone().as_deref() != Some(caller.me().as_str())
+        || !holds(caller, &ctx.fleet_room, DRONE_RIGHT)?
+    {
+        return Err(denied("flotte:drone"));
+    }
+    let _ = sys;
+    Ok(ctx)
+}
+
+fn job_times(job: &Value) -> JobTimes {
+    JobTimes {
+        requested: attr_time(job, JOB, "requestedAt").unwrap_or(0),
+        claimed: attr_time(job, JOB, "claimedAt"),
+        closed: attr_time(job, JOB, "closedAt"),
+    }
+}
+
+fn job_state(job: &Value) -> JobState {
+    JobState::parse(&attr_str(job, JOB, "state")).unwrap_or(JobState::Failed)
+}
+
+/// Order operations that create a job of `kind` for a session.
+fn job_ops(
+    local: &str,
+    ctx: &Ctx,
+    kind: &str,
+    requested_by: &str,
+    now: i64,
+    extra: Value,
+) -> Vec<Value> {
+    let mut attrs = json!({ "kind": kind, "state": "open", "requestedAt": time::iso(now), "paneRef": attr_str(&ctx.session, SESSION, "paneRef") });
+    if let (Some(a), Some(e)) = (attrs.as_object_mut(), extra.as_object()) {
+        a.extend(e.clone());
+    }
+    vec![
+        json!({ "op": "create", "ref": local, "room": ctx.agent_room, "types": { JOB: attrs } }),
+        json!({ "op": "link", "reference": "flotte:Job.session", "from": local, "to": ctx.session_id }),
+        json!({ "op": "link", "reference": "flotte:Job.requestedBy", "from": local, "to": requested_by }),
+    ]
+}
+
+fn created(r: &Value, local: &str) -> String {
+    r.get(local)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn update(id: &str, t: &str, attrs: Value) -> Value {
+    json!({ "op": "update", "id": id, "types": { t: attrs } })
+}
+
+/// The jobs of a session as the given handle reads them.
+fn session_jobs(h: &dyn Host, session_id: &str) -> Result<Vec<Value>, String> {
+    let mut out = Vec::new();
+    for id in all_ends(h, session_id, "jobs")? {
+        if let Ok(j) = h.get(&id) {
+            out.push(j);
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fleets
+
+pub fn create_fleet(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
+    let name = param(p, "name")?;
+    if !rules::name_ok(name) {
+        return Err(error(
+            "flotte.bad_name",
+            400,
+            "a name is 1 to 40 characters of a-z, 0-9 and -, starting with a letter or digit",
+            "Choose a name such as `team-a`.",
+            json!({ "name": name }),
+        ));
+    }
+    let max = match p.get("maxAgents") {
+        None | Some(Value::Null) => rules::DEFAULT_MAX_AGENTS,
+        Some(v) => v
+            .as_i64()
+            .filter(|n| (1..=rules::MAX_AGENTS_LIMIT).contains(n))
+            .ok_or_else(|| bad_parameters("maxAgents", "Give a number from 1 to 64."))?,
+    };
+    let room = module_room(sys)?;
+    require(caller, &room, ADMIN_RIGHT)?;
+    let taken = sys.query(FLEET, &json!({ "equals": { "name": name } }))?;
+    if taken.as_array().is_some_and(|a| !a.is_empty()) {
+        return Err(error(
+            "flotte.name_taken",
+            409,
+            "a fleet of this name exists",
+            "Choose another name.",
+            json!({ "name": name }),
+        ));
+    }
+    let op_profile = profile_id(sys, OPERATOR)?;
+    let mut ops = vec![
+        json!({ "op": "create", "ref": "room", "room": room, "types": { "base:Room": { "name": name } } }),
+        json!({ "op": "create", "ref": "fleet", "room": "room", "types": { FLEET: { "name": name, "state": "requested", "maxAgents": max, "profiles": [] } } }),
+    ];
+    ops.extend(assignment_ops(
+        "operator",
+        &op_profile,
+        &caller.me(),
+        "room",
+    ));
+    let r = sys.order(&json!(ops))?;
+    Ok(json!({ "fleet": created(&r, "fleet"), "room": created(&r, "room"), "state": "requested" }))
+}
+
+fn admin_fleet(
+    caller: &dyn Host,
+    sys: &dyn Host,
+    fleet_id: &str,
+) -> Result<(Value, String), String> {
+    let room = module_room(sys)?;
+    require(caller, &room, ADMIN_RIGHT)?;
+    readable(caller, fleet_id, FLEET)?;
+    let fleet = object(sys, fleet_id, FLEET)?;
+    if attr_str(&fleet, FLEET, "state") == "retired" {
+        return Err(error(
+            "flotte.fleet_retired",
+            409,
+            "the fleet is retired",
+            "Create a new fleet.",
+            json!({ "fleet": fleet_id }),
+        ));
+    }
+    let fleet_room = only_room(&fleet)?;
+    Ok((fleet, fleet_room))
+}
+
+pub fn bind_drone(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
+    let fleet_id = param(p, "fleet")?;
+    let drone = param(p, "drone")?;
+    let (fleet, fleet_room) = admin_fleet(caller, sys, fleet_id)?;
+    // one answer for every reason, so that the answer tells nothing about accounts
+    let bad = || {
+        error(
+            "flotte.bad_drone",
+            422,
+            "this account cannot be the fleet's drone",
+            "Name an active drone account that you can see and that serves no other fleet.",
+            json!({ "drone": drone }),
+        )
+    };
+    let theirs = caller.get(drone).map_err(|_| bad())?;
+    let d = sys.get(drone).map_err(|_| bad())?;
+    if account_kind(&d) != AccountKind::Drone
+        || account_kind(&theirs) != AccountKind::Drone
+        || deactivated(&d)
+    {
+        return Err(bad());
+    }
+    if refs(&d, "flotteFleet").iter().any(|f| f != fleet_id) {
+        return Err(bad());
+    }
+    if first_ref(&fleet, "drone").as_deref() == Some(drone) {
+        return Ok(json!({ "fleet": fleet_id, "drone": drone, "unchanged": true }));
+    }
+    let mut ops = Vec::new();
+    let old = attr_str(&fleet, FLEET, "droneAssignment");
+    if !old.is_empty() && sys.get(&old).is_ok() {
+        ops.push(json!({ "op": "delete", "id": old }));
+    }
+    if first_ref(&fleet, "drone").is_some() {
+        ops.push(json!({ "op": "unlink", "id": fleet_id, "end": "drone" }));
+    }
+    ops.push(
+        json!({ "op": "link", "reference": "flotte:Fleet.drone", "from": fleet_id, "to": drone }),
+    );
+    sys.order(&json!(ops))?;
+    let asg = assign(sys, DRONE, drone, &fleet_room)?;
+    sys.order(&json!([update(
+        fleet_id,
+        FLEET,
+        json!({ "droneAssignment": asg })
+    )]))?;
+    Ok(json!({ "fleet": fleet_id, "drone": drone }))
+}
+
+pub fn retire_fleet(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
+    let fleet_id = param(p, "fleet")?;
+    let (fleet, _) = admin_fleet(caller, sys, fleet_id)?;
+    if !all_ends(sys, fleet_id, "agents")?.is_empty() {
+        return Err(error(
+            "flotte.fleet_not_empty",
+            409,
+            "the fleet still has agents",
+            "Remove its agents first.",
+            json!({ "fleet": fleet_id }),
+        ));
+    }
+    let mut ops = Vec::new();
+    let asg = attr_str(&fleet, FLEET, "droneAssignment");
+    if !asg.is_empty() && sys.get(&asg).is_ok() {
+        ops.push(json!({ "op": "delete", "id": asg }));
+    }
+    if first_ref(&fleet, "drone").is_some() {
+        ops.push(json!({ "op": "unlink", "id": fleet_id, "end": "drone" }));
+    }
+    ops.push(update(
+        fleet_id,
+        FLEET,
+        json!({ "state": "retired", "droneAssignment": null }),
+    ));
+    sys.order(&json!(ops))?;
+    Ok(json!({ "fleet": fleet_id, "state": "retired" }))
+}
+
+pub fn register_drone(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
+    let fleet_id = param(p, "fleet")?;
+    let fleet = readable(caller, fleet_id, FLEET).and_then(|_| object(sys, fleet_id, FLEET))?;
+    if first_ref(&fleet, "drone").as_deref() != Some(caller.me().as_str()) {
+        return Err(error(
+            "flotte.not_bound",
+            409,
+            "this account is not the fleet's drone",
+            "Ask a fleet administrator to bind the drone account to the fleet.",
+            json!({ "fleet": fleet_id }),
+        ));
+    }
+    let fleet_room = only_room(&fleet)?;
+    require(caller, &fleet_room, DRONE_RIGHT)?;
+    if attr_str(&fleet, FLEET, "state") == "retired" {
+        return Err(error(
+            "flotte.fleet_retired",
+            409,
+            "the fleet is retired",
+            "Stop the drone.",
+            json!({ "fleet": fleet_id }),
+        ));
+    }
+    let profiles: Vec<String> = match p.get("profiles") {
+        Some(Value::Array(a)) if a.len() <= rules::MAX_PROFILES => a
+            .iter()
+            .map(|x| x.as_str().filter(|s| rules::name_ok(s)).map(String::from))
+            .collect::<Option<_>>()
+            .ok_or_else(|| {
+                bad_parameters(
+                    "profiles",
+                    "Profile names are 1 to 40 characters of a-z, 0-9 and -.",
+                )
+            })?,
+        _ => {
+            return Err(bad_parameters(
+                "profiles",
+                "Give the pane host's profile names, at most 32.",
+            ));
+        }
+    };
+    let seal_key = opt_str(p, "sealKey")?.unwrap_or("");
+    if seal_key.len() > 200
+        || !seal_key
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"+/=".contains(&c))
+    {
+        return Err(bad_parameters("sealKey", "Give the public key in Base64."));
+    }
+    let version = opt_str(p, "droneVersion")?.unwrap_or("");
+    if version.len() > 64 || !version.bytes().all(|c| c.is_ascii_graphic()) {
+        return Err(bad_parameters(
+            "droneVersion",
+            "Give a version of at most 64 visible characters.",
+        ));
+    }
+    let t = now(sys)?;
+    let mut ops = vec![update(
+        fleet_id,
+        FLEET,
+        json!({ "state": "running", "startedAt": time::iso(t), "profiles": profiles, "sealKey": seal_key, "droneVersion": version }),
+    )];
+    let mut sessions = Vec::new();
+    for agent_id in all_ends(sys, fleet_id, "agents")? {
+        let ctx = ctx_of_agent(sys, &agent_id)?;
+        let mut state = ctx.session_state();
+        // the drone starts anew: whatever ran is unknown until it reports again
+        if state != "stopped" && state != "exited" {
+            ops.push(update(
+                &ctx.session_id,
+                SESSION,
+                json!({ "state": "exited", "stateSince": time::iso(t) }),
+            ));
+            state = "exited".into();
+        }
+        sessions.push(json!({
+            "agent": agent_id, "session": ctx.session_id,
+            "name": attr_str(&ctx.agent, AGENT, "name"), "slot": attr_i64(&ctx.agent, AGENT, "slot"),
+            "profile": attr_str(&ctx.agent, AGENT, "profile"), "agentState": attr_str(&ctx.agent, AGENT, "state"),
+            "state": state, "paneRef": attr_str(&ctx.session, SESSION, "paneRef"),
+        }));
+    }
+    sys.order(&json!(ops))?;
+    Ok(json!({ "fleet": fleet_id, "state": "running", "sessions": sessions }))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Agents
+
+pub fn add_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
+    let fleet_id = param(p, "fleet")?;
+    let name = param(p, "name")?;
+    let profile = param(p, "profile")?;
+    let (fleet, fleet_room) = admin_fleet(caller, sys, fleet_id)?;
+    if !rules::name_ok(name) {
+        return Err(error(
+            "flotte.bad_name",
+            400,
+            "a name is 1 to 40 characters of a-z, 0-9 and -, starting with a letter or digit",
+            "Choose a name such as `builder-1`.",
+            json!({ "name": name }),
+        ));
+    }
+    if !attr_list(&fleet, FLEET, "profiles")
+        .iter()
+        .any(|x| x == profile)
+    {
+        return Err(error(
+            "flotte.unknown_profile",
+            422,
+            "the fleet's drone offers no such start profile",
+            "Choose one of the fleet's profiles; they are known once its drone has started.",
+            json!({ "profile": profile, "profiles": attr_list(&fleet, FLEET, "profiles") }),
+        ));
+    }
+    let mut used = Vec::new();
+    for a in all_ends(sys, fleet_id, "agents")? {
+        let agent = object(sys, &a, AGENT)?;
+        if attr_str(&agent, AGENT, "name") == name {
+            return Err(error(
+                "flotte.name_taken",
+                409,
+                "the fleet has an agent of this name",
+                "Choose another name.",
+                json!({ "name": name }),
+            ));
+        }
+        used.extend(attr_i64(&agent, AGENT, "slot"));
+    }
+    let max = attr_i64(&fleet, FLEET, "maxAgents").unwrap_or(rules::DEFAULT_MAX_AGENTS);
+    let slot = (0..max).find(|s| !used.contains(s)).ok_or_else(|| {
+        error(
+            "flotte.no_slot",
+            409,
+            "every slot of the fleet is taken",
+            "Remove an agent first, or create the fleet with more slots.",
+            json!({ "maxAgents": max }),
+        )
+    })?;
+    let t = time::iso(now(sys)?);
+    let ops = vec![
+        json!({ "op": "create", "ref": "room", "room": fleet_room, "types": { "base:Room": { "name": name } } }),
+        json!({ "op": "create", "ref": "agent", "room": fleet_room, "types": { AGENT: { "name": name, "slot": slot, "profile": profile, "state": "active" } } }),
+        json!({ "op": "link", "reference": "flotte:Agent.fleet", "from": "agent", "to": fleet_id }),
+        json!({ "op": "create", "ref": "session", "room": "room", "types": { SESSION: { "state": "stopped", "stateSince": t, "paneRef": "", "holders": [], "reportCount": 0 } } }),
+        json!({ "op": "link", "reference": "flotte:Session.agent", "from": "session", "to": "agent" }),
+        json!({ "op": "create", "ref": "screen", "room": "room", "types": { SCREEN: { "paneRef": "" } } }),
+        json!({ "op": "link", "reference": "flotte:Screen.session", "from": "screen", "to": "session" }),
+    ];
+    let r = sys.order(&json!(ops))?;
+    Ok(
+        json!({ "agent": created(&r, "agent"), "session": created(&r, "session"), "screen": created(&r, "screen"), "room": created(&r, "room"), "slot": slot }),
+    )
+}
+
+pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
+    let agent_id = param(p, "agent")?;
+    let account = param(p, "account")?;
+    let room = module_room(sys)?;
+    require(caller, &room, ADMIN_RIGHT)?;
+    readable(caller, agent_id, AGENT)?;
+    let ctx = ctx_of_agent(sys, agent_id)?;
+    let bad = || {
+        error(
+            "flotte.bad_account",
+            422,
+            "this account cannot be linked to the agent",
+            "Name an active agent account (not a drone) that you can see and that no other agent of a fleet uses.",
+            json!({ "account": account }),
+        )
+    };
+    if attr_str(&ctx.agent, AGENT, "state") != "active" {
+        return Err(agent_removed(agent_id));
+    }
+    let theirs = caller.get(account).map_err(|_| bad())?;
+    let a = sys.get(account).map_err(|_| bad())?;
+    if account_kind(&a) != AccountKind::Agent
+        || account_kind(&theirs) != AccountKind::Agent
+        || deactivated(&a)
+    {
+        return Err(bad());
+    }
+    if refs(&a, "flotteAgent").iter().any(|x| x != agent_id) {
+        return Err(bad());
+    }
+    let mut ops = Vec::new();
+    if first_ref(&ctx.agent, "account").is_some() {
+        ops.push(json!({ "op": "unlink", "id": agent_id, "end": "account" }));
+    }
+    if first_ref(&ctx.session, "account").is_some() {
+        ops.push(json!({ "op": "unlink", "id": ctx.session_id, "end": "account" }));
+    }
+    ops.push(json!({ "op": "link", "reference": "flotte:Agent.account", "from": agent_id, "to": account }));
+    ops.push(json!({ "op": "link", "reference": "flotte:Session.account", "from": ctx.session_id, "to": account }));
+    sys.order(&json!(ops))?;
+    Ok(json!({ "agent": agent_id, "account": account }))
+}
+
+fn agent_removed(agent_id: &str) -> String {
+    error(
+        "flotte.agent_removed",
+        409,
+        "the agent is being removed",
+        "Wait until the removal has finished, or see its error on the fleet page.",
+        json!({ "agent": agent_id }),
+    )
+}
+
+pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
+    let agent_id = param(p, "agent")?;
+    let room = module_room(sys)?;
+    require(caller, &room, ADMIN_RIGHT)?;
+    readable(caller, agent_id, AGENT)?;
+    let ctx = ctx_of_agent(sys, agent_id)?;
+    if attr_str(&ctx.agent, AGENT, "state") == "removing" {
+        // a wipe that has not failed is still under way
+        let pending = session_jobs(sys, &ctx.session_id)?
+            .into_iter()
+            .find(|j| attr_str(j, JOB, "kind") == "wipe" && attr_str(j, JOB, "state") != "failed");
+        if let Some(j) = pending {
+            return Ok(
+                json!({ "agent": agent_id, "job": id_of(&j), "state": attr_str(&j, JOB, "state") }),
+            );
+        }
+    }
+    let t = now(sys)?;
+    let hs = holders(&ctx.session);
+    let mut ops = end_assignments(sys, &hs);
+    if first_ref(&ctx.agent, "account").is_some() {
+        ops.push(json!({ "op": "unlink", "id": agent_id, "end": "account" }));
+    }
+    if first_ref(&ctx.session, "account").is_some() {
+        ops.push(json!({ "op": "unlink", "id": ctx.session_id, "end": "account" }));
+    }
+    ops.push(update(agent_id, AGENT, json!({ "state": "removing" })));
+    ops.push(update(&ctx.session_id, SESSION, json!({ "holders": [] })));
+    ops.extend(job_ops("job", &ctx, "wipe", &caller.me(), t, json!({})));
+    let r = sys.order(&json!(ops))?;
+    Ok(json!({ "agent": agent_id, "job": created(&r, "job"), "state": "open" }))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sessions
+
+pub fn start_session(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
+    let agent_id = param(p, "agent")?;
+    readable(caller, agent_id, AGENT)?;
+    let ctx = ctx_of_agent(sys, agent_id)?;
+    require(caller, &ctx.agent_room, START_RIGHT)?;
+    if attr_str(&ctx.fleet, FLEET, "state") != "running" {
+        return Err(error(
+            "flotte.fleet_not_running",
+            409,
+            "the fleet's drone has not reported yet",
+            "Start the fleet's drone, or wait until it has registered.",
+            json!({ "fleet": ctx.fleet_id }),
+        ));
+    }
+    if attr_str(&ctx.agent, AGENT, "state") != "active" {
+        return Err(agent_removed(agent_id));
+    }
+    let state = ctx.session_state();
+    if state != "stopped" && state != "exited" {
+        return Err(error(
+            "flotte.session_running",
+            409,
+            "the session runs or is starting",
+            "Stop the session first.",
+            json!({ "state": state }),
+        ));
+    }
+    let t = now(sys)?;
+    let me = caller.me();
+    // rights of an earlier run end with the new one
+    let mut ops = end_assignments(sys, &holders(&ctx.session));
+    if !ops.is_empty() {
+        sys.order(&json!(ops))?;
+    }
+    let owner = assign(sys, PANE_OWNER, &me, &ctx.agent_room)?;
+    let hs = vec![Holder {
+        mode: "owner".into(),
+        account: me.clone(),
+        assignment: owner,
+    }];
+    ops = Vec::new();
+    if first_ref(&ctx.session, "startedBy").is_some() {
+        ops.push(json!({ "op": "unlink", "id": ctx.session_id, "end": "startedBy" }));
+    }
+    ops.push(json!({ "op": "link", "reference": "flotte:Session.startedBy", "from": ctx.session_id, "to": me }));
+    ops.push(update(&ctx.session_id, SESSION, json!({ "state": "starting", "stateSince": time::iso(t), "startedAt": time::iso(t), "holders": holder_strings(&hs) })));
+    ops.extend(job_ops("job", &ctx, "start", &me, t, json!({})));
+    let r = sys.order(&json!(ops))?;
+    Ok(json!({ "session": ctx.session_id, "state": "starting", "job": created(&r, "job") }))
+}
+
+pub fn stop_session(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
+    let agent_id = param(p, "agent")?;
+    readable(caller, agent_id, AGENT)?;
+    let ctx = ctx_of_agent(sys, agent_id)?;
+    if !holds(caller, &ctx.agent_room, START_RIGHT)?
+        && !holds(caller, &ctx.agent_room, SHARE_RIGHT)?
+    {
+        return Err(denied(START_RIGHT));
+    }
+    if ctx.session_state() == "stopped" {
+        return Err(error(
+            "flotte.session_not_running",
+            409,
+            "the session does not run",
+            "Start it first.",
+            json!({ "state": "stopped" }),
+        ));
+    }
+    let t = now(sys)?;
+    let mut ops = end_assignments(sys, &holders(&ctx.session));
+    ops.push(update(&ctx.session_id, SESSION, json!({ "holders": [] })));
+    ops.extend(job_ops("job", &ctx, "stop", &caller.me(), t, json!({})));
+    let r = sys.order(&json!(ops))?;
+    Ok(json!({ "session": ctx.session_id, "job": created(&r, "job") }))
+}
+
+fn share_check(caller: &dyn Host, sys: &dyn Host, agent_id: &str) -> Result<Ctx, String> {
+    readable(caller, agent_id, AGENT)?;
+    let ctx = ctx_of_agent(sys, agent_id)?;
+    require(caller, &ctx.agent_room, SHARE_RIGHT)?;
+    Ok(ctx)
+}
+
+pub fn share_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
+    let agent_id = param(p, "agent")?;
+    let to = param(p, "to")?;
+    let mode = param(p, "mode")?;
+    let profile = match mode {
+        "write" => PANE_WRITER,
+        "read" => PANE_VIEWER,
+        _ => return Err(bad_parameters("mode", "Give `read` or `write`.")),
+    };
+    let ctx = share_check(caller, sys, agent_id)?;
+    let person = sys
+        .get(to)
+        .ok()
+        .filter(|a| account_kind(a) == AccountKind::Person && !deactivated(a));
+    if person.is_none() {
+        return Err(error(
+            "flotte.human_required",
+            422,
+            "the right to a pane is passed on to people only",
+            "Name the account of a person.",
+            json!({ "to": to }),
+        ));
+    }
+    let mut hs = holders(&ctx.session);
+    if hs
+        .iter()
+        .any(|h| h.account == to && (h.mode == mode || h.mode == "owner"))
+    {
+        return Ok(json!({ "agent": agent_id, "to": to, "mode": mode, "unchanged": true }));
+    }
+    let old: Vec<Holder> = hs.iter().filter(|h| h.account == to).cloned().collect();
+    let ops = end_assignments(sys, &old);
+    if !ops.is_empty() {
+        sys.order(&json!(ops))?;
+    }
+    hs.retain(|h| h.account != to);
+    let asg = assign(sys, profile, to, &ctx.agent_room)?;
+    hs.push(Holder {
+        mode: mode.into(),
+        account: to.into(),
+        assignment: asg,
+    });
+    sys.order(&json!([update(
+        &ctx.session_id,
+        SESSION,
+        json!({ "holders": holder_strings(&hs) })
+    )]))?;
+    Ok(json!({ "agent": agent_id, "to": to, "mode": mode }))
+}
+
+pub fn unshare_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
+    let agent_id = param(p, "agent")?;
+    let to = param(p, "to")?;
+    let ctx = share_check(caller, sys, agent_id)?;
+    let mut hs = holders(&ctx.session);
+    let gone: Vec<Holder> = hs
+        .iter()
+        .filter(|h| h.account == to && h.mode != "owner")
+        .cloned()
+        .collect();
+    if gone.is_empty() {
+        return Ok(json!({ "agent": agent_id, "to": to, "unchanged": true }));
+    }
+    let mut ops = end_assignments(sys, &gone);
+    hs.retain(|h| !(h.account == to && h.mode != "owner"));
+    ops.push(update(
+        &ctx.session_id,
+        SESSION,
+        json!({ "holders": holder_strings(&hs) }),
+    ));
+    sys.order(&json!(ops))?;
+    Ok(json!({ "agent": agent_id, "to": to }))
+}
+
+/// Screen jobs created today, for the session and for its whole fleet.
+fn screen_jobs_today(sys: &dyn Host, ctx: &Ctx, now: i64) -> Result<(usize, usize, bool), String> {
+    let today = time::day(now);
+    let mut fleet_sessions = Vec::new();
+    for a in all_ends(sys, &ctx.fleet_id, "agents")? {
+        if let Ok(agent) = sys.get(&a) {
+            fleet_sessions.extend(first_ref(&agent, "session"));
+        }
+    }
+    let (mut mine, mut fleet, mut open) = (0, 0, false);
+    for j in query_all(
+        sys,
+        JOB,
+        json!({ "where": "kind = 'screen'", "references": true, "limit": 500 }),
+    )? {
+        let Some(s) = first_ref(&j, "session") else {
+            continue;
+        };
+        let is_today =
+            attr_time(&j, JOB, "requestedAt").map(time::day).as_deref() == Some(today.as_str());
+        if s == ctx.session_id {
+            if is_today {
+                mine += 1;
+            }
+            if job_state(&j) == JobState::Open {
+                open = true;
+            }
+        }
+        if is_today && fleet_sessions.contains(&s) {
+            fleet += 1;
+        }
+    }
+    Ok((mine, fleet, open))
+}
+
+pub fn show_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
+    let session_id = param(p, "session")?;
+    readable(caller, session_id, SESSION)?;
+    let ctx = ctx_of_session(sys, session_id)?;
+    let state = ctx.session_state();
+    let since = attr_str(&ctx.session, SESSION, "stateSince");
+    let screen_id = ctx
+        .screen_id
+        .clone()
+        .ok_or_else(|| inconsistent("session without screen", session_id, &[]))?;
+    if readable(caller, &screen_id, SCREEN).is_err() {
+        return Ok(
+            json!({ "session": session_id, "state": state, "stateSince": since, "screen": null, "reason": "no_screen_right" }),
+        );
+    }
+    let shot = object(sys, &screen_id, SCREEN)?;
+    let at = attr_time(&shot, SCREEN, "at");
+    let text = if at.is_some() {
+        sys.text(&screen_id, SCREEN_TEXT).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let t = now(sys)?;
+    let (mine, fleet, open) = screen_jobs_today(sys, &ctx, t)?;
+    let mut out = json!({
+        "session": session_id, "state": state, "stateSince": since,
+        "screen": text, "at": at.map(time::iso), "ageSeconds": at.map(|a| (t - a) / 1000),
+        "paneRef": attr_str(&shot, SCREEN, "paneRef"),
+    });
+    match rules::fetch(&state, at, open, mine, fleet, t) {
+        Fetch::Yes => {
+            let r = sys.order(&json!(job_ops(
+                "job",
+                &ctx,
+                "screen",
+                &caller.me(),
+                t,
+                json!({})
+            )))?;
+            out["job"] = json!(created(&r, "job"));
+        }
+        Fetch::Budget => out["budget"] = json!(true),
+        Fetch::No => {}
+    }
+    Ok(out)
+}
+
+pub fn send_keys(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
+    let session_id = param(p, "session")?;
+    let keys = p
+        .get("keys")
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad_parameters("keys", "Give the input as a string."))?;
+    let enter = match p.get("enter") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad_parameters("enter", "Give true or false.")),
+    };
+    readable(caller, session_id, SESSION)?;
+    if !caller.may(session_id, "write")? {
+        return Err(denied("write on the session"));
+    }
+    if let Err(b) = rules::check_keys(keys) {
+        let (reason, params) = match b {
+            rules::BadText::TooLong(n) => (
+                "too_long",
+                json!({ "reason": "too_long", "chars": n, "limit": rules::MAX_KEYS }),
+            ),
+            rules::BadText::Control { at, code } => (
+                "control",
+                json!({ "reason": "control", "at": at, "code": code }),
+            ),
+        };
+        let _ = reason;
+        return Err(error(
+            "flotte.bad_text",
+            400,
+            "the input is too long or has control characters",
+            "Send at most 1,024 characters without control characters; use `enter` for Enter.",
+            params,
+        ));
+    }
+    if keys.is_empty() && !enter {
+        return Err(bad_parameters("keys", "Give some input, or `enter: true`."));
+    }
+    let ctx = ctx_of_session(sys, session_id)?;
+    let state = ctx.session_state();
+    if !rules::TYPABLE.contains(&state.as_str()) {
+        return Err(error(
+            "flotte.session_not_running",
+            409,
+            "the program in the pane does not run",
+            "Start the session first.",
+            json!({ "state": state }),
+        ));
+    }
+    let t = now(sys)?;
+    let pending = session_jobs(sys, session_id)?.into_iter().find(|j| {
+        attr_str(j, JOB, "kind") == "keys"
+            && match job_state(j) {
+                JobState::Claimed => true,
+                JobState::Open => t - job_times(j).requested <= rules::KEYS_TTL_MS,
+                _ => false,
+            }
+    });
+    if let Some(j) = pending {
+        return Err(error(
+            "flotte.input_pending",
+            409,
+            "an earlier input to this pane is not finished",
+            "Wait until it is done or has expired (30 seconds).",
+            json!({ "job": id_of(&j) }),
+        ));
+    }
+    let r = sys.order(&json!(job_ops(
+        "job",
+        &ctx,
+        "keys",
+        &caller.me(),
+        t,
+        json!({ "payload": keys, "enter": enter })
+    )))?;
+    Ok(json!({ "job": created(&r, "job"), "state": "open" }))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The drone
+
+fn job_ctx(caller: &dyn Host, sys: &dyn Host, job_id: &str) -> Result<(Value, Ctx), String> {
+    readable(caller, job_id, JOB)?;
+    let job = object(sys, job_id, JOB)?;
+    let session = first_ref(&job, "session")
+        .ok_or_else(|| inconsistent("job without session", job_id, &[]))?;
+    let ctx = drone_ctx(caller, sys, ctx_of_session(sys, &session)?)?;
+    Ok((job, ctx))
+}
+
+fn refusal(r: rules::JobRefusal, job: &str) -> String {
+    let (desc, hint) = match r {
+        rules::JobRefusal::Taken => (
+            "the job is no longer open",
+            "Another drone took it; do nothing.",
+        ),
+        rules::JobRefusal::Expired => (
+            "the input came too long ago and is not typed",
+            "Do nothing; the caller sees it as expired.",
+        ),
+        rules::JobRefusal::NotClaimable => (
+            "jobs of this kind are reported without a claim",
+            "Report it with reportJob.",
+        ),
+        rules::JobRefusal::NotClaimed => (
+            "the job must be claimed before it is reported",
+            "Call claimJob first.",
+        ),
+        rules::JobRefusal::Closed => ("the job is closed", "Do nothing."),
+    };
+    error(r.error_id(), 409, desc, hint, json!({ "job": job }))
+}
+
+pub fn claim_job(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
+    let job_id = param(p, "job")?;
+    let (job, ctx) = job_ctx(caller, sys, job_id)?;
+    let kind = attr_str(&job, JOB, "kind");
+    let t = now(sys)?;
+    rules::claim(&kind, job_state(&job), job_times(&job), t).map_err(|r| refusal(r, job_id))?;
+    sys.order(&json!({
+        "ops": [update(job_id, JOB, json!({ "state": "claimed", "claimedAt": time::iso(t) }))],
+        "expectVersions": { job_id: version_of(&job) },
+    }))?;
+    Ok(json!({
+        "job": job_id, "kind": kind, "state": "claimed", "session": ctx.session_id,
+        "paneRef": attr_str(&job, JOB, "paneRef"),
+        "payload": attr(&job, JOB, "payload").cloned().unwrap_or(Value::Null),
+        "enter": attr(&job, JOB, "enter").and_then(Value::as_bool).unwrap_or(false),
+        "agent": { "id": ctx.agent_id, "name": attr_str(&ctx.agent, AGENT, "name"), "slot": attr_i64(&ctx.agent, AGENT, "slot"), "profile": attr_str(&ctx.agent, AGENT, "profile") },
+    }))
+}
+
+fn bad_report(reason: &str, params: Value) -> String {
+    let mut p = params;
+    p["reason"] = json!(reason);
+    error(
+        "flotte.bad_report",
+        400,
+        "the report does not fit the job, the session or the snapshot grammar",
+        "Report a known state, a valid paneRef and a snapshot within the grammar.",
+        p,
+    )
+}
+
+fn check_screen(p: &Value) -> Result<Option<String>, String> {
+    match p.get("screen") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => match screen::check(s) {
+            Ok(()) => Ok(Some(s.clone())),
+            Err(r) => Err(bad_report(
+                r.reason(),
+                json!({ "refusal": format!("{r:?}") }),
+            )),
+        },
+        Some(_) => Err(bad_report("screen", json!({}))),
+    }
+}
+
+fn check_state(p: &Value) -> Result<Option<String>, String> {
+    match opt_str(p, "state").map_err(|_| bad_report("state", json!({})))? {
+        None => Ok(None),
+        Some(s) if rules::REPORTED_STATES.contains(&s) => Ok(Some(s.into())),
+        Some(s) => Err(bad_report("state", json!({ "state": s }))),
+    }
+}
+
+fn check_pane_ref(p: &Value) -> Result<Option<String>, String> {
+    match opt_str(p, "paneRef").map_err(|_| bad_report("paneRef", json!({})))? {
+        None => Ok(None),
+        Some("") => Ok(Some(String::new())),
+        Some(r) if rules::pane_ref_ok(r) => Ok(Some(r.into())),
+        Some(r) => Err(bad_report("paneRef", json!({ "paneRef": r }))),
+    }
+}
+
+fn screen_ops(ctx: &Ctx, text: &str, pane_ref: &str, t: i64) -> Vec<Value> {
+    let Some(id) = &ctx.screen_id else {
+        return Vec::new();
+    };
+    vec![
+        update(
+            id,
+            SCREEN,
+            json!({ "at": time::iso(t), "paneRef": pane_ref }),
+        ),
+        json!({ "op": "text", "id": id, "textType": SCREEN_TEXT, "content": text }),
+    ]
+}
+
+pub fn report_job(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
+    let job_id = param(p, "job")?;
+    let (job, ctx) = job_ctx(caller, sys, job_id)?;
+    let done = match param(p, "outcome").map_err(|_| bad_report("outcome", json!({})))? {
+        "done" => true,
+        "failed" => false,
+        o => return Err(bad_report("outcome", json!({ "outcome": o }))),
+    };
+    let err = opt_str(p, "error").map_err(|_| bad_report("error", json!({})))?;
+    match (done, err) {
+        (false, Some(e)) if rules::JOB_ERRORS.contains(&e) => {}
+        (true, None) => {}
+        _ => return Err(bad_report("error", json!({ "error": err }))),
+    }
+    let state = check_state(p)?;
+    let pane_ref = check_pane_ref(p)?;
+    let shot = check_screen(p)?;
+    let kind = attr_str(&job, JOB, "kind");
+    let t = now(sys)?;
+    let to = rules::report(&kind, job_state(&job), job_times(&job), t, done)
+        .map_err(|r| refusal(r, job_id))?;
+    let mut ops = vec![update(
+        job_id,
+        JOB,
+        json!({ "state": to.as_str(), "closedAt": time::iso(t), "error": err }),
+    )];
+    let old = ctx.session_state();
+    let mut new_state = state.clone();
+    let mut new_ref = pane_ref.clone();
+    match (kind.as_str(), done) {
+        ("start", true) if new_state.is_none() => new_state = Some("running".into()),
+        ("start", false) if old == "starting" && new_state.is_none() => {
+            new_state = Some("stopped".into())
+        }
+        ("stop", true) | ("wipe", true) if new_state.is_none() => {
+            new_state = Some("stopped".into());
+            new_ref = new_ref.or(Some(String::new()));
+        }
+        _ => {}
+    }
+    let mut s = Map::new();
+    if let Some(ns) = &new_state {
+        if *ns != old {
+            s.insert("state".into(), json!(ns));
+            s.insert("stateSince".into(), json!(time::iso(t)));
+        }
+    }
+    if let Some(r) = &new_ref {
+        s.insert("paneRef".into(), json!(r));
+    }
+    if !s.is_empty() {
+        ops.push(update(&ctx.session_id, SESSION, Value::Object(s)));
+    }
+    if let Some(text) = &shot {
+        let r = new_ref
+            .clone()
+            .unwrap_or_else(|| attr_str(&ctx.session, SESSION, "paneRef"));
+        ops.extend(screen_ops(&ctx, text, &r, t));
+    }
+    sys.order(&json!({ "ops": ops, "expectVersions": { job_id: version_of(&job) } }))?;
+    Ok(
+        json!({ "job": job_id, "state": to.as_str(), "session": ctx.session_id, "sessionState": new_state.unwrap_or(old) }),
+    )
+}
+
+pub fn report_state(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
+    let session_id = param(p, "session")?;
+    readable(caller, session_id, SESSION)?;
+    let ctx = drone_ctx(caller, sys, ctx_of_session(sys, session_id)?)?;
+    let state = check_state(p)?.ok_or_else(|| bad_report("state", json!({})))?;
+    let pane_ref = check_pane_ref(p)?.unwrap_or_default();
+    if pane_ref.is_empty() != (state == "stopped") {
+        return Err(bad_report("paneRef", json!({ "state": state })));
+    }
+    let mail = match p.get("mailSince") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(m)) if time::parse(m).is_some() => Some(m.clone()),
+        Some(_) => return Err(bad_report("mailSince", json!({}))),
+    };
+    let shot = check_screen(p)?;
+    let old = ctx.session_state();
+    // a start under way is finished by its job, not by a listing
+    if old == "starting" && state == "stopped" {
+        return Ok(json!({ "session": session_id, "state": old, "unchanged": true }));
+    }
+    if shot.is_some() && (state == old || !rules::notable(&state)) {
+        return Err(bad_report("screen_not_allowed", json!({ "state": state })));
+    }
+    let old_mail = attr(&ctx.session, SESSION, "mailSince")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let old_ref = attr_str(&ctx.session, SESSION, "paneRef");
+    let counters = rules::Counters {
+        day: attr_str(&ctx.session, SESSION, "reportDay"),
+        count: attr_i64(&ctx.session, SESSION, "reportCount").unwrap_or(0),
+        last: attr_time(&ctx.session, SESSION, "lastReportAt"),
+    };
+    let t = now(sys)?;
+    let other = old_mail != mail || old_ref != pane_ref;
+    match rules::report_state(&old, &state, other, &counters, t) {
+        Report::Unchanged => Ok(json!({ "session": session_id, "state": old, "unchanged": true })),
+        Report::Budget { retry_after } => Err(error(
+            "flotte.report_budget",
+            409,
+            "the session's report budget is used up for now",
+            "Keep only the newest state and report it once after retryAfter seconds.",
+            json!({ "retryAfter": retry_after }),
+        )),
+        Report::Accept(c) => {
+            let mut s = json!({ "paneRef": pane_ref, "mailSince": mail, "reportDay": c.day, "reportCount": c.count, "lastReportAt": c.last.map(time::iso) });
+            if state != old {
+                s["state"] = json!(state);
+                s["stateSince"] = json!(time::iso(t));
+            }
+            let mut ops = vec![update(session_id, SESSION, s)];
+            if let Some(text) = &shot {
+                ops.extend(screen_ops(&ctx, text, &pane_ref, t));
+            }
+            sys.order(&json!(ops))?;
+            Ok(json!({ "session": session_id, "state": state }))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Data sources for the pages (as the caller)
+
+pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
+    let only = opt_str(p, "fleet")?;
+    let t = now(caller)?;
+    let module = caller
+        .rooms()?
+        .get(MODULE_ROOM)
+        .and_then(Value::as_str)
+        .map(String::from);
+    let can_admin = match &module {
+        Some(r) => holds(caller, r, ADMIN_RIGHT).unwrap_or(false),
+        None => false,
+    };
+    let mut fleets = Vec::new();
+    for f in query_all(caller, FLEET, json!({ "references": true, "limit": 100 }))? {
+        let fid = id_of(&f);
+        if only.is_some_and(|o| o != fid) {
+            continue;
+        }
+        let mut agents = Vec::new();
+        for aid in refs(&f, "agents") {
+            let Ok(a) = caller.get(&aid) else { continue };
+            let mut entry = json!({
+                "id": aid, "name": attr_str(&a, AGENT, "name"), "slot": attr_i64(&a, AGENT, "slot"),
+                "profile": attr_str(&a, AGENT, "profile"), "state": attr_str(&a, AGENT, "state"),
+                "account": first_ref(&a, "account"),
+            });
+            if let Some(sid) = first_ref(&a, "session") {
+                if let Ok(s) = caller.get(&sid) {
+                    let state = attr_str(&s, SESSION, "state");
+                    let since = attr_time(&s, SESSION, "stateSince");
+                    let room = rooms_of(&s).into_iter().next().unwrap_or_default();
+                    let can_share = holds(caller, &room, SHARE_RIGHT).unwrap_or(false);
+                    let screen_ok =
+                        first_ref(&s, "screen").is_some_and(|sc| caller.get(&sc).is_ok());
+                    entry["session"] = json!({
+                        "id": sid, "state": state, "stateSince": since.map(time::iso),
+                        "mailSince": attr(&s, SESSION, "mailSince"), "startedBy": first_ref(&s, "startedBy"),
+                        "startedAt": attr(&s, SESSION, "startedAt"),
+                        // a start still pending after 30 s: the drone does not answer
+                        "droneSilent": state == "starting" && since.is_some_and(|x| t - x > rules::KEYS_TTL_MS),
+                        "holders": if can_share { json!(holders(&s).iter().map(|h| json!({ "mode": h.mode, "account": h.account })).collect::<Vec<_>>()) } else { Value::Null },
+                    });
+                    entry["canStart"] = json!(holds(caller, &room, START_RIGHT).unwrap_or(false));
+                    entry["canShare"] = json!(can_share);
+                    entry["canWrite"] = json!(caller.may(&sid, "write").unwrap_or(false));
+                    entry["canScreen"] = json!(screen_ok);
+                }
+            }
+            agents.push(entry);
+        }
+        agents.sort_by_key(|a| a["slot"].as_i64().unwrap_or(0));
+        fleets.push(json!({
+            "id": fid, "name": attr_str(&f, FLEET, "name"), "state": attr_str(&f, FLEET, "state"),
+            "maxAgents": attr_i64(&f, FLEET, "maxAgents"), "profiles": attr_list(&f, FLEET, "profiles"),
+            "drone": first_ref(&f, "drone"), "sealKey": attr_str(&f, FLEET, "sealKey"),
+            "droneVersion": attr_str(&f, FLEET, "droneVersion"), "startedAt": attr(&f, FLEET, "startedAt"),
+            "agents": agents,
+        }));
+    }
+    fleets.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    Ok(json!({ "fleets": fleets, "canAdmin": can_admin, "now": time::iso(t) }))
+}
+
+/// The last jobs of a session (inputs with their outcome), for readers of the session's jobs.
+pub fn jobs(caller: &dyn Host, p: &Value) -> Result<Value, String> {
+    let session = param(p, "session")?;
+    readable(caller, session, SESSION)?;
+    let limit = p
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(20)
+        .clamp(1, 50) as usize;
+    let mut items: Vec<Value> = session_jobs(caller, session)?
+        .iter()
+        .map(|j| {
+            json!({
+                "id": id_of(j), "kind": attr_str(j, JOB, "kind"), "state": attr_str(j, JOB, "state"),
+                "error": attr(j, JOB, "error"), "payload": attr(j, JOB, "payload"), "enter": attr(j, JOB, "enter"),
+                "requestedAt": attr(j, JOB, "requestedAt"), "requestedBy": first_ref(j, "requestedBy"),
+                "closedAt": attr(j, JOB, "closedAt"),
+            })
+        })
+        .collect();
+    items.sort_by(|a, b| b["requestedAt"].as_str().cmp(&a["requestedAt"].as_str()));
+    items.truncate(limit);
+    Ok(json!({ "session": session, "jobs": items }))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hook and schedule
+
+/// Refuses every write to the module's objects that its carrier does not make, and every object
+/// of a marker type.
+pub fn guard(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
+    let t = p.get("type").and_then(Value::as_str).unwrap_or_default();
+    if MARKERS.contains(&t) || caller.me() != sys.me() {
+        return Err(error(
+            "flotte.managed",
+            422,
+            "objects of the flotte module are written only by its operations",
+            "Use the module's operations or its pages.",
+            json!({ "on": p.get("on"), "type": t, "id": p.get("id") }),
+        ));
+    }
+    Ok(json!({}))
+}
+
+/// Minutely, as the module's carrier: ages jobs (expired, failed by timeout, unknown), resets a
+/// session whose start failed, deletes closed jobs after their time, and removes an agent whose
+/// home was wiped (objects, room, slot).
+pub fn tick(h: &dyn Host, _p: &Value) -> Result<Value, String> {
+    let t = now(h)?;
+    let mut ops = Vec::new();
+    let mut changed = 0;
+    let mut deleted = Vec::<String>::new();
+    let mut wiped = Vec::new();
+    for j in query_all(h, JOB, json!({ "references": true, "limit": 500 }))? {
+        let id = id_of(&j);
+        let kind = attr_str(&j, JOB, "kind");
+        let state = job_state(&j);
+        let times = job_times(&j);
+        if kind == "wipe" && state == JobState::Done {
+            wiped.extend(first_ref(&j, "session"));
+            continue;
+        }
+        match rules::tick(&kind, state, times, t) {
+            rules::Tick::Keep => {}
+            rules::Tick::Set(to, err) => {
+                changed += 1;
+                ops.push(update(
+                    &id,
+                    JOB,
+                    json!({ "state": to.as_str(), "error": err, "closedAt": time::iso(t) }),
+                ));
+                if kind == "start" && matches!(to, JobState::Failed | JobState::Expired) {
+                    if let Some(s) = first_ref(&j, "session").and_then(|s| h.get(&s).ok()) {
+                        if attr_str(&s, SESSION, "state") == "starting" {
+                            ops.push(update(
+                                &id_of(&s),
+                                SESSION,
+                                json!({ "state": "stopped", "stateSince": time::iso(t) }),
+                            ));
+                        }
+                    }
+                }
+            }
+            rules::Tick::Delete => {
+                deleted.push(id.clone());
+                ops.push(json!({ "op": "delete", "id": id }));
+            }
+        }
+    }
+    let mut removed = 0;
+    for session_id in wiped {
+        let Ok(ctx) = ctx_of_session(h, &session_id) else {
+            continue;
+        };
+        if attr_str(&ctx.agent, AGENT, "state") != "removing" {
+            continue;
+        }
+        removed += 1;
+        for j in all_ends(h, &session_id, "jobs")? {
+            if !deleted.contains(&j) {
+                deleted.push(j.clone());
+                ops.push(json!({ "op": "delete", "id": j }));
+            }
+        }
+        if let Some(s) = &ctx.screen_id {
+            ops.push(json!({ "op": "delete", "id": s }));
+        }
+        ops.push(json!({ "op": "delete", "id": ctx.session_id }));
+        ops.push(json!({ "op": "delete", "id": ctx.agent_id }));
+        ops.push(json!({ "op": "delete", "id": ctx.agent_room }));
+    }
+    if !ops.is_empty() {
+        h.order(&json!(ops))?;
+    }
+    Ok(json!({ "changed": changed, "deleted": deleted.len(), "removedAgents": removed }))
+}

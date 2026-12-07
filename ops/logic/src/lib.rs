@@ -1,0 +1,347 @@
+//! Operations of the flotte module: fleets of agent sessions, whose panes are read and typed into
+//! only through the kernel, with its rights and its audit. The kernel is reached through
+//! [`Host`]; the WebAssembly component (`../component`) implements it on the kernel's
+//! connection, and [`sim`] (feature `sim`) on an in-memory tenant for the tests.
+//!
+//! Rights come from rooms: the module's room `flotte`, below it one room per fleet, below that
+//! one room per agent. `Fleet` and `Agent` lie in the fleet's room; `Session`, `Screen` and
+//! `Job` in the agent's room. Every write goes through the module's carrier.
+
+pub mod ops;
+pub mod rules;
+pub mod screen;
+#[cfg(any(test, feature = "sim"))]
+pub mod sim;
+pub mod time;
+
+use serde_json::{Value, json};
+
+/// What the module needs from the kernel, on one identity (the caller, or the module's carrier).
+pub trait Host {
+    /// The account this handle acts as.
+    fn me(&self) -> String;
+    fn get(&self, id: &str) -> Result<Value, String>;
+    fn query(&self, t: &str, filter: &Value) -> Result<Value, String>;
+    fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String>;
+    /// `ops` is a list of order operations, or `{"ops": [...], "expectVersions": {...}}`.
+    fn order(&self, ops: &Value) -> Result<Value, String>;
+    fn text(&self, id: &str, text_type: &str) -> Result<String, String>;
+    fn may(&self, id: &str, art: &str) -> Result<bool, String>;
+    /// The module's rooms in the tenant as `{name: id}`.
+    fn rooms(&self) -> Result<Value, String>;
+    /// Milliseconds since 1970-01-01 UTC by the kernel's clock.
+    fn now_ms(&self) -> Result<i64, String>;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Names
+
+pub const NS: &str = "flotte";
+pub const MODULE_ROOM: &str = "flotte";
+
+pub const FLEET: &str = "flotte:Fleet";
+pub const AGENT: &str = "flotte:Agent";
+pub const SESSION: &str = "flotte:Session";
+pub const SCREEN: &str = "flotte:Screen";
+pub const JOB: &str = "flotte:Job";
+/// The text of a `Screen` that holds the snapshot.
+pub const SCREEN_TEXT: &str = "flotte:screen";
+
+/// Marker types: no object of them ever exists. `create` on one, in a profile, means "may call
+/// these operations here"; the operations ask the kernel with `may`, so the kernel's own rules
+/// (rooms, assignments, groups) decide.
+pub const ADMIN_RIGHT: &str = "flotte:AdminRight";
+pub const START_RIGHT: &str = "flotte:StartRight";
+pub const SHARE_RIGHT: &str = "flotte:ShareRight";
+pub const DRONE_RIGHT: &str = "flotte:DroneRight";
+pub const MARKERS: &[&str] = &[ADMIN_RIGHT, START_RIGHT, SHARE_RIGHT, DRONE_RIGHT];
+/// The five types of the module with objects.
+pub const TYPES: &[&str] = &[FLEET, AGENT, SESSION, SCREEN, JOB];
+
+pub const VIEWER: &str = "flotte:viewer";
+pub const OPERATOR: &str = "flotte:operator";
+pub const FLEET_ADMIN: &str = "flotte:fleetAdmin";
+pub const PANE_VIEWER: &str = "flotte:paneViewer";
+pub const PANE_WRITER: &str = "flotte:paneWriter";
+pub const PANE_OWNER: &str = "flotte:paneOwner";
+pub const DRONE: &str = "flotte:drone";
+
+/// Flags of an operation, as `i3cm/module.ts` declares them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpDef {
+    pub name: &'static str,
+    /// runs (part of) its work as the carrier `system`
+    pub impersonates: bool,
+    /// only when an account called it itself, never through `call`, a hook or a schedule
+    pub direct_only: bool,
+    /// only for person accounts
+    pub human_only: bool,
+    pub data_source: bool,
+    pub hook_only: bool,
+}
+
+const fn op(name: &'static str, impersonates: bool, direct_only: bool, human_only: bool) -> OpDef {
+    OpDef {
+        name,
+        impersonates,
+        direct_only,
+        human_only,
+        data_source: false,
+        hook_only: false,
+    }
+}
+
+/// Every operation of the module. A test checks this table against `i3cm/module.ts`.
+pub const OPERATIONS: &[OpDef] = &[
+    op("createFleet", true, true, true),
+    op("bindDrone", true, true, true),
+    op("retireFleet", true, true, true),
+    op("registerDrone", true, true, false),
+    op("addAgent", true, true, true),
+    op("linkAccount", true, true, true),
+    op("removeAgent", true, true, true),
+    op("startSession", true, true, false),
+    op("stopSession", true, true, false),
+    op("showPane", true, true, false),
+    op("sendKeys", true, true, false),
+    op("sharePane", true, true, true),
+    op("unsharePane", true, true, true),
+    op("claimJob", true, true, false),
+    op("reportJob", true, true, false),
+    op("reportState", true, true, false),
+    OpDef {
+        name: "overview",
+        impersonates: false,
+        direct_only: false,
+        human_only: false,
+        data_source: true,
+        hook_only: false,
+    },
+    OpDef {
+        name: "jobs",
+        impersonates: false,
+        direct_only: false,
+        human_only: false,
+        data_source: true,
+        hook_only: false,
+    },
+    OpDef {
+        name: "guard",
+        impersonates: true,
+        direct_only: false,
+        human_only: false,
+        data_source: false,
+        hook_only: true,
+    },
+    op("tick", false, false, false),
+];
+
+pub fn op_def(name: &str) -> Option<&'static OpDef> {
+    OPERATIONS.iter().find(|o| o.name == name)
+}
+
+/// Runs an operation by name. `sys` is the carrier's handle for operations that impersonate it.
+pub fn dispatch(
+    op: &str,
+    caller: &dyn Host,
+    sys: Option<&dyn Host>,
+    p: &Value,
+) -> Result<Value, String> {
+    let need = || {
+        sys.ok_or_else(|| {
+            error(
+                "flotte.internal",
+                500,
+                "the operation needs the module's carrier",
+                "Report this as a bug.",
+                json!({ "op": op }),
+            )
+        })
+    };
+    match op {
+        "createFleet" => ops::create_fleet(caller, need()?, p),
+        "bindDrone" => ops::bind_drone(caller, need()?, p),
+        "retireFleet" => ops::retire_fleet(caller, need()?, p),
+        "registerDrone" => ops::register_drone(caller, need()?, p),
+        "addAgent" => ops::add_agent(caller, need()?, p),
+        "linkAccount" => ops::link_account(caller, need()?, p),
+        "removeAgent" => ops::remove_agent(caller, need()?, p),
+        "startSession" => ops::start_session(caller, need()?, p),
+        "stopSession" => ops::stop_session(caller, need()?, p),
+        "showPane" => ops::show_pane(caller, need()?, p),
+        "sendKeys" => ops::send_keys(caller, need()?, p),
+        "sharePane" => ops::share_pane(caller, need()?, p),
+        "unsharePane" => ops::unshare_pane(caller, need()?, p),
+        "claimJob" => ops::claim_job(caller, need()?, p),
+        "reportJob" => ops::report_job(caller, need()?, p),
+        "reportState" => ops::report_state(caller, need()?, p),
+        "overview" => ops::overview(caller, p),
+        "jobs" => ops::jobs(caller, p),
+        "guard" => ops::guard(caller, need()?, p),
+        "tick" => ops::tick(caller, p),
+        other => Err(error(
+            "flotte.unknown_operation",
+            404,
+            "no such operation",
+            "See the operations in the module's documentation.",
+            json!({ "op": other }),
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Errors
+
+/// An error as the kernel expects it from module code.
+pub fn error(id: &str, status: u16, description: &str, hint: &str, params: Value) -> String {
+    json!({ "error_id": id, "description": description, "hint": hint, "params": params, "status": status }).to_string()
+}
+
+/// The kernel's answer for an object the caller may not see or a right it lacks.
+pub fn denied(what: &str) -> String {
+    error(
+        "rights.denied",
+        404,
+        "no such object, or no right for this",
+        "Ask whoever runs the fleet for the right profile.",
+        json!({ "what": what }),
+    )
+}
+
+/// The `error_id` of an error string (module or kernel).
+pub fn error_id(e: &str) -> String {
+    serde_json::from_str::<Value>(e)
+        .ok()
+        .and_then(|v| v.get("error_id").and_then(Value::as_str).map(String::from))
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading objects as the kernel answers them
+
+/// An attribute of an object as `get` answers it (`parts[].attributes`).
+pub fn attr<'a>(obj: &'a Value, t: &str, name: &str) -> Option<&'a Value> {
+    obj.get("parts")?
+        .as_array()?
+        .iter()
+        .find(|p| p.get("type").and_then(Value::as_str) == Some(t))?
+        .get("attributes")?
+        .get(name)
+        .filter(|v| !v.is_null())
+}
+
+pub fn attr_str(obj: &Value, t: &str, name: &str) -> String {
+    attr(obj, t, name)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+pub fn attr_i64(obj: &Value, t: &str, name: &str) -> Option<i64> {
+    attr(obj, t, name).and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+    })
+}
+
+pub fn attr_time(obj: &Value, t: &str, name: &str) -> Option<i64> {
+    attr(obj, t, name)
+        .and_then(Value::as_str)
+        .and_then(time::parse)
+}
+
+pub fn attr_list(obj: &Value, t: &str, name: &str) -> Vec<String> {
+    attr(obj, t, name)
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The ids at a reference end of an object as `get` answers it (at most 100 per end).
+pub fn refs(obj: &Value, end: &str) -> Vec<String> {
+    obj.get("references")
+        .and_then(|r| r.get(end))
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn first_ref(obj: &Value, end: &str) -> Option<String> {
+    refs(obj, end).into_iter().next()
+}
+
+pub fn has_type(obj: &Value, t: &str) -> bool {
+    obj.get("types")
+        .and_then(Value::as_array)
+        .is_some_and(|ts| {
+            ts.iter()
+                .any(|x| x.get("type").and_then(Value::as_str) == Some(t) || x.as_str() == Some(t))
+        })
+}
+
+/// The rooms an object lies in, as `get` answers them.
+pub fn rooms_of(obj: &Value) -> Vec<String> {
+    obj.get("rooms")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn version_of(obj: &Value) -> Value {
+    obj.get("_version").cloned().unwrap_or(Value::Null)
+}
+
+pub fn id_of(obj: &Value) -> String {
+    obj.get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// All objects of a query with a `where` expression, paged by key.
+pub fn query_all(h: &dyn Host, t: &str, filter: Value) -> Result<Vec<Value>, String> {
+    let mut out = Vec::new();
+    let mut f = filter;
+    loop {
+        let page = h.query(t, &f)?;
+        out.extend(
+            page.get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+        );
+        match page.get("next").and_then(Value::as_str) {
+            Some(next) => f["after"] = json!(next),
+            None => return Ok(out),
+        }
+    }
+}
+
+/// All ids at a reference end, paged through.
+pub fn all_ends(h: &dyn Host, id: &str, end: &str) -> Result<Vec<String>, String> {
+    const PAGE: u32 = 500;
+    let mut out = Vec::new();
+    let mut offset = 0u32;
+    loop {
+        let page = h.ends(id, end, offset, PAGE)?;
+        if page.is_empty() {
+            return Ok(out);
+        }
+        out.extend(page);
+        offset += PAGE;
+    }
+}
+#[cfg(test)]
+mod tests;

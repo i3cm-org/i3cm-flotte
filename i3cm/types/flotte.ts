@@ -1,0 +1,100 @@
+import { ns, indexed, unique, uniqueIn, texts, noFreeze, Ref, DateTime, LocalDate, Enum, Int } from "@i3cm/lib";
+import { Account, AgentAccount, DroneAccount } from "@i3cm/base";
+
+/** A fleet: one fleet drone and its pane host, with a number of slots for agents. Lies in its own
+ * room below `flotte`. Written only by the module. */
+@ns("flotte") @noFreeze
+export class Fleet {
+  /** `[a-z0-9][a-z0-9-]{0,39}`, unique in the tenant. */
+  @unique @indexed name!: string;
+  /** `requested` until the drone registers for the first time, `running` while it runs,
+   * `retired` once taken out of service. */
+  @indexed state!: Enum<"requested" | "running" | "stopped" | "retired">;
+  /** Slots, 1 to 64. */
+  maxAgents!: Int;
+  /** Start profiles the fleet's pane host offers, as the drone reports them. */
+  profiles!: string[];
+  /** Public key (P-256, Base64) for sealed enrolment codes; set by the drone at each start. */
+  sealKey?: string;
+  droneVersion?: string;
+  startedAt?: DateTime;
+  /** The assignment of `flotte:drone` the module made for the bound drone. */
+  droneAssignment?: string;
+  drone?: Ref<DroneAccount, "flotteFleet">;
+}
+
+/** An agent of a fleet: a name, a slot, a fixed start profile, and the agent account its pane is
+ * routed by. Lies in the fleet's room. */
+@ns("flotte") @noFreeze @uniqueIn("room", "name")
+export class Agent {
+  @indexed name!: string;
+  /** 0 to maxAgents − 1; never given out again while the agent is being removed. */
+  slot!: Int;
+  profile!: string;
+  /** `removing` from `removeAgent` until the drone has wiped the agent's home. */
+  @indexed state!: Enum<"active" | "removing">;
+  fleet!: Ref<Fleet, "agents">;
+  account?: Ref<AgentAccount, "flotteAgent">;
+}
+
+/** The one session of an agent, the same object across runs. Lies in the agent's room. The
+ * kernel's pane routes find it by `account`. */
+@ns("flotte") @noFreeze
+export class Session {
+  @indexed state!: Enum<"stopped" | "starting" | "running" | "trust_prompt" | "auth_prompt" | "exited">;
+  stateSince!: DateTime;
+  /** `<server-pid>:<session-id>:<created>:<pane-id>` of the current run; empty when stopped. */
+  paneRef?: string;
+  startedAt?: DateTime;
+  /** Since when mail waits for the agent. */
+  mailSince?: DateTime;
+  /** Counters of the drone's reports (budget per UTC day). */
+  reportDay?: LocalDate;
+  reportCount?: Int;
+  lastReportAt?: DateTime;
+  /** The pane profiles the module assigned for this run, `<mode>:<account>:<assignment>`. */
+  holders?: string[];
+  agent!: Ref<Agent, "session", "0..1">;
+  account?: Ref<AgentAccount, "flotteSession">;
+  startedBy?: Ref<Account, "flotteStarted">;
+}
+
+/** The last snapshot of a session's pane, in the text `flotte:screen`; earlier ones are versions.
+ * Read only by holders of a pane profile. Lies in the agent's room. */
+@ns("flotte") @noFreeze @texts("screen:text/plain")
+export class Screen {
+  at?: DateTime;
+  paneRef?: string;
+  session!: Ref<Session, "screen", "0..1">;
+}
+
+/** A job for the fleet's drone: a snapshot, a start, a stop, an input, or wiping an agent's home.
+ * The caller creates it through an operation; the drone claims and closes it. Lies in the
+ * agent's room; read only by holders of a pane profile and by the drone. */
+@ns("flotte") @noFreeze
+export class Job {
+  @indexed kind!: Enum<"screen" | "start" | "stop" | "keys" | "enroll" | "wipe">;
+  @indexed state!: Enum<"open" | "claimed" | "done" | "failed" | "expired" | "unknown">;
+  requestedAt!: DateTime;
+  claimedAt?: DateTime;
+  closedAt?: DateTime;
+  /** The session's pane when the job was created. */
+  paneRef?: string;
+  /** The input, at most 1,024 characters (`keys` only). */
+  payload?: string;
+  enter?: boolean;
+  error?: Enum<"pane_changed" | "host_down" | "rejected" | "not_running" | "drone_timeout" | "stale_key" | "code_expired">;
+  session!: Ref<Session, "jobs">;
+  requestedBy!: Ref<Account, "flotteRequested">;
+}
+
+/** Marker types: no object of them ever exists. `create` on one in a profile means "may call
+ * these operations here"; the operations ask the kernel with `may`. */
+@ns("flotte") @noFreeze
+export class AdminRight {}
+@ns("flotte") @noFreeze
+export class StartRight {}
+@ns("flotte") @noFreeze
+export class ShareRight {}
+@ns("flotte") @noFreeze
+export class DroneRight {}

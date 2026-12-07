@@ -1,0 +1,1297 @@
+//! Acceptance cases of the module against the simulated tenant ([`crate::sim`]). The kernel's own
+//! parts (rights at rooms, `directOnly`, `humanOnly`, the pane routes, the audit) are the
+//! simulation's; whether the real kernel behaves the same is checked against it.
+
+use serde_json::{Value, json};
+
+use crate::sim::{Kernel, Via};
+use crate::{OPERATIONS, error_id, screen};
+
+fn eid(r: Result<Value, String>) -> String {
+    match r {
+        Ok(v) => panic!("expected an error, got {v}"),
+        Err(e) => error_id(&e),
+    }
+}
+
+fn ok(r: Result<Value, String>) -> Value {
+    r.unwrap_or_else(|e| panic!("unexpected error {e}"))
+}
+
+fn s(v: &Value, k: &str) -> String {
+    v[k].as_str()
+        .unwrap_or_else(|| panic!("no {k} in {v}"))
+        .to_string()
+}
+
+const REF1: &str = "4711:$0:1767268800:%0";
+const REF2: &str = "4712:$0:1767268900:%0";
+
+/// A tenant with one fleet `alpha` (drone bound and registered), one agent `builder` linked to an
+/// agent account, a fleet administrator and an operator.
+struct T {
+    k: Kernel,
+    admin: String,
+    op: String,
+    drone: String,
+    fleet: String,
+    fleet_room: String,
+    agent: String,
+    session: String,
+    account: String,
+}
+
+impl T {
+    fn new() -> T {
+        let k = Kernel::new();
+        let admin = k.person("admin");
+        k.assign("flotte:fleetAdmin", &admin, "flotte");
+        k.assign("test:accountReader", &admin, "root");
+        let drone = k.drone_account("drone-alpha");
+        let r = ok(k.call(
+            &admin,
+            "createFleet",
+            json!({ "name": "alpha" }),
+            Via::Request,
+        ));
+        let (fleet, fleet_room) = (s(&r, "fleet"), s(&r, "room"));
+        ok(k.call(
+            &admin,
+            "bindDrone",
+            json!({ "fleet": fleet, "drone": drone }),
+            Via::Request,
+        ));
+        ok(k.call(
+            &drone,
+            "registerDrone",
+            json!({ "fleet": fleet, "profiles": ["shell", "demo-agent"], "droneVersion": "0.4.0" }),
+            Via::Request,
+        ));
+        let r = ok(k.call(
+            &admin,
+            "addAgent",
+            json!({ "fleet": fleet, "name": "builder", "profile": "demo-agent" }),
+            Via::Request,
+        ));
+        let (agent, session) = (s(&r, "agent"), s(&r, "session"));
+        let account = k.agent_account("builder-account");
+        ok(k.call(
+            &admin,
+            "linkAccount",
+            json!({ "agent": agent, "account": account }),
+            Via::Request,
+        ));
+        let op = k.person("operator");
+        k.assign("flotte:operator", &op, &fleet_room);
+        T {
+            k,
+            admin,
+            op,
+            drone,
+            fleet,
+            fleet_room,
+            agent,
+            session,
+            account,
+        }
+    }
+
+    fn agent_room(&self) -> String {
+        self.k.w.borrow().objs[&self.session].rooms[0].clone()
+    }
+
+    fn state(&self) -> String {
+        self.k
+            .w
+            .borrow()
+            .attr(&self.session, "state")
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn open_jobs(&self) -> Vec<Value> {
+        self.k
+            .list(&self.drone, "flotte:Job", "state = 'open'")
+            .unwrap()
+    }
+
+    fn job_attr(&self, job: &str, a: &str) -> Value {
+        self.k.w.borrow().attr(job, a)
+    }
+
+    /// The drone works off every open job of the kind given, as the pane host would answer.
+    fn drone_does(&self, kind: &str, pane_ref: &str, screen: Option<&str>) -> Vec<String> {
+        let mut done = Vec::new();
+        for j in self.open_jobs() {
+            let id = s(&j, "id");
+            if crate::attr_str(&j, "flotte:Job", "kind") != kind {
+                continue;
+            }
+            if kind != "screen" {
+                ok(self
+                    .k
+                    .call(&self.drone, "claimJob", json!({ "job": id }), Via::Request));
+            }
+            let state = match kind {
+                "start" | "keys" | "screen" => json!("running"),
+                _ => Value::Null,
+            };
+            let mut report = json!({ "job": id, "outcome": "done", "state": state, "paneRef": if kind == "stop" { "" } else { pane_ref } });
+            if let Some(sc) = screen {
+                report["screen"] = json!(sc);
+            }
+            ok(self.k.call(&self.drone, "reportJob", report, Via::Request));
+            done.push(id);
+        }
+        done
+    }
+
+    /// `who` starts the session; the drone starts it.
+    fn start(&self, who: &str, pane_ref: &str) {
+        ok(self.k.call(
+            who,
+            "startSession",
+            json!({ "agent": self.agent }),
+            Via::Request,
+        ));
+        assert_eq!(self.drone_does("start", pane_ref, None).len(), 1);
+        assert_eq!(self.state(), "running");
+    }
+
+    fn stop(&self, who: &str) {
+        ok(self.k.call(
+            who,
+            "stopSession",
+            json!({ "agent": self.agent }),
+            Via::Request,
+        ));
+        assert_eq!(self.drone_does("stop", "", None).len(), 1);
+        assert_eq!(self.state(), "stopped");
+    }
+
+    fn keys(&self, who: &str, text: &str) -> Result<Value, String> {
+        self.k
+            .pane_keys(who, &self.account, &json!({ "keys": text, "enter": true }))
+    }
+
+    fn version(&self, id: &str) -> u64 {
+        self.k.w.borrow().objs[id].version
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Declarations
+
+/// The operations as `i3cm/module.ts` declares them match the table the code dispatches on, and
+/// the expected typecat warnings are exactly the operations that impersonate a carrier with
+/// `grant` and lack `humanOnly` (the part that can be checked without the kernel).
+#[test]
+fn declarations_match_the_code() {
+    let ts = include_str!("../../../i3cm/module.ts");
+    let start = ts
+        .find("export const operations")
+        .expect("operations in module.ts");
+    let end = start + ts[start..].find("];").unwrap();
+    let block = &ts[start..end];
+    let mut declared = Vec::new();
+    for line in block.lines() {
+        let Some(i) = line.find("name: \"") else {
+            continue;
+        };
+        let name = line[i + 7..].split('"').next().unwrap();
+        let flag = |f: &str| line.contains(&format!("{f}: true"));
+        declared.push((
+            name.to_string(),
+            line.contains("impersonates: [\"system\"]"),
+            flag("directOnly"),
+            flag("humanOnly"),
+            flag("dataSource"),
+            flag("hookOnly"),
+        ));
+    }
+    let table: Vec<_> = OPERATIONS
+        .iter()
+        .map(|o| {
+            (
+                o.name.to_string(),
+                o.impersonates,
+                o.direct_only,
+                o.human_only,
+                o.data_source,
+                o.hook_only,
+            )
+        })
+        .collect();
+    assert_eq!(declared, table);
+    let pane = ts.find("export const pane").expect("pane declaration");
+    assert!(ts[pane..].starts_with(
+        "export const pane = { type: \"flotte:Session\", show: \"showPane\", keys: \"sendKeys\" }"
+    ));
+    for o in ["showPane", "sendKeys"] {
+        assert!(crate::op_def(o).unwrap().direct_only, "{o} is directOnly");
+    }
+    let expected: Vec<String> = include_str!("../../../tests/typecat/expected-warnings.txt")
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .map(String::from)
+        .collect();
+    let derived: Vec<String> = OPERATIONS
+        .iter()
+        .filter(|o| o.impersonates && !o.human_only && !o.hook_only)
+        .map(|o| format!("operation.grants_without_human {}", o.name))
+        .collect();
+    assert_eq!(expected, derived);
+    assert_eq!(derived.len(), 8);
+}
+
+// ---------------------------------------------------------------------------------------------
+// S1 acceptance cases, as far as they hold against the simulated kernel
+
+#[test]
+fn direct_writes_are_refused() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    // the starter holds write on the session, and still cannot write it directly
+    assert_eq!(
+        eid(t.k.patch(
+            &t.op,
+            &t.session,
+            "flotte:Session",
+            json!({ "state": "stopped" })
+        )),
+        "flotte.managed"
+    );
+    assert_eq!(
+        eid(t.k.patch(
+            &t.admin,
+            &t.fleet,
+            "flotte:Fleet",
+            json!({ "maxAgents": 64 })
+        )),
+        "rights.denied"
+    );
+}
+
+#[test]
+fn create_fleet() {
+    let t = T::new();
+    assert_eq!(
+        eid(t.k.call(
+            &t.admin,
+            "createFleet",
+            json!({ "name": "alpha" }),
+            Via::Request
+        )),
+        "flotte.name_taken"
+    );
+    assert_eq!(
+        eid(t.k.call(
+            &t.op,
+            "createFleet",
+            json!({ "name": "beta" }),
+            Via::Request
+        )),
+        "rights.denied"
+    );
+    assert_eq!(
+        eid(t.k.call(
+            &t.admin,
+            "createFleet",
+            json!({ "name": "Bad Name" }),
+            Via::Request
+        )),
+        "flotte.bad_name"
+    );
+    let r = ok(t.k.call(
+        &t.admin,
+        "createFleet",
+        json!({ "name": "beta", "maxAgents": 3 }),
+        Via::Request,
+    ));
+    // the creator may operate the new fleet
+    assert!(
+        t.k.w
+            .borrow()
+            .holds_at(&t.admin, "flotte:operator", &s(&r, "room"))
+    );
+    assert_eq!(
+        t.k.w.borrow().attr(&s(&r, "fleet"), "state"),
+        json!("requested")
+    );
+}
+
+#[test]
+fn bind_drone_refusals_look_alike() {
+    let t = T::new();
+    let r = ok(t.k.call(
+        &t.admin,
+        "createFleet",
+        json!({ "name": "beta" }),
+        Via::Request,
+    ));
+    let beta = s(&r, "fleet");
+    let person = t.k.person("someone");
+    let unreadable = {
+        // a drone account the administrator cannot read
+        let mut w = t.k.w.borrow_mut();
+        let room = w.add("base:Room", json!({ "name": "hidden" }), &[]);
+        w.add("base:DroneAccount", json!({ "login": "hidden" }), &[&room])
+    };
+    let answers: Vec<String> = [&t.drone, &person, &unreadable, &t.account]
+        .iter()
+        .map(|d| {
+            t.k.call(
+                &t.admin,
+                "bindDrone",
+                json!({ "fleet": beta, "drone": d }),
+                Via::Request,
+            )
+            .unwrap_err()
+        })
+        .collect();
+    for a in &answers {
+        assert_eq!(error_id(a), "flotte.bad_drone");
+    }
+    let strip = |a: &str| {
+        let mut v: Value = serde_json::from_str(a).unwrap();
+        v["params"] = Value::Null;
+        v
+    };
+    assert!(
+        answers.iter().all(|a| strip(a) == strip(&answers[0])),
+        "no difference in the answer"
+    );
+}
+
+#[test]
+fn slots() {
+    let t = T::new();
+    let r = ok(t.k.call(
+        &t.admin,
+        "createFleet",
+        json!({ "name": "small", "maxAgents": 2 }),
+        Via::Request,
+    ));
+    let f = s(&r, "fleet");
+    let d = t.k.drone_account("drone-small");
+    ok(t.k.call(
+        &t.admin,
+        "bindDrone",
+        json!({ "fleet": f, "drone": d }),
+        Via::Request,
+    ));
+    ok(t.k.call(
+        &d,
+        "registerDrone",
+        json!({ "fleet": f, "profiles": ["shell"] }),
+        Via::Request,
+    ));
+    let a0 = ok(t.k.call(
+        &t.admin,
+        "addAgent",
+        json!({ "fleet": f, "name": "a0", "profile": "shell" }),
+        Via::Request,
+    ));
+    ok(t.k.call(
+        &t.admin,
+        "addAgent",
+        json!({ "fleet": f, "name": "a1", "profile": "shell" }),
+        Via::Request,
+    ));
+    assert_eq!(
+        eid(t.k.call(
+            &t.admin,
+            "addAgent",
+            json!({ "fleet": f, "name": "a2", "profile": "shell" }),
+            Via::Request
+        )),
+        "flotte.no_slot"
+    );
+    assert_eq!(
+        eid(t.k.call(
+            &t.admin,
+            "addAgent",
+            json!({ "fleet": f, "name": "a1", "profile": "shell" }),
+            Via::Request
+        )),
+        "flotte.name_taken"
+    );
+    assert_eq!(
+        eid(t.k.call(
+            &t.admin,
+            "addAgent",
+            json!({ "fleet": f, "name": "x", "profile": "clock" }),
+            Via::Request
+        )),
+        "flotte.unknown_profile"
+    );
+    // removing a0: the slot is free once the drone has wiped the home and the schedule ran
+    let rm = ok(t.k.call(
+        &t.admin,
+        "removeAgent",
+        json!({ "agent": s(&a0, "agent") }),
+        Via::Request,
+    ));
+    let job = s(&rm, "job");
+    ok(t.k.call(&d, "claimJob", json!({ "job": job }), Via::Request));
+    ok(t.k.call(
+        &d,
+        "reportJob",
+        json!({ "job": job, "outcome": "done" }),
+        Via::Request,
+    ));
+    ok(t.k.schedule());
+    let r = ok(t.k.call(
+        &t.admin,
+        "addAgent",
+        json!({ "fleet": f, "name": "a2", "profile": "shell" }),
+        Via::Request,
+    ));
+    assert_eq!(r["slot"], json!(0));
+}
+
+#[test]
+fn who_reads_what() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let r = ok(t.k.call(
+        &t.admin,
+        "createFleet",
+        json!({ "name": "beta" }),
+        Via::Request,
+    ));
+    let beta = s(&r, "fleet");
+    let viewer = t.k.person("viewer");
+    t.k.assign("flotte:viewer", &viewer, &t.fleet_room);
+    let screen = t.k.w.borrow().targets(&t.session, "screen")[0].clone();
+    let job = t.k.w.borrow().of_type("flotte:Job")[0].clone();
+    for who in [&viewer, &t.op, &t.admin] {
+        for id in [&t.fleet, &t.agent, &t.session] {
+            assert!(t.k.get(who, id).is_ok(), "{who} reads {id}");
+        }
+        if *who != t.op {
+            assert!(
+                t.k.get(who, &screen).is_err(),
+                "no snapshot without a pane profile"
+            );
+            assert!(
+                t.k.get(who, &job).is_err(),
+                "no jobs without a pane profile"
+            );
+        }
+    }
+    // the operator started the session and holds the owner's profile: it reads both
+    assert!(t.k.get(&t.op, &screen).is_ok());
+    assert!(t.k.get(&viewer, &beta).is_err(), "nothing of another fleet");
+    let ov = ok(t.k.call(&viewer, "overview", json!({}), Via::Request));
+    assert_eq!(ov["fleets"].as_array().unwrap().len(), 1);
+    assert_eq!(ov["fleets"][0]["agents"][0]["canScreen"], json!(false));
+}
+
+#[test]
+fn start_by_operator() {
+    let t = T::new();
+    let admin2 = t.k.person("admin-2");
+    t.k.assign("flotte:fleetAdmin", &admin2, "flotte");
+    assert_eq!(
+        eid(t.k.call(
+            &admin2,
+            "startSession",
+            json!({ "agent": t.agent }),
+            Via::Request
+        )),
+        "rights.denied",
+        "a fleet administrator does not operate every fleet"
+    );
+    t.start(&t.op, REF1);
+    assert_eq!(t.k.w.borrow().attr(&t.session, "paneRef"), json!(REF1));
+    assert!(
+        t.k.w
+            .borrow()
+            .holds_at(&t.op, "flotte:paneOwner", &t.agent_room())
+    );
+    assert_eq!(
+        eid(t.k.call(
+            &t.op,
+            "startSession",
+            json!({ "agent": t.agent }),
+            Via::Request
+        )),
+        "flotte.session_running"
+    );
+}
+
+#[test]
+fn showpane() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let r = ok(t.k.pane_show(&t.op, &t.account));
+    assert!(r["job"].is_string(), "no snapshot yet: a job asks for one");
+    t.drone_does("screen", REF1, Some("$ hello"));
+    let r = ok(t.k.pane_show(&t.op, &t.account));
+    assert_eq!(r["screen"], json!("$ hello"));
+    assert_eq!(r["ageSeconds"], json!(0));
+    assert!(r.get("job").is_none(), "fresh: no new job");
+    t.k.advance(5_000);
+    assert!(
+        ok(t.k.pane_show(&t.op, &t.account)).get("job").is_none(),
+        "within 10 s: no new job"
+    );
+    {
+        let w = t.k.w.borrow();
+        let shows: Vec<&Value> = w
+            .audit
+            .iter()
+            .filter(|l| l["action"] == "pane.show")
+            .collect();
+        assert_eq!(shows.len(), 1, "one audit line per minute");
+        assert!(
+            shows[0].get("screen").is_none() && shows[0].get("keys").is_none(),
+            "without content"
+        );
+    }
+    let viewer = t.k.person("viewer");
+    t.k.assign("flotte:viewer", &viewer, &t.fleet_room);
+    let jobs_before = t.k.w.borrow().of_type("flotte:Job").len();
+    t.k.advance(20_000);
+    let r = ok(t.k.pane_show(&viewer, &t.account));
+    assert_eq!(r["screen"], Value::Null);
+    assert_eq!(r["reason"], json!("no_screen_right"));
+    assert_eq!(
+        t.k.w.borrow().of_type("flotte:Job").len(),
+        jobs_before,
+        "no job for a viewer"
+    );
+    ok(t.k.call(
+        &t.op,
+        "sharePane",
+        json!({ "agent": t.agent, "to": viewer, "mode": "read" }),
+        Via::Request,
+    ));
+    let r = ok(t.k.pane_show(&viewer, &t.account));
+    assert_eq!(r["screen"], json!("$ hello"));
+    assert_eq!(eid(t.keys(&viewer, "ls")), "rights.denied");
+}
+
+#[test]
+fn no_read_no_provider() {
+    let t = T::new();
+    let stranger = t.k.person("stranger");
+    assert_eq!(
+        eid(t.k.pane_show(&stranger, &t.account)),
+        "pane.no_provider"
+    );
+    assert_eq!(eid(t.keys(&stranger, "x")), "pane.no_provider");
+    let unknown = t.k.agent_account("not-in-a-fleet");
+    assert_eq!(eid(t.k.pane_show(&t.op, &unknown)), "pane.no_provider");
+}
+
+#[test]
+fn keys_by_the_starter() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let r = ok(t.keys(&t.op, "echo hi"));
+    assert_eq!(r["state"], json!("open"));
+    let job = s(&r, "job");
+    // the wording is in the audit before the drone claims the job
+    {
+        let w = t.k.w.borrow();
+        let line = w
+            .audit
+            .iter()
+            .rev()
+            .find(|l| l["action"] == "pane.keys")
+            .unwrap();
+        assert_eq!(line["keys"], json!("echo hi"));
+        assert_eq!(line["account"], json!(t.op));
+    }
+    assert_eq!(t.job_attr(&job, "state"), json!("open"));
+    t.drone_does("keys", REF1, Some("$ echo hi\nhi"));
+    assert_eq!(t.job_attr(&job, "state"), json!("done"));
+    let r = ok(t.k.pane_show(&t.op, &t.account));
+    assert_eq!(r["screen"], json!("$ echo hi\nhi"));
+    let jobs =
+        ok(t.k.call(&t.op, "jobs", json!({ "session": t.session }), Via::Request));
+    assert!(
+        jobs["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|j| j["payload"] == json!("echo hi") && j["state"] == json!("done"))
+    );
+}
+
+#[test]
+fn operator_who_did_not_start() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let other = t.k.person("other-operator");
+    t.k.assign("flotte:operator", &other, &t.fleet_room);
+    assert_eq!(eid(t.keys(&other, "x")), "rights.denied");
+    ok(t.k.call(
+        &t.op,
+        "sharePane",
+        json!({ "agent": t.agent, "to": other, "mode": "write" }),
+        Via::Request,
+    ));
+    ok(t.keys(&other, "x"));
+    t.drone_does("keys", REF1, None);
+    ok(t.k.call(
+        &t.op,
+        "unsharePane",
+        json!({ "agent": t.agent, "to": other }),
+        Via::Request,
+    ));
+    assert_eq!(eid(t.keys(&other, "y")), "rights.denied");
+}
+
+#[test]
+fn passing_on() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let writer = t.k.person("writer");
+    let third = t.k.person("third");
+    ok(t.k.call(
+        &t.op,
+        "sharePane",
+        json!({ "agent": t.agent, "to": writer, "mode": "write" }),
+        Via::Request,
+    ));
+    assert_eq!(
+        eid(t.k.call(
+            &writer,
+            "sharePane",
+            json!({ "agent": t.agent, "to": third, "mode": "read" }),
+            Via::Request
+        )),
+        "rights.denied"
+    );
+    let robot = t.k.agent_account("robot");
+    assert_eq!(
+        eid(t.k.call(
+            &t.op,
+            "sharePane",
+            json!({ "agent": t.agent, "to": robot, "mode": "read" }),
+            Via::Request
+        )),
+        "flotte.human_required"
+    );
+    assert_eq!(
+        eid(t.k.call(
+            &t.op,
+            "sharePane",
+            json!({ "agent": t.agent, "to": t.drone, "mode": "read" }),
+            Via::Request
+        )),
+        "flotte.human_required"
+    );
+    // an agent account that started holds paneOwner, and still cannot pass the right on
+    t.stop(&t.op);
+    let starter = t.k.agent_account("starter-agent");
+    t.k.assign("flotte:operator", &starter, &t.fleet_room);
+    t.start(&starter, REF2);
+    assert_eq!(
+        eid(t.k.call(
+            &starter,
+            "sharePane",
+            json!({ "agent": t.agent, "to": third, "mode": "read" }),
+            Via::Request
+        )),
+        "operation.human_only"
+    );
+}
+
+#[test]
+fn rights_end_with_the_run() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let friend = t.k.person("friend");
+    ok(t.k.call(
+        &t.op,
+        "sharePane",
+        json!({ "agent": t.agent, "to": friend, "mode": "write" }),
+        Via::Request,
+    ));
+    t.stop(&t.op);
+    let other = t.k.person("other-operator");
+    t.k.assign("flotte:operator", &other, &t.fleet_room);
+    t.start(&other, REF2);
+    assert_eq!(eid(t.keys(&t.op, "x")), "rights.denied");
+    let e = eid(t.keys(&friend, "x"));
+    assert!(e == "rights.denied" || e == "pane.no_provider", "{e}");
+    ok(t.keys(&other, "x"));
+}
+
+#[test]
+fn input_limits() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    assert_eq!(eid(t.keys(&t.op, &"x".repeat(1025))), "pane.keys_too_long");
+    assert_eq!(eid(t.keys(&t.op, "a\u{7}b")), "flotte.bad_text");
+    assert_eq!(eid(t.keys(&t.op, "a\nb")), "flotte.bad_text");
+    ok(t.keys(&t.op, &"x".repeat(1024)));
+    assert_eq!(eid(t.keys(&t.op, "second")), "flotte.input_pending");
+    // the operation checks the length itself when called directly
+    assert_eq!(
+        eid(t.k.call(
+            &t.op,
+            "sendKeys",
+            json!({ "session": t.session, "keys": "y".repeat(1025) }),
+            Via::Request
+        )),
+        "flotte.bad_text"
+    );
+}
+
+#[test]
+fn direct_only() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    for (op, p) in [
+        ("sendKeys", json!({ "session": t.session, "keys": "x" })),
+        ("showPane", json!({ "session": t.session })),
+    ] {
+        assert_eq!(
+            eid(t.k.call(&t.op, op, p, Via::Call)),
+            "operation.direct_only"
+        );
+    }
+    assert_eq!(
+        eid(t.k.call(&t.op, "guard", json!({}), Via::Request)),
+        "module.hook_only"
+    );
+}
+
+#[test]
+fn pane_changed_is_reported_as_failed() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let job = s(&ok(t.keys(&t.op, "x")), "job");
+    let claimed =
+        ok(t.k.call(&t.drone, "claimJob", json!({ "job": job }), Via::Request));
+    assert_eq!(
+        claimed["paneRef"],
+        json!(REF1),
+        "the job carries the pane of the call"
+    );
+    // the drone finds another pane and types nothing
+    ok(t.k.call(&t.drone, "reportJob", json!({ "job": job, "outcome": "failed", "error": "pane_changed", "state": "running", "paneRef": REF2 }), Via::Request));
+    assert_eq!(t.job_attr(&job, "state"), json!("failed"));
+    assert_eq!(t.job_attr(&job, "error"), json!("pane_changed"));
+}
+
+#[test]
+fn keys_expire_and_are_claimed_once() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let job = s(&ok(t.keys(&t.op, "late")), "job");
+    t.k.advance(30_001);
+    assert_eq!(
+        eid(t
+            .k
+            .call(&t.drone, "claimJob", json!({ "job": job }), Via::Request)),
+        "flotte.job_expired"
+    );
+    ok(t.k.schedule());
+    assert_eq!(t.job_attr(&job, "state"), json!("expired"));
+    assert_eq!(
+        eid(t
+            .k
+            .call(&t.drone, "claimJob", json!({ "job": job }), Via::Request)),
+        "flotte.job_expired"
+    );
+    // an expired input does not block the next one
+    let job2 = s(&ok(t.keys(&t.op, "now")), "job");
+    ok(t.k.call(&t.drone, "claimJob", json!({ "job": job2 }), Via::Request));
+    assert_eq!(
+        eid(t
+            .k
+            .call(&t.drone, "claimJob", json!({ "job": job2 }), Via::Request)),
+        "flotte.job_taken",
+        "a second drone with the same account"
+    );
+}
+
+#[test]
+fn unknown_outcome_and_late_reports() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let job = s(&ok(t.keys(&t.op, "x")), "job");
+    assert_eq!(
+        eid(t.k.call(
+            &t.drone,
+            "reportJob",
+            json!({ "job": job, "outcome": "done" }),
+            Via::Request
+        )),
+        "flotte.job_not_claimed"
+    );
+    ok(t.k.call(&t.drone, "claimJob", json!({ "job": job }), Via::Request));
+    t.k.advance(2 * 60_000 + 1);
+    ok(t.k.schedule());
+    assert_eq!(t.job_attr(&job, "state"), json!("unknown"), "not failed");
+    // a late report within 10 minutes is taken
+    let job2 = {
+        t.k.advance(31_000);
+        s(&ok(t.keys(&t.op, "y")), "job")
+    };
+    ok(t.k.call(&t.drone, "claimJob", json!({ "job": job2 }), Via::Request));
+    ok(t.k.call(
+        &t.drone,
+        "reportJob",
+        json!({ "job": job2, "outcome": "done" }),
+        Via::Request,
+    ));
+    assert_eq!(
+        eid(t.k.call(
+            &t.drone,
+            "reportJob",
+            json!({ "job": job2, "outcome": "done" }),
+            Via::Request
+        )),
+        "flotte.job_closed"
+    );
+    // the first one: a report 11 minutes after the claim changes nothing
+    t.k.advance(9 * 60_000);
+    let v = t.version(&job);
+    assert_eq!(
+        eid(t.k.call(
+            &t.drone,
+            "reportJob",
+            json!({ "job": job, "outcome": "done" }),
+            Via::Request
+        )),
+        "flotte.job_closed"
+    );
+    assert_eq!(t.version(&job), v);
+    assert_eq!(t.job_attr(&job, "state"), json!("unknown"));
+}
+
+#[test]
+fn drone_of_another_fleet_and_bad_snapshots() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let r = ok(t.k.call(
+        &t.admin,
+        "createFleet",
+        json!({ "name": "beta" }),
+        Via::Request,
+    ));
+    let other = t.k.drone_account("drone-beta");
+    ok(t.k.call(
+        &t.admin,
+        "bindDrone",
+        json!({ "fleet": s(&r, "fleet"), "drone": other }),
+        Via::Request,
+    ));
+    let job = s(&ok(t.keys(&t.op, "x")), "job");
+    assert_eq!(
+        eid(t
+            .k
+            .call(&other, "claimJob", json!({ "job": job }), Via::Request)),
+        "rights.denied"
+    );
+    assert_eq!(
+        eid(t.k.call(
+            &other,
+            "reportJob",
+            json!({ "job": job, "outcome": "done" }),
+            Via::Request
+        )),
+        "rights.denied"
+    );
+    assert_eq!(
+        eid(t.k.call(
+            &other,
+            "reportState",
+            json!({ "session": t.session, "state": "exited", "paneRef": REF1 }),
+            Via::Request
+        )),
+        "rights.denied"
+    );
+    // every refused vector is refused by reportState too, and nothing is written
+    let v = t.version(&t.session);
+    for (name, shot, refused, _) in screen::tests_vectors() {
+        let r = t.k.call(&t.drone, "reportState", json!({ "session": t.session, "state": "trust_prompt", "paneRef": REF1, "screen": shot }), Via::Request);
+        match refused {
+            Some(_) => assert_eq!(eid(r), "flotte.bad_report", "{name}"),
+            None => {
+                ok(r);
+                // back to running for the next vector
+                t.k.advance(1_000);
+                ok(t.k.call(
+                    &t.drone,
+                    "reportState",
+                    json!({ "session": t.session, "state": "running", "paneRef": REF1 }),
+                    Via::Request,
+                ));
+            }
+        }
+    }
+    assert!(t.version(&t.session) > v);
+}
+
+#[test]
+fn write_rate() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let v0 = t.version(&t.session);
+    // a quiet day writes nothing
+    for _ in 0..(24 * 60) {
+        t.k.advance(60_000);
+        ok(t.k.call(
+            &t.drone,
+            "reportState",
+            json!({ "session": t.session, "state": "running", "paneRef": REF1 }),
+            Via::Request,
+        ));
+    }
+    assert_eq!(t.version(&t.session), v0);
+    // flapping every second for an hour, reported without debounce
+    let mut accepted = 0;
+    let mut budget = 0;
+    for i in 0..3600 {
+        t.k.advance(1_000);
+        let state = if i % 2 == 0 {
+            "trust_prompt"
+        } else {
+            "running"
+        };
+        match t.k.call(
+            &t.drone,
+            "reportState",
+            json!({ "session": t.session, "state": state, "paneRef": REF1 }),
+            Via::Request,
+        ) {
+            Ok(v) if v.get("unchanged").is_none() => accepted += 1,
+            Ok(_) => {}
+            Err(e) => {
+                assert_eq!(error_id(&e), "flotte.report_budget");
+                let v: Value = serde_json::from_str(&e).unwrap();
+                assert!(v["params"]["retryAfter"].as_i64().unwrap() > 0);
+                budget += 1;
+            }
+        }
+    }
+    assert!(accepted <= 200 + 7, "{accepted}");
+    assert!(budget > 0);
+    assert!(t.version(&t.session) - v0 <= 207);
+    // the counter starts at 1 on the next UTC day
+    t.k.advance(crate::time::DAY_MS);
+    ok(t.k.call(
+        &t.drone,
+        "reportState",
+        json!({ "session": t.session, "state": "exited", "paneRef": REF1 }),
+        Via::Request,
+    ));
+    assert_eq!(t.k.w.borrow().attr(&t.session, "reportCount"), json!(1));
+}
+
+#[test]
+fn attention_with_snapshot() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let (_, head) = t.k.events(&t.op, "flotte:attention", None).unwrap();
+    ok(t.k.call(&t.drone, "reportState", json!({ "session": t.session, "state": "trust_prompt", "paneRef": REF1, "screen": "Do you trust this folder? [y/N]" }), Via::Request));
+    let in_filter =
+        t.k.list(&t.op, "flotte:Session", "@flotte:attention")
+            .unwrap();
+    assert_eq!(in_filter.len(), 1);
+    let (events, _) = t.k.events(&t.op, "flotte:attention", Some(head)).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["kind"], json!("enter"));
+    let r = ok(t.k.pane_show(&t.op, &t.account));
+    assert_eq!(r["screen"], json!("Do you trust this folder? [y/N]"));
+    // a snapshot comes only with a notable change
+    assert_eq!(
+        eid(t.k.call(
+            &t.drone,
+            "reportState",
+            json!({ "session": t.session, "state": "running", "paneRef": REF1, "screen": "x" }),
+            Via::Request
+        )),
+        "flotte.bad_report"
+    );
+}
+
+#[test]
+fn drone_restart_marks_sessions_exited() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let r = ok(t.k.call(
+        &t.drone,
+        "registerDrone",
+        json!({ "fleet": t.fleet, "profiles": ["shell", "demo-agent"] }),
+        Via::Request,
+    ));
+    assert_eq!(t.state(), "exited");
+    assert_eq!(r["sessions"][0]["state"], json!("exited"));
+    // the drone then reports what really runs
+    ok(t.k.call(
+        &t.drone,
+        "reportState",
+        json!({ "session": t.session, "state": "running", "paneRef": REF2 }),
+        Via::Request,
+    ));
+    assert_eq!(t.state(), "running");
+    assert_eq!(t.k.w.borrow().attr(&t.session, "paneRef"), json!(REF2));
+}
+
+#[test]
+fn agent_account_as_starter() {
+    let t = T::new();
+    let robot = t.k.agent_account("robot");
+    t.k.assign("flotte:operator", &robot, &t.fleet_room);
+    t.start(&robot, REF1);
+    assert!(
+        t.k.w
+            .borrow()
+            .holds_at(&robot, "flotte:paneOwner", &t.agent_room())
+    );
+    ok(t.k.pane_show(&robot, &t.account));
+    ok(t.keys(&robot, "make test"));
+    assert!(
+        t.k.w
+            .borrow()
+            .audit
+            .iter()
+            .any(|l| l["action"] == "pane.keys" && l["account"] == json!(robot))
+    );
+    // a second agent of the fleet: no write there
+    let r = ok(t.k.call(
+        &t.admin,
+        "addAgent",
+        json!({ "fleet": t.fleet, "name": "second", "profile": "shell" }),
+        Via::Request,
+    ));
+    let acc2 = t.k.agent_account("second-account");
+    ok(t.k.call(
+        &t.admin,
+        "linkAccount",
+        json!({ "agent": s(&r, "agent"), "account": acc2 }),
+        Via::Request,
+    ));
+    ok(t.k.call(
+        &t.op,
+        "startSession",
+        json!({ "agent": s(&r, "agent") }),
+        Via::Request,
+    ));
+    t.drone_does("start", REF2, None);
+    assert_eq!(
+        eid(t.k.pane_keys(&robot, &acc2, &json!({ "keys": "x" }))),
+        "rights.denied"
+    );
+}
+
+#[test]
+fn stop_ends_rights_exit_keeps_them() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let friend = t.k.person("friend");
+    ok(t.k.call(
+        &t.op,
+        "sharePane",
+        json!({ "agent": t.agent, "to": friend, "mode": "write" }),
+        Via::Request,
+    ));
+    // the program ends by itself: rights stay, nothing is typed into an ended pane
+    ok(t.k.call(
+        &t.drone,
+        "reportState",
+        json!({ "session": t.session, "state": "exited", "paneRef": REF1 }),
+        Via::Request,
+    ));
+    assert!(
+        t.k.w
+            .borrow()
+            .holds_at(&friend, "flotte:paneWriter", &t.agent_room())
+    );
+    assert_eq!(eid(t.keys(&t.op, "x")), "flotte.session_not_running");
+    // stopSession ends them in the same order
+    ok(t.k.call(
+        &t.op,
+        "stopSession",
+        json!({ "agent": t.agent }),
+        Via::Request,
+    ));
+    assert!(
+        !t.k.w
+            .borrow()
+            .holds_at(&friend, "flotte:paneWriter", &t.agent_room())
+    );
+    assert!(
+        !t.k.w
+            .borrow()
+            .holds_at(&t.op, "flotte:paneOwner", &t.agent_room())
+    );
+}
+
+#[test]
+fn failed_wipe_keeps_the_slot() {
+    let t = T::new();
+    let rm = ok(t.k.call(
+        &t.admin,
+        "removeAgent",
+        json!({ "agent": t.agent }),
+        Via::Request,
+    ));
+    let job = s(&rm, "job");
+    ok(t.k.call(&t.drone, "claimJob", json!({ "job": job }), Via::Request));
+    ok(t.k.call(
+        &t.drone,
+        "reportJob",
+        json!({ "job": job, "outcome": "failed", "error": "rejected" }),
+        Via::Request,
+    ));
+    ok(t.k.schedule());
+    assert!(
+        t.k.w.borrow().objs.contains_key(&t.agent),
+        "the agent stays while its home is not gone"
+    );
+    let r = ok(t.k.call(
+        &t.admin,
+        "addAgent",
+        json!({ "fleet": t.fleet, "name": "next", "profile": "shell" }),
+        Via::Request,
+    ));
+    assert_eq!(r["slot"], json!(1), "slot 0 is not given out again");
+    // a second removal tries the wipe again
+    let rm2 = ok(t.k.call(
+        &t.admin,
+        "removeAgent",
+        json!({ "agent": t.agent }),
+        Via::Request,
+    ));
+    assert_ne!(s(&rm2, "job"), job);
+}
+
+#[test]
+fn schedule_resets_a_start_that_never_came() {
+    let t = T::new();
+    ok(t.k.call(
+        &t.op,
+        "startSession",
+        json!({ "agent": t.agent }),
+        Via::Request,
+    ));
+    assert_eq!(t.state(), "starting");
+    let ov = ok(t.k.call(&t.op, "overview", json!({}), Via::Request));
+    assert_eq!(
+        ov["fleets"][0]["agents"][0]["session"]["droneSilent"],
+        json!(false)
+    );
+    t.k.advance(31_000);
+    let ov = ok(t.k.call(&t.op, "overview", json!({}), Via::Request));
+    assert_eq!(
+        ov["fleets"][0]["agents"][0]["session"]["droneSilent"],
+        json!(true),
+        "the page shows that the drone does not answer"
+    );
+    t.k.advance(5 * 60_000);
+    ok(t.k.schedule());
+    assert_eq!(t.state(), "stopped");
+}
+
+#[test]
+fn filter_events_for_the_drone() {
+    let t = T::new();
+    let (_, head) = t.k.events(&t.drone, "flotte:jobs", None).unwrap();
+    ok(t.k.call(
+        &t.op,
+        "startSession",
+        json!({ "agent": t.agent }),
+        Via::Request,
+    ));
+    let (ev, next) = t.k.events(&t.drone, "flotte:jobs", Some(head)).unwrap();
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0]["kind"], json!("enter"));
+    // another fleet's drone sees nothing of it
+    let r = ok(t.k.call(
+        &t.admin,
+        "createFleet",
+        json!({ "name": "beta" }),
+        Via::Request,
+    ));
+    let other = t.k.drone_account("drone-beta");
+    ok(t.k.call(
+        &t.admin,
+        "bindDrone",
+        json!({ "fleet": s(&r, "fleet"), "drone": other }),
+        Via::Request,
+    ));
+    assert!(
+        t.k.events(&other, "flotte:jobs", Some(head))
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    t.k.drop_events();
+    assert_eq!(
+        eid(t
+            .k
+            .events(&t.drone, "flotte:jobs", Some(next))
+            .map(|_| json!({}))),
+        "events.gone"
+    );
+    let (_, head2) = t.k.events(&t.drone, "flotte:jobs", None).unwrap();
+    assert!(t.k.events(&t.drone, "flotte:jobs", Some(head2)).is_ok());
+}
+
+#[test]
+fn retire_and_rebind() {
+    let t = T::new();
+    assert_eq!(
+        eid(t.k.call(
+            &t.admin,
+            "retireFleet",
+            json!({ "fleet": t.fleet }),
+            Via::Request
+        )),
+        "flotte.fleet_not_empty"
+    );
+    let r = ok(t.k.call(
+        &t.admin,
+        "createFleet",
+        json!({ "name": "beta" }),
+        Via::Request,
+    ));
+    let beta = s(&r, "fleet");
+    let d = t.k.drone_account("drone-beta");
+    ok(t.k.call(
+        &t.admin,
+        "bindDrone",
+        json!({ "fleet": beta, "drone": d }),
+        Via::Request,
+    ));
+    ok(t.k.call(
+        &t.admin,
+        "retireFleet",
+        json!({ "fleet": beta }),
+        Via::Request,
+    ));
+    assert_eq!(
+        eid(t.k.call(
+            &d,
+            "registerDrone",
+            json!({ "fleet": beta, "profiles": [] }),
+            Via::Request
+        )),
+        "rights.denied",
+        "the drone's profile ended with the fleet"
+    );
+    // the drone is free for another fleet
+    let r = ok(t.k.call(
+        &t.admin,
+        "createFleet",
+        json!({ "name": "gamma" }),
+        Via::Request,
+    ));
+    ok(t.k.call(
+        &t.admin,
+        "bindDrone",
+        json!({ "fleet": s(&r, "fleet"), "drone": d }),
+        Via::Request,
+    ));
+}

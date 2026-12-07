@@ -1,0 +1,30 @@
+{
+  "about": "Screen snapshots against the grammar of the flotte module. Each entry of check is either valid (no refused) or refused with the given reason; clean, where given, is what cleaning a raw capture must produce. Both the operations that store a snapshot and the fleet drone run these vectors.",
+  "check": [
+    {"name": "empty", "screen": ""},
+    {"name": "plain text", "screen": "hello\nworld\n", "clean": "hello\nworld"},
+    {"name": "tab and colours", "screen": "\tok \u001b[1;31mred\u001b[0m \u001b[38:5:208mx\u001b[m"},
+    {"name": "fifty lines", "generate": {"lines": 50, "width": 10, "char": "a"}},
+    {"name": "fifty-one lines", "generate": {"lines": 51, "width": 10, "char": "a"}, "refused": "too_many_lines"},
+    {"name": "line of 1000 characters", "generate": {"lines": 1, "width": 1000, "char": "b"}},
+    {"name": "line of 1001 characters", "generate": {"lines": 1, "width": 1001, "char": "b"}, "refused": "line_too_long"},
+    {"name": "more than 64 KiB", "generate": {"lines": 50, "width": 700, "char": "é"}, "refused": "too_large"},
+    {"name": "OSC 8 link", "screen": "see \u001b]8;;https://example.org\u0007here\u001b]8;;\u0007", "refused": "escape", "clean": "see here"},
+    {"name": "OSC 52 clipboard", "screen": "x\u001b]52;c;Zm9v\u001b\\y", "refused": "escape", "clean": "xy"},
+    {"name": "title sequence", "screen": "\u001b]0;title\u0007prompt$ ", "refused": "escape", "clean": "prompt$ "},
+    {"name": "cursor movement", "screen": "a\u001b[2Jb\u001b[10;5Hc", "refused": "escape", "clean": "abc"},
+    {"name": "SGR with 32 parameter characters", "screen": "\u001b[11111111111111111111111111111111mx"},
+    {"name": "SGR with 33 parameter characters", "screen": "\u001b[111111111111111111111111111111111mx", "refused": "sgr_too_long", "clean": "x"},
+    {"name": "right-to-left override", "screen": "abc‮def", "refused": "character", "clean": "abc?def"},
+    {"name": "zero-width space", "screen": "a​b", "refused": "character", "clean": "a?b"},
+    {"name": "byte order mark", "screen": "﻿start", "refused": "character", "clean": "?start"},
+    {"name": "isolate", "screen": "x⁦y⁩z", "refused": "character", "clean": "x?y?z"},
+    {"name": "C1 control", "screen": "a\u009bb", "refused": "character", "clean": "ab"},
+    {"name": "DEL", "screen": "a\u007fb", "refused": "character", "clean": "ab"},
+    {"name": "carriage return", "screen": "a\r\nb", "refused": "character", "clean": "a\nb"},
+    {"name": "bell", "screen": "ding\u0007", "refused": "character", "clean": "ding"},
+    {"name": "lone escape", "screen": "a\u001b", "refused": "escape", "clean": "a"},
+    {"name": "script as text", "screen": "<script>alert(1)</script><img src=x onerror=alert(2)>"},
+    {"name": "trailing empty lines", "screen": "top\n\n\n   \n", "clean": "top"}
+  ]
+}

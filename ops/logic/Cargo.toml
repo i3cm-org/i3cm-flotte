@@ -1,0 +1,16 @@
+[package]
+name = "flotte-logic"
+description = "Operations and rules of the flotte module, independent of the WebAssembly host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# An in-memory stand-in for a tenant of the kernel: rooms, profiles, assignments, objects with
+# versions, filter events, and the kernel's pane routes. Used by the unit tests and the kernel
+# mock of the integration tests; never part of the component.
+sim = []
+
+[dependencies]
+serde_json = "1"
