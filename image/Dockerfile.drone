@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: Apache-2.0
+# Image of the fleet drone's control part. Build context: the repository root.
+#   docker build -f image/Dockerfile.drone --target test .   builds and runs the tests only
+#   docker build -f image/Dockerfile.drone .                 runs them and builds the image
+# The test stage runs the drone between the kernel mock (tests/mock-kernel) and a real pane host
+# with tmux; the runtime stage depends on it, so a plain build runs the tests too.
+FROM rust:1-trixie AS build
+WORKDIR /src
+COPY ops/logic ops/logic
+COPY tests/vectors tests/vectors
+COPY tests/mock-kernel tests/mock-kernel
+COPY drone drone
+RUN rustup component add clippy rustfmt
+RUN cd drone && cargo fmt --check \
+ && cargo clippy --locked --all-targets -- -D warnings \
+ && cargo test --locked --release \
+ && cargo build --locked --release \
+ && cd ../tests/mock-kernel && cargo fmt --check \
+ && cargo clippy --locked --all-targets -- -D warnings \
+ && cargo build --locked --release
+
+FROM debian:trixie-slim AS test
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends tmux python3 ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+ENV LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1
+COPY panehost /opt/i3cm-flotte/panehost
+COPY --chmod=0755 image/i3cm-flotte-panehost /usr/local/bin/i3cm-flotte-panehost
+COPY --from=build /src/drone/target/release/i3cm-flotte-drone /usr/local/bin/i3cm-flotte-drone
+COPY --from=build /src/tests/mock-kernel/target/release/flotte-mock-kernel /usr/local/bin/flotte-mock-kernel
+COPY tests/e2e /opt/i3cm-flotte-tests/e2e
+RUN useradd -m -u 10010 tester
+USER tester
+WORKDIR /home/tester
+RUN python3 -I -B -m unittest discover -v -s /opt/i3cm-flotte-tests/e2e -p 'test_*.py' \
+ && touch /tmp/tests-passed
+
+FROM debian:trixie-slim AS runtime
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=test /tmp/tests-passed /opt/i3cm-flotte/.tests-passed
+COPY --from=build /src/drone/target/release/i3cm-flotte-drone /usr/local/bin/i3cm-flotte-drone
+COPY LICENSE /opt/i3cm-flotte/LICENSE
+# The control part (uid 10001) shares only group 10030 with the pane host, for the socket in
+# /run/i3cm-flotte. No port of its own; outgoing only to the kernel and to the pane host.
+RUN groupadd -g 10030 flotteshare \
+ && useradd -M -d /nonexistent -u 10001 -g 10030 -s /usr/sbin/nologin drone
+USER 10001:10030
+ENTRYPOINT ["/usr/local/bin/i3cm-flotte-drone"]

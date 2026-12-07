@@ -1,0 +1,26 @@
+# CI of the drone's control part: every push builds image/Dockerfile.drone, whose build runs the
+# drone's unit tests and its integration tests between the kernel mock (tests/mock-kernel) and a
+# real pane host with tmux (the runtime stage depends on the test stage). Uses the shared
+# workflows of i3cm-org. Publishing and signing on tags are added before the first release,
+# together with pinning the shared workflow to a commit SHA.
+name: drone
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: i3cm-org/.github/.github/workflows/push.yml@main
+    with:
+      kind: image
+      public: false
+      tag-runner: github
+      image-name: ghcr.io/i3cm-org/i3cm-flotte-drone
+      dockerfile: image/Dockerfile.drone
+      image-context: .
+      image-on-push: true

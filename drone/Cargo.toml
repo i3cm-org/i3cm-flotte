@@ -1,0 +1,20 @@
+[package]
+name = "i3cm-flotte-drone"
+version = "0.4.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Control part of a fleet drone: carries jobs of the fleet module to the pane host and reports sessions"
+
+# Its own workspace: the module's workspace (ops/) builds for wasm32-wasip2 only.
+[workspace]
+
+[dependencies]
+flotte-logic = { path = "../ops/logic" }
+i3cm-core-client = { git = "https://github.com/i3cm-org/i3cm-base.git", rev = "2fe922f54de3d4a3a858715732aa16babc340f7d" }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

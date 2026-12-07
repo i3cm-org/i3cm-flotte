@@ -1,0 +1,285 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Integration tests: the drone's control part between the kernel mock and a real pane host.
+
+Each test starts the kernel mock (``MOCK_KERNEL``, default ``flotte-mock-kernel``), a pane host
+(``PANEHOST``, default ``i3cm-flotte-panehost``) with real tmux, and the drone (``DRONE``, default
+``i3cm-flotte-drone``), each as its own program in a temporary directory. The tests act as the
+people of the tenant through the mock's HTTP API only.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import socket
+import subprocess
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+
+MOCK = shlex.split(os.environ.get("MOCK_KERNEL", "flotte-mock-kernel"))
+PANEHOST = shlex.split(os.environ.get("PANEHOST", "i3cm-flotte-panehost"))
+DRONE = shlex.split(os.environ.get("DRONE", "i3cm-flotte-drone"))
+
+PROFILES = {
+    "shell": {"argv": ["/bin/sh", "-c", "exec cat"], "description": "echoes what is typed"},
+    "demo-agent": {
+        "argv": ["/bin/sh", "-c",
+                 'printf "Do you trust this folder? [y/N]\\n"; read -r a; '
+                 'printf "Trusted. Type a line\\n> \\n"; exec cat'],
+        "description": "asks a trust question",
+    },
+}
+
+
+def free_port() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def wait_for(fn, timeout=20.0, step=0.2):
+    end = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < end:
+        last = fn()
+        if last:
+            return last
+        time.sleep(step)
+    return last
+
+
+class Http:
+    def __init__(self, base: str):
+        self.base = base
+
+    def call(self, method: str, path: str, body=None, token: str | None = None):
+        data = None if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(self.base + path, data=data, method=method)
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        if token:
+            req.add_header("Authorization", "Bearer " + token)
+        try:
+            with urllib.request.urlopen(req, timeout=70) as r:
+                return r.status, json.loads(r.read() or b"null")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"null")
+
+
+class World(unittest.TestCase):
+    """Kernel mock, pane host and drone for one test."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="flotte-e2e-")
+        self.procs = []
+        port = free_port()
+        self.http = Http(f"http://127.0.0.1:{port}")
+        self.start(MOCK + ["--listen", f"127.0.0.1:{port}"], "mock.log")
+        self.assertTrue(wait_for(self._mock_up), "the kernel mock did not come up")
+        self.socket = os.path.join(self.tmp, "ph.sock")
+        homes = os.path.join(self.tmp, "homes")
+        os.mkdir(homes, 0o700)
+        profiles = os.path.join(self.tmp, "profiles.json")
+        with open(profiles, "w", encoding="utf-8") as fh:
+            json.dump(PROFILES, fh)
+        self.start(PANEHOST + ["--socket", self.socket, "--homes", homes, "--profiles", profiles], "panehost.log")
+        self.assertTrue(wait_for(lambda: os.path.exists(self.socket)), "the pane host did not come up")
+        # people and accounts
+        self.admin = self.account("person", "admin")
+        self.op = self.account("person", "operator")
+        self.friend = self.account("person", "friend")
+        self.drone = self.account("drone", "fleet-drone")
+        self.agent_account = self.account("agent", "agent-alpha")
+        self.ctl("assign", {"profile": "flotte:fleetAdmin", "holder": self.admin["id"], "room": "flotte"})
+        self.ctl("assign", {"profile": "test:accountReader", "holder": self.admin["id"], "room": "root"})
+        self.ctl("assign", {"profile": "test:accountReader", "holder": self.op["id"], "room": "root"})
+        r = self.ok(self.admin, "createFleet", {"name": "alpha", "maxAgents": 4})
+        self.fleet, self.fleet_room = r["fleet"], r["room"]
+        self.ok(self.admin, "bindDrone", {"fleet": self.fleet, "drone": self.drone["id"]})
+        self.ctl("assign", {"profile": "flotte:operator", "holder": self.op["id"], "room": self.fleet_room})
+
+    def tearDown(self):
+        for p in reversed(self.procs):
+            p.terminate()
+            try:
+                p.wait(5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
+    # -- helpers -------------------------------------------------------------------------------
+
+    def start(self, args, log_name, env=None):
+        log = open(os.path.join(self.tmp, log_name), "w+", encoding="utf-8")
+        p = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, env=env)
+        p.log = log
+        self.procs.append(p)
+        return p
+
+    def output(self, p) -> str:
+        p.log.seek(0)
+        return p.log.read()
+
+    def _mock_up(self) -> bool:
+        try:
+            return self.http.call("GET", "/mock/now")[0] == 200
+        except OSError:
+            return False
+
+    def ctl(self, what, body=None):
+        status, v = self.http.call("POST", "/mock/" + what, body or {})
+        self.assertEqual(status, 200, v)
+        return v
+
+    def account(self, kind, login):
+        return self.ctl("accounts", {"kind": kind, "login": login})
+
+    def call(self, who, op, params):
+        return self.http.call("POST", f"/v1/modules/flotte/ops/{op}", params, who["token"])
+
+    def ok(self, who, op, params):
+        status, v = self.call(who, op, params)
+        self.assertEqual(status, 200, f"{op}: {v}")
+        return v
+
+    def start_drone(self, token_file=None):
+        if token_file is None:
+            token_file = os.path.join(self.tmp, "token")
+            fd = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.write(fd, self.drone["token"].encode())
+            os.close(fd)
+        env = dict(os.environ, I3CM_FLOTTE_SOCKET=self.socket)
+        return self.start(DRONE + ["--server", self.http.base, "--token-file", token_file], "drone.log", env)
+
+    def fleet_state(self):
+        return self.ok(self.admin, "overview", {})
+
+    def session_of(self, view, name):
+        for f in view["fleets"]:
+            for a in f.get("agents", []):
+                if a.get("name") == name:
+                    return a
+        return None
+
+    def add_agent(self, name, profile):
+        r = self.ok(self.admin, "addAgent", {"fleet": self.fleet, "name": name, "profile": profile})
+        self.ok(self.admin, "linkAccount", {"agent": r["agent"], "account": self.agent_account["id"]})
+        return r
+
+    def session_state(self, who, session):
+        status, v = self.http.call("GET", f"/v1/objects/{session}", token=who["token"])
+        self.assertEqual(status, 200, v)
+        return v["parts"][0]["attributes"]
+
+    def wait_state(self, who, session, want, timeout=30.0):
+        got = wait_for(lambda: self.session_state(who, session).get("state") == want, timeout)
+        if not got:
+            self.fail(f"session never reached {want}: {self.session_state(who, session)}\n"
+                      f"drone: {self.output(self.procs[-1])}")
+
+
+class DroneTests(World):
+
+    def test_drone_registers_and_reports_profiles(self):
+        self.start_drone()
+        fleet = lambda: self.http.call("GET", f"/v1/objects/{self.fleet}", token=self.admin["token"])[1]
+        self.assertTrue(wait_for(lambda: fleet()["parts"][0]["attributes"].get("state") == "running"),
+                        self.output(self.procs[-1]))
+        attrs = fleet()["parts"][0]["attributes"]
+        self.assertEqual(sorted(attrs["profiles"]), ["demo-agent", "shell"])
+
+    def test_start_show_type_stop(self):
+        r = self.add_agent("alpha", "shell")
+        session = r["session"]
+        self.start_drone()
+        self.ok(self.op, "startSession", {"agent": r["agent"]})
+        self.wait_state(self.op, session, "running")
+        # the operator who started holds the pane: show and type through the kernel's routes
+        acct = self.agent_account["id"]
+        status, v = self.http.call("GET", f"/v1/agents/{acct}/pane", token=self.op["token"])
+        self.assertEqual(status, 200, v)
+        status, v = self.http.call("POST", f"/v1/agents/{acct}/pane/keys", {"keys": "hello-fleet", "enter": True},
+                                   token=self.op["token"])
+        self.assertEqual(status, 200, v)
+        job = v["job"]
+
+        def typed():
+            s, j = self.http.call("GET", f"/v1/objects/{job}", token=self.op["token"])
+            return s == 200 and j["parts"][0]["attributes"]["state"] == "done"
+        self.assertTrue(wait_for(typed), self.output(self.procs[-1]))
+
+        # a fresh snapshot shows what was typed
+        def shown():
+            self.ctl("advance", {"ms": 11_000})
+            s, v = self.http.call("GET", f"/v1/agents/{acct}/pane", token=self.op["token"])
+            return s == 200 and "hello-fleet" in (v.get("screen") or "")
+        self.assertTrue(wait_for(shown, step=1.0), self.output(self.procs[-1]))
+        # the friend without a pane profile gets nothing
+        status, v = self.http.call("GET", f"/v1/agents/{acct}/pane", token=self.friend["token"])
+        self.assertEqual((status, v["error_id"]), (404, "pane.no_provider"))
+        # too long an input is refused by the route
+        status, v = self.http.call("POST", f"/v1/agents/{acct}/pane/keys", {"keys": "x" * 1025},
+                                   token=self.op["token"])
+        self.assertEqual((status, v["error_id"]), (400, "pane.keys_too_long"))
+        self.ok(self.op, "stopSession", {"agent": r["agent"]})
+        self.wait_state(self.op, session, "stopped")
+
+    def test_trust_prompt_is_reported_with_a_snapshot(self):
+        r = self.add_agent("beta", "demo-agent")
+        session = r["session"]
+        self.start_drone()
+        self.ok(self.op, "startSession", {"agent": r["agent"]})
+        self.wait_state(self.op, session, "trust_prompt")
+        status, v = self.http.call("GET", f"/v1/agents/{self.agent_account['id']}/pane", token=self.op["token"])
+        self.assertEqual(status, 200, v)
+        self.assertIn("trust", v.get("screen") or "")
+        # answering moves it on
+        self.http.call("POST", f"/v1/agents/{self.agent_account['id']}/pane/keys", {"keys": "y", "enter": True},
+                       token=self.op["token"])
+        self.wait_state(self.op, session, "running")
+
+    def test_drone_survives_events_gone(self):
+        r = self.add_agent("gamma", "shell")
+        session = r["session"]
+        self.start_drone()
+        fleet = lambda: self.http.call("GET", f"/v1/objects/{self.fleet}", token=self.admin["token"])[1]
+        self.assertTrue(wait_for(lambda: fleet()["parts"][0]["attributes"].get("state") == "running"))
+        self.ctl("drop-events")
+        self.ok(self.op, "startSession", {"agent": r["agent"]})
+        self.wait_state(self.op, session, "running", timeout=60)
+
+    def test_removing_an_agent_wipes_its_home(self):
+        r = self.add_agent("delta", "shell")
+        self.start_drone()
+        self.ok(self.op, "startSession", {"agent": r["agent"]})
+        self.wait_state(self.op, r["session"], "running")
+        home = os.path.join(self.tmp, "homes", "delta")
+        self.assertTrue(os.path.isdir(home))
+        self.ok(self.admin, "removeAgent", {"agent": r["agent"]})
+        self.assertTrue(wait_for(lambda: not os.path.exists(home)), self.output(self.procs[-1]))
+
+    def test_without_an_accepted_token_the_drone_ends_with_4(self):
+        bad = os.path.join(self.tmp, "bad-token")
+        fd = os.open(bad, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.write(fd, b"not-a-token")
+        os.close(fd)
+        p = self.start_drone(bad)
+        self.assertEqual(p.wait(60), 4, self.output(p))
+
+    def test_a_token_file_open_to_others_is_refused(self):
+        loose = os.path.join(self.tmp, "loose-token")
+        with open(loose, "w", encoding="utf-8") as fh:
+            fh.write(self.drone["token"])
+        os.chmod(loose, 0o644)
+        p = self.start_drone(loose)
+        self.assertEqual(p.wait(60), 4, self.output(p))
+
+
+if __name__ == "__main__":
+    unittest.main()
