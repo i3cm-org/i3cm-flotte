@@ -1,0 +1,14 @@
+[package]
+name = "flotte-mock-kernel"
+version = "0.4.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "A stand-in for the kernel's HTTP API as the fleet module and its drone use it, for integration tests"
+
+# Its own workspace: the module's workspace (ops/) builds for wasm32-wasip2 only.
+[workspace]
+
+[dependencies]
+flotte-logic = { path = "../../ops/logic", features = ["sim"] }
+serde_json = "1"

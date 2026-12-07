@@ -1,0 +1,479 @@
+//! A kernel mock for the integration tests of the fleet module.
+//!
+//! Models kernel 0.12 pane routes as specified on 2026-12-05. It is test code: it runs in CI and
+//! in test images only, never in front of real users, and it has no real authentication (a token
+//! names an account).
+//!
+//! What it serves:
+//! - `POST /v1/modules/flotte/ops/{op}`: the module's operations (data sources included), with
+//!   `Idempotency-Key` replay, run through the module's own logic on an in-memory tenant.
+//! - `GET /v1/filters/{ns:name}/events?after=&wait=`: filter events with long-poll; an old cursor
+//!   gets `410 events.gone`; without `after` only the head.
+//! - `GET /v1/agents/{account}/pane` and `POST /v1/agents/{account}/pane/keys`: the pane routes,
+//!   with the rights check of the table below, the limit of 1,024 characters and the error ids
+//!   `pane.no_provider`, `pane.keys_too_long`, `pane.bad_request`, `rights.denied`.
+//! - `GET /v1/drones/me`, `GET /v1/objects/{id}`, `GET /v1/types/{t}/objects?where=`,
+//!   `PATCH /v1/objects/{id}` (a direct write, refused for the module's types).
+//! - `GET /v1/ui/pages`: the module's pages as the kernel would list them for the caller.
+//! - `/mock/...`: test control (accounts, assignments, clock, schedule, audit, events).
+//!
+//! Rights of the pane routes (caller's profiles on the session's room or above):
+//!
+//! | route | needs | otherwise |
+//! |---|---|---|
+//! | show | `read` on the session (a pane profile) | `404 pane.no_provider` |
+//! | keys | `read` on the session | `404 pane.no_provider` |
+//! | keys | `write` on the session (`paneWriter`, `paneOwner`) | `404 rights.denied` |
+//! | keys | at most 1,024 characters | `400 pane.keys_too_long` |
+//!
+//! The clock runs with real time; `POST /mock/advance` moves it forward on top. The minutely
+//! schedule runs on its own every 60 s of mock time, and on `POST /mock/schedule`.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use flotte_logic::sim::{Kernel, Via};
+use serde_json::{Value, json};
+
+const MAX_BODY: usize = 1 << 20;
+const MAX_WAIT_S: u64 = 60;
+
+struct State {
+    k: Kernel,
+    /// token → account
+    tokens: BTreeMap<String, String>,
+    /// (account, key) → (status, body)
+    replay: BTreeMap<(String, String), (u16, Value)>,
+    /// mock time at the start, real time at the start, extra offset
+    start_clock: i64,
+    started: Instant,
+    offset: i64,
+    last_tick: i64,
+}
+
+impl State {
+    fn sync_clock(&mut self) {
+        let want = self.start_clock + self.started.elapsed().as_millis() as i64 + self.offset;
+        let now = self.k.now();
+        if want > now {
+            self.k.advance(want - now);
+        }
+        if self.k.now() - self.last_tick >= 60_000 {
+            self.last_tick = self.k.now();
+            let _ = self.k.schedule();
+        }
+    }
+}
+
+type Shared = Arc<Mutex<State>>;
+
+struct Request {
+    method: String,
+    path: String,
+    query: BTreeMap<String, String>,
+    headers: BTreeMap<String, String>,
+    body: Value,
+}
+
+struct Response {
+    status: u16,
+    body: Value,
+    replay: bool,
+}
+
+fn ok(body: Value) -> Response {
+    Response {
+        status: 200,
+        body,
+        replay: false,
+    }
+}
+
+fn fail(e: &str) -> Response {
+    let v: Value = serde_json::from_str(e)
+        .unwrap_or_else(|_| json!({ "error_id": "server.error", "description": e }));
+    let status = v.get("status").and_then(Value::as_u64).unwrap_or(400) as u16;
+    Response {
+        status,
+        body: v,
+        replay: false,
+    }
+}
+
+fn refuse(status: u16, id: &str, description: &str) -> Response {
+    Response {
+        status,
+        body: json!({ "error_id": id, "description": description, "status": status }),
+        replay: false,
+    }
+}
+
+fn decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match (
+            b[i],
+            b.get(i + 1).and_then(|c| hex(*c)),
+            b.get(i + 2).and_then(|c| hex(*c)),
+        ) {
+            (b'+', _, _) => out.push(b' '),
+            (b'%', Some(h), Some(l)) => {
+                out.push(h * 16 + l);
+                i += 2;
+            }
+            (c, _, _) => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn read_request(stream: &mut TcpStream) -> Option<Request> {
+    let mut r = BufReader::new(stream.try_clone().ok()?);
+    let mut line = String::new();
+    r.read_line(&mut line).ok()?;
+    let mut parts = line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let target = parts.next()?.to_string();
+    let mut headers = BTreeMap::new();
+    loop {
+        let mut h = String::new();
+        r.read_line(&mut h).ok()?;
+        let h = h.trim_end();
+        if h.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    let len: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if len > MAX_BODY {
+        return None;
+    }
+    let mut buf = vec![0; len];
+    r.read_exact(&mut buf).ok()?;
+    let body = if buf.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&buf).unwrap_or(Value::Null)
+    };
+    let (path, q) = target.split_once('?').unwrap_or((&target, ""));
+    let query = q.split('&').filter(|p| !p.is_empty()).map(|p| {
+        let (k, v) = p.split_once('=').unwrap_or((p, ""));
+        (decode(k), decode(v))
+    });
+    Some(Request {
+        method,
+        path: decode(path),
+        query: query.collect(),
+        headers,
+        body,
+    })
+}
+
+fn write_response(stream: &mut TcpStream, r: &Response) {
+    let text = r.body.to_string();
+    let reason = match r.status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        409 => "Conflict",
+        410 => "Gone",
+        _ => "Status",
+    };
+    let replay = if r.replay {
+        "Idempotent-Replay: true\r\n"
+    } else {
+        ""
+    };
+    let head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
+        r.status,
+        reason,
+        text.len(),
+        replay
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(text.as_bytes());
+    let _ = stream.flush();
+}
+
+fn caller(s: &State, req: &Request) -> Option<String> {
+    let token = req
+        .headers
+        .get("authorization")?
+        .strip_prefix("Bearer ")?
+        .trim();
+    s.tokens.get(token).cloned()
+}
+
+fn split(path: &str) -> Vec<&str> {
+    path.trim_matches('/').split('/').collect()
+}
+
+/// Pages as `GET /v1/ui/pages` lists them: a page shows when the caller holds one of the profiles
+/// it requires, anywhere.
+fn pages(s: &State, who: &str) -> Value {
+    let w = s.k.w.borrow();
+    let held: Vec<String> = w.assignments(who).into_iter().map(|(_, p, _)| p).collect();
+    let mut out = Vec::new();
+    let main = [
+        "flotte:viewer",
+        "flotte:operator",
+        "flotte:fleetAdmin",
+        "flotte:paneViewer",
+        "flotte:paneWriter",
+        "flotte:paneOwner",
+    ];
+    if held.iter().any(|p| main.contains(&p.as_str())) {
+        out.push(json!({ "module": "flotte", "name": "main", "level": "work", "titleKey": "flotte-page-main", "href": "#p=flotte/main" }));
+    }
+    if held.iter().any(|p| p == "flotte:fleetAdmin") {
+        out.push(json!({ "module": "flotte", "name": "fleets", "level": "moduleadmin", "titleKey": "flotte-page-fleets", "href": "#p=flotte/fleets" }));
+    }
+    json!({ "pages": out })
+}
+
+fn control(s: &mut State, req: &Request, p: &[&str]) -> Response {
+    let b = &req.body;
+    let str_of = |k: &str| b.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    match (req.method.as_str(), p.get(1).copied().unwrap_or("")) {
+        ("POST", "accounts") => {
+            let login = str_of("login");
+            let id = match str_of("kind").as_str() {
+                "person" => s.k.person(&login),
+                "agent" => s.k.agent_account(&login),
+                "drone" => s.k.drone_account(&login),
+                _ => return refuse(400, "mock.bad_kind", "kind: person, agent or drone"),
+            };
+            let token = format!("mock-{login}-{id}");
+            s.tokens.insert(token.clone(), id.clone());
+            ok(json!({ "id": id, "token": token }))
+        }
+        ("POST", "assign") => {
+            let id =
+                s.k.assign(&str_of("profile"), &str_of("holder"), &str_of("room"));
+            ok(json!({ "id": id }))
+        }
+        ("POST", "advance") => {
+            let ms = b.get("ms").and_then(Value::as_i64).unwrap_or(0).max(0);
+            s.offset += ms;
+            s.sync_clock();
+            ok(json!({ "now": flotte_logic::time::iso(s.k.now()) }))
+        }
+        ("POST", "schedule") => match s.k.schedule() {
+            Ok(v) => ok(v),
+            Err(e) => fail(&e),
+        },
+        ("POST", "drop-events") => {
+            s.k.drop_events();
+            ok(json!({}))
+        }
+        ("POST", "revoke") => {
+            let token = str_of("token");
+            s.tokens.remove(&token);
+            ok(json!({}))
+        }
+        ("GET", "audit") => ok(json!({ "audit": s.k.w.borrow().audit.clone() })),
+        ("GET", "rooms") => {
+            let w = s.k.w.borrow();
+            ok(json!({ "root": w.root, "flotte": w.flotte, "carrier": w.carrier }))
+        }
+        ("GET", "now") => ok(json!({ "now": flotte_logic::time::iso(s.k.now()), "ms": s.k.now() })),
+        _ => refuse(404, "mock.unknown", "unknown control route"),
+    }
+}
+
+/// Everything but the long poll, under the lock.
+fn handle(s: &mut State, req: &Request) -> Response {
+    s.sync_clock();
+    let p = split(&req.path);
+    if p.first() == Some(&"mock") {
+        return control(s, req, &p);
+    }
+    let Some(who) = caller(s, req) else {
+        return refuse(401, "auth.invalid_token", "no or unknown bearer token");
+    };
+    match (req.method.as_str(), p.as_slice()) {
+        ("POST", ["v1", "modules", "flotte", "ops", op]) => {
+            let key = req.headers.get("idempotency-key").cloned();
+            if let Some(k) = &key {
+                if let Some((status, body)) = s.replay.get(&(who.clone(), k.clone())) {
+                    return Response {
+                        status: *status,
+                        body: body.clone(),
+                        replay: true,
+                    };
+                }
+            }
+            let params = if req.body.is_null() {
+                json!({})
+            } else {
+                req.body.clone()
+            };
+            let r = match s.k.call(&who, op, params, Via::Request) {
+                Ok(v) => ok(v),
+                Err(e) => fail(&e),
+            };
+            if let Some(k) = key {
+                s.replay.insert((who, k), (r.status, r.body.clone()));
+            }
+            r
+        }
+        ("POST", ["v1", "modules", _, "ops", _]) => {
+            refuse(404, "module.unknown", "only the fleet module is mocked")
+        }
+        ("GET", ["v1", "agents", account, "pane"]) => match s.k.pane_show(&who, account) {
+            Ok(v) => ok(v),
+            Err(e) => fail(&e),
+        },
+        ("POST", ["v1", "agents", account, "pane", "keys"]) => {
+            if !req.body.is_object() {
+                return refuse(400, "pane.bad_request", "JSON object expected");
+            }
+            match s.k.pane_keys(&who, account, &req.body) {
+                Ok(v) => ok(v),
+                Err(e) => fail(&e),
+            }
+        }
+        ("GET", ["v1", "drones", "me"]) => {
+            if !s.k.w.borrow().is(&who, "base:DroneAccount") {
+                return refuse(404, "rights.denied", "not a drone account");
+            }
+            let login = s.k.w.borrow().attr(&who, "login");
+            ok(json!({ "account": who, "login": login }))
+        }
+        ("GET", ["v1", "objects", id]) => match s.k.get(&who, id) {
+            Ok(v) => ok(v),
+            Err(e) => fail(&e),
+        },
+        ("PATCH", ["v1", "objects", id]) => {
+            let Some((t, attrs)) = req
+                .body
+                .get("types")
+                .and_then(Value::as_object)
+                .and_then(|m| m.iter().next())
+            else {
+                return refuse(
+                    400,
+                    "object.bad_request",
+                    "{\"types\": {type: attributes}} expected",
+                );
+            };
+            match s.k.patch(&who, id, t, attrs.clone()) {
+                Ok(v) => ok(v),
+                Err(e) => fail(&e),
+            }
+        }
+        ("GET", ["v1", "types", t, "objects"]) => {
+            let where_ = req.query.get("where").cloned().unwrap_or_default();
+            match s.k.list(&who, t, &where_) {
+                Ok(v) => ok(json!({ "objects": v })),
+                Err(e) => fail(&e),
+            }
+        }
+        ("GET", ["v1", "ui", "pages"]) => ok(pages(s, &who)),
+        _ => refuse(404, "route.unknown", "no such route in the mock"),
+    }
+}
+
+/// `GET /v1/filters/{name}/events`: long poll without holding the lock.
+fn events(shared: &Shared, req: &Request, name: &str) -> Response {
+    let after = match req.query.get("after") {
+        None => None,
+        Some(a) => match a.parse::<u64>() {
+            Ok(n) => Some(n),
+            Err(_) => return refuse(400, "events.bad_cursor", "after: a number expected"),
+        },
+    };
+    let wait = req
+        .query
+        .get("wait")
+        .and_then(|w| w.parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(MAX_WAIT_S);
+    let until = Instant::now() + Duration::from_secs(wait);
+    loop {
+        let r = {
+            let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
+            s.sync_clock();
+            let Some(who) = caller(&s, req) else {
+                return refuse(401, "auth.invalid_token", "no or unknown bearer token");
+            };
+            s.k.events(&who, name, after)
+        };
+        match r {
+            Err(e) => return fail(&e),
+            Ok((list, next)) => {
+                if !list.is_empty() || after.is_none() || Instant::now() >= until {
+                    return ok(json!({ "events": list, "next": next }));
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn serve(shared: Shared, mut stream: TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let Some(req) = read_request(&mut stream) else {
+        write_response(
+            &mut stream,
+            &refuse(400, "request.bad", "malformed request"),
+        );
+        return;
+    };
+    let p = split(&req.path);
+    let r = match (req.method.as_str(), p.as_slice()) {
+        ("GET", ["v1", "filters", name, "events"]) => events(&shared, &req, name),
+        _ => handle(&mut shared.lock().unwrap_or_else(|e| e.into_inner()), &req),
+    };
+    write_response(&mut stream, &r);
+}
+
+fn main() {
+    let mut listen = "127.0.0.1:8640".to_string();
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--listen" => listen = args.next().unwrap_or_else(|| usage()),
+            _ => usage(),
+        }
+    }
+    let k = Kernel::new();
+    let start_clock = k.now();
+    let shared: Shared = Arc::new(Mutex::new(State {
+        k,
+        tokens: BTreeMap::new(),
+        replay: BTreeMap::new(),
+        start_clock,
+        started: Instant::now(),
+        offset: 0,
+        last_tick: start_clock,
+    }));
+    let listener = TcpListener::bind(&listen).unwrap_or_else(|e| {
+        eprintln!("cannot listen on {listen}: {e}");
+        std::process::exit(1)
+    });
+    eprintln!("flotte mock kernel listening on {listen}");
+    for stream in listener.incoming().flatten() {
+        let shared = shared.clone();
+        std::thread::spawn(move || serve(shared, stream));
+    }
+}
+
+fn usage() -> ! {
+    eprintln!("usage: flotte-mock-kernel [--listen ADDR:PORT]");
+    std::process::exit(2)
+}
