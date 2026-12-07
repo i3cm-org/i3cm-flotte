@@ -3,11 +3,11 @@
 # acceptance cases run against the in-memory tenant), the component for wasm32-wasip2, and the
 # component tests of the pages (job ui; no browser).
 #
-# The module is built against a kernel mock until kernel 0.12 provides the pane routes
+# The module is built against a kernel mock until the kernel provides the pane routes
 # (`directOnly`, `humanOnly`, the `pane` declaration). typecat checks module.ts only against such a
-# kernel, so the job `typecat` below is expected to fail until then: it runs, reports, and is
-# marked as allowed to fail. Once the kernel has the pane routes, set `typecat: true` with
-# `kernel-ref` here and drop the job.
+# kernel, so the job `typecat` below is expected to fail until then: on branches it runs, reports,
+# and is allowed to fail; on a tag it must pass. Once a kernel release has the pane routes, set
+# `typecat: true` with `kernel-ref` here and drop the job.
 name: module
 
 on:
@@ -35,7 +35,9 @@ jobs:
   ui:
     # Component tests of the pages under node --test, with the kernel's UI library.
     name: ui
-    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","rustcompile"]') || 'ubuntu-latest' }}
+    # the job `ci` gets its runner from the shared workflow; these node-only jobs take any
+    # self-hosted runner of the organisation for a private repository
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted"]') || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -53,10 +55,13 @@ jobs:
           node tests/ui/run.mjs .i3cm-kernel
 
   typecat:
-    # Expected to fail until the kernel provides the pane routes; never blocks the run.
+    # Expected to fail until the kernel provides the pane routes; it blocks only a tag. Remove
+    # continue-on-error (and this job, see above) once a kernel release passes typecat for module.ts.
     name: typecat (expected to fail until the kernel has the pane routes)
-    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","rustcompile"]') || 'ubuntu-latest' }}
-    continue-on-error: true
+    # the job `ci` gets its runner from the shared workflow; these node-only jobs take any
+    # self-hosted runner of the organisation for a private repository
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted"]') || 'ubuntu-latest' }}
+    continue-on-error: ${{ github.ref_type != 'tag' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
