@@ -6,7 +6,8 @@
 # with tmux; the runtime stage depends on it, so a plain build runs the tests too.
 FROM rust:1-trixie AS build
 WORKDIR /src
-COPY ops/logic ops/logic
+# the logic crate inherits its package settings from the module's workspace
+COPY ops ops
 COPY tests/vectors tests/vectors
 COPY tests/mock-kernel tests/mock-kernel
 COPY drone drone

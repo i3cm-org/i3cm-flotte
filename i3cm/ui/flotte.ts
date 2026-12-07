@@ -90,6 +90,15 @@ export function since(iso: string | null, now: string): string {
 
 const READS = ["overview", "jobs"];
 
+/** A link to an object; text only for what is not an object id. */
+export function link(id: string, text: string = id): HTMLElement | string {
+  try {
+    return el("a", { href: objectHref(id) }, text);
+  } catch {
+    return text;
+  }
+}
+
 abstract class FlottePage extends I3cmElement {
   protected note: HTMLElement = el("div", { class: "flotte-note", role: "status" });
   protected data: Overview | null = null;
@@ -163,7 +172,7 @@ export class FlotteMain extends FlottePage {
       if (f.agents.length === 0) tiles.append(el("p", {}, this.t("flotte-ui-no-agents")));
       body.append(
         el("section", { class: "flotte-fleet", "data-fleet": f.id },
-          el("h3", {}, el("a", { href: objectHref(f.id) }, f.name), " · ", this.state("Fleet", f.state)),
+          el("h3", {}, link(f.id, f.name), " · ", this.state("Fleet", f.state)),
           tiles),
       );
     }
@@ -202,7 +211,7 @@ export class FlotteMain extends FlottePage {
   private detail(f: FleetView, a: AgentView): HTMLElement {
     const s = a.session;
     const box = el("section", { class: "flotte-detail", "data-detail": a.id },
-      el("h3", {}, el("a", { href: objectHref(a.id) }, a.name), ` · ${f.name} · ${this.t("flotte-ui-slot")} ${a.slot} · ${a.profile}`));
+      el("h3", {}, link(a.id, a.name), ` · ${f.name} · ${this.t("flotte-ui-slot")} ${a.slot} · ${a.profile}`));
     if (!s) return box;
     const st = s.state;
     if (a.canStart) {
@@ -306,7 +315,7 @@ export class FlotteMain extends FlottePage {
       el("option", { value: "write" }, this.t("flotte-ui-mode-write"))) as HTMLSelectElement;
     const list = el("ul", {});
     for (const h of a.session?.holders ?? []) {
-      list.append(el("li", {}, el("a", { href: objectHref(h.account) }, h.account), ` (${h.mode}) `,
+      list.append(el("li", {}, link(h.account, h.account), ` (${h.mode}) `,
         el("button", { type: "button", onclick: () => void this.act("unsharePane", { agent: a.id, to: h.account }) }, this.t("flotte-ui-unshare"))));
     }
     return el("div", { class: "flotte-share" }, el("h4", {}, this.t("flotte-ui-share")), list,
@@ -356,9 +365,9 @@ export class FlotteFleets extends FlottePage {
     for (const p of f.profiles) profile.append(el("option", { value: p }, p));
     const retired = f.state === "retired";
     const box = el("section", { class: "flotte-fleet", "data-fleet": f.id },
-      el("h3", {}, el("a", { href: objectHref(f.id) }, f.name), " · ", this.state("Fleet", f.state)),
+      el("h3", {}, link(f.id, f.name), " · ", this.state("Fleet", f.state)),
       el("p", {}, `${this.t("flotte-ui-slots")}: ${f.maxAgents} · ${this.t("flotte-ui-drone")}: `,
-        f.drone ? el("a", { href: objectHref(f.drone) }, f.drone) : "–",
+        f.drone ? link(f.drone, f.drone) : "–",
         f.droneVersion ? ` · ${this.t("flotte-ui-drone-version")} ${f.droneVersion}` : "",
         f.sealKey ? ` · ${this.t("flotte-ui-seal-key")} ${f.sealKey.slice(0, 16)}…` : ""));
     if (retired) return box;
@@ -373,8 +382,8 @@ export class FlotteFleets extends FlottePage {
     const agents = el("ul", {});
     for (const a of f.agents) {
       const acct = el("input", { type: "text", "aria-label": this.t("flotte-ui-agent-account") }) as HTMLInputElement;
-      agents.append(el("li", { "data-agent": a.id }, el("a", { href: objectHref(a.id) }, a.name), ` · ${this.t("flotte-ui-slot")} ${a.slot} · ${a.profile} · ${this.state("Agent", a.state)} `,
-        a.account ? el("a", { href: objectHref(a.account) }, a.account) : el("span", {}, acct,
+      agents.append(el("li", { "data-agent": a.id }, link(a.id, a.name), ` · ${this.t("flotte-ui-slot")} ${a.slot} · ${a.profile} · ${this.state("Agent", a.state)} `,
+        a.account ? link(a.account, a.account) : el("span", {}, acct,
           el("button", { type: "button", "data-do": "link", onclick: () => void this.act("linkAccount", { agent: a.id, account: acct.value.trim() }) }, this.t("flotte-ui-link-account"))),
         a.state === "active" ? el("button", { type: "button", "data-do": "remove", onclick: () => { if (confirm(this.t("flotte-ui-remove-confirm"))) void this.act("removeAgent", { agent: a.id }); } }, this.t("flotte-ui-remove")) : ""));
     }
