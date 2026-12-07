@@ -15,6 +15,7 @@ released).
 | Decide who may start sessions and send input | [tenant-admin/README.md](tenant-admin/README.md) |
 | Call the HTTP API from a program | [developer/README.md](developer/README.md), [developer/api.md](developer/api.md) |
 | Run the module's pane host (in development) | [operator/panehost.md](operator/panehost.md), [developer/panehost-api.md](developer/panehost-api.md) |
+| Work with the module `flotte` (in development, built against a kernel mock) | [developer/module.md](developer/module.md), [tenant-admin/module.md](tenant-admin/module.md), [operator/drone.md](operator/drone.md) |
 | See where fleetd is going | [architecture.md](architecture.md#planned-flotte-as-an-i3cm-module), [decisions/0011](decisions/0011-become-an-i3cm-module-with-a-fleet-drone.md) to [0015](decisions/0015-waking-an-agent.md) |
 
 ## Quickstart

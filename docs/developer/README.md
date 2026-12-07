@@ -6,6 +6,7 @@ For programs that talk to `fleetd` 0.3.0, and for work on `fleetd` itself.
 |---|---|
 | this page | what an integration needs, the code layout |
 | [api.md](api.md) | the HTTP API of the web service and the internal pane host API, with errors and limits |
+| [module.md](module.md) | types, operations and profiles of the module `flotte` (in development) |
 | [panehost-api.md](panehost-api.md) | the protocol of the module's pane host (in development) |
 
 ## Integrating with fleetd
@@ -72,3 +73,6 @@ Tests run in the container build; see
 > sending is a step of the UI only, and programs send directly. The
 > type and operation names are not fixed yet and will be documented here when
 > they are built. The HTTP API of 0.3 is then transitional.
+>
+> The module is now in development: [module.md](module.md) documents its types and
+> operations as built against a kernel mock.

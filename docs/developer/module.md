@@ -1,0 +1,114 @@
+# The module `flotte`: types, operations, profiles
+
+> **In development, built against a kernel mock until kernel 0.12 provides the pane routes.**
+> Nothing here is released. The module's logic, the drone's control part and the pages are built
+> and tested against `tests/mock-kernel/`, a small stand-in for the kernel's HTTP API. The real
+> kernel's checks of `module.ts` (typecat), the flags `directOnly` and `humanOnly`, the pane
+> routes and their audit lines are verified only once the kernel has them. Names and formats may
+> still change.
+
+The module keeps fleets of agent sessions as kernel objects. A pane is read and typed into only
+through the kernel, with the kernel's rights and audit; the fleet's drone types only what it read
+as a job from the kernel and claimed there.
+
+| Page | Content |
+|---|---|
+| this page | types, rooms, operations, filters, schedule, errors, code layout |
+| [panehost-api.md](panehost-api.md) | the protocol between the drone and the pane host |
+| [../tenant-admin/module.md](../tenant-admin/module.md) | profiles and who may do what |
+| [../operator/drone.md](../operator/drone.md) | running a fleet drone |
+
+## Rooms and types
+
+The module has one room, `flotte`. Below it the module's account creates one room per fleet, and
+below that one room per agent. Rights act at these rooms.
+
+| Type | Lies in | Content |
+|---|---|---|
+| `flotte:Fleet` | the fleet's room | `name` (unique), `state` (`requested`, `running`, `stopped`, `retired`), `maxAgents` (1 to 64), `profiles` (as the drone reports them), `droneVersion`, `startedAt`, reference `drone` |
+| `flotte:Agent` | the fleet's room | `name` (unique in the room), `slot`, `profile`, `state` (`active`, `removing`), references `fleet` and `account` |
+| `flotte:Session` | the agent's room | `state` (`stopped`, `starting`, `running`, `trust_prompt`, `auth_prompt`, `exited`), `stateSince`, `paneRef`, `mailSince`, report counters, references `agent`, `account`, `startedBy` |
+| `flotte:Screen` | the agent's room | the last snapshot in the text `flotte:screen`; earlier ones are versions |
+| `flotte:Job` | the agent's room | `kind` (`screen`, `start`, `stop`, `keys`, `enroll`, `wipe`), `state` (`open`, `claimed`, `done`, `failed`, `expired`, `unknown`), times, `payload` and `enter` for inputs, `error` |
+
+Every object of the module is written only by the module's own account inside an operation; a
+direct write through the object API is refused (`flotte.managed`). Names of fleets and agents
+match `[a-z0-9][a-z0-9-]{0,39}`.
+
+## Operations
+
+`POST /v1/modules/flotte/ops/{op}` with a JSON body. All operations are `directOnly`: they run
+only when an account calls them itself. Those marked *person* are also `humanOnly`.
+
+| Operation | Who | Parameters | Effect |
+|---|---|---|---|
+| `createFleet` | fleet administrator, person | `name`, `maxAgents` | fleet and its room |
+| `bindDrone` | fleet administrator, person | `fleet`, `drone` | binds a drone account, assigns it the profile `drone` at the fleet's room; a new binding ends the old one |
+| `retireFleet` | fleet administrator, person | `fleet` | stops sessions, ends the drone's profile |
+| `addAgent` | fleet administrator, person | `fleet`, `name`, `profile` | agent with the lowest free slot, its session and room |
+| `linkAccount` | fleet administrator, person | `agent`, `account` | the agent account its pane is found by |
+| `removeAgent` | fleet administrator, person | `agent` | a `wipe` job; the slot is free once the drone has wiped the home |
+| `startSession`, `stopSession` | operator of the fleet | `agent` | a `start` or `stop` job; the starter holds `paneOwner` at the agent's room for the run |
+| `showPane` | reader of the session | `session` | the last snapshot with its age; asks the drone for a new one when it is older than 10 s (within a daily budget) |
+| `sendKeys` | writer of the session | `session`, `keys` (at most 1,024 characters, no control characters), `enter` | a `keys` job; the drone types it only within 30 s |
+| `sharePane`, `unsharePane` | holder of `paneOwner`, person | `agent`, `to` (a person), `mode` (`view`, `write`) | assigns or ends `paneViewer` or `paneWriter` |
+| `registerDrone` | the bound drone | `fleet`, `profiles`, `droneVersion` | the fleet runs; sessions that ran count as `exited` |
+| `claimJob`, `reportJob` | the bound drone | `job`; `outcome`, `error`, `state`, `paneRef`, `screen` | claims a job, closes it with its outcome |
+| `reportState` | the bound drone | `session`, `state`, `paneRef`, `mailSince`, `screen` | a session's state; at most 200 reports per session and UTC day, 30 s apart unless the change needs a person |
+| `overview` | data source | `fleet` (optional) | what the caller may see of fleets, agents and sessions, with the actions offered |
+| `jobs` | data source | `session`, `limit` | the last jobs of a session with their outcome |
+
+The kernel routes `GET /v1/agents/{account}/pane` and `POST /v1/agents/{account}/pane/keys`
+find the session by its agent account and call `showPane` and `sendKeys` (declared as `pane` in
+`module.ts`).
+
+**Snapshots** are plain text with SGR sequences only: at most 50 lines of 1,000 visible
+characters and 64 KiB; no other escape sequence, no control characters but newline and tab, no
+direction or zero-width marks. The module refuses anything else (`flotte.bad_report`). The test
+vectors are in `tests/vectors/screen.json`.
+
+## Filters and schedule
+
+| Filter | Objects |
+|---|---|
+| `flotte:jobs` | open jobs; the drone waits on it with a long poll |
+| `flotte:attention` | sessions waiting at a trust or sign-in prompt |
+
+A schedule runs every minute: open inputs older than 30 s expire, unclaimed jobs after 5 minutes
+and claimed ones after 2 minutes become `unknown`, a start that never came is reset, and closed
+jobs are deleted after a day (inputs after 7 days).
+
+## Errors
+
+Errors carry `error_id`, `description`, `hint`, `params`. The module's own:
+
+| `error_id` | Status | Meaning |
+|---|---|---|
+| `flotte.bad_name`, `flotte.bad_parameters`, `flotte.bad_text` | 400 | a parameter does not fit |
+| `flotte.bad_report` | 400 | a report does not fit the job, the session or the snapshot grammar (`params.reason`) |
+| `flotte.managed` | 422 | a direct write to the module's objects |
+| `flotte.bad_account`, `flotte.bad_drone`, `flotte.human_required`, `flotte.unknown_profile` | 422 | the account or profile named does not fit |
+| `flotte.name_taken`, `flotte.no_slot`, `flotte.fleet_not_empty` | 409 | name used, no free slot, agents left |
+| `flotte.not_bound`, `flotte.fleet_retired`, `flotte.fleet_not_running` | 409 | the drone is not the fleet's drone, or the fleet is retired or not running |
+| `flotte.session_running`, `flotte.session_not_running`, `flotte.input_pending`, `flotte.agent_removed` | 409 | the session or agent cannot do this now |
+| `flotte.job_taken`, `flotte.job_expired`, `flotte.job_not_claimable`, `flotte.job_not_claimed`, `flotte.job_closed` | 409 | the job cannot be claimed or reported in its state |
+| `flotte.report_budget` | 409 | too many reports; `params.retryAfter` in seconds |
+
+What the caller may not see is answered like a missing object: `404 rights.denied`.
+
+## Code layout
+
+| Path | Content |
+|---|---|
+| `i3cm/module.ts`, `i3cm/types/` | declarations and types |
+| `i3cm/i18n/` | texts (English, German) |
+| `i3cm/ui/` | pages `main` and `fleets`, component `<flotte-screen>` |
+| `ops/logic/` | the pure logic of every operation, with unit tests and an in-memory tenant (feature `sim`) |
+| `ops/component/` | the WASM component (`wasm32-wasip2`) around the logic |
+| `drone/` | the drone's control part |
+| `tests/mock-kernel/` | the kernel mock for integration tests |
+| `tests/e2e/` | drone, pane host and kernel mock together |
+| `tests/ui/` | component tests of the pages under `node --test` |
+
+Tests run in CI only: `.github/workflows/module.yml` (logic, component, UI tests),
+`drone.yml` (drone image with its integration tests), `test-image.yml` (pane host).

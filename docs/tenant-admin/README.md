@@ -7,6 +7,7 @@ rules below are fixed in the code.
 | Page | Content |
 |---|---|
 | this page | users and sign-in, profiles, who may read and write, approving input |
+| [module.md](module.md) | profiles and rights of the module `flotte` (in development) |
 
 ## Users and sign-in
 
@@ -158,3 +159,6 @@ The audit records are described in
 > so give them only credentials they may lose, and put agents that must not
 > see each other's data into different fleets
 > ([decisions/0013](../decisions/0013-one-container-image-per-fleet-one-uid-per-agent.md)).
+>
+> The module is now in development: [module.md](module.md) documents its profiles and
+> rights as built against a kernel mock.
