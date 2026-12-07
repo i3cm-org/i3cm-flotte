@@ -33,10 +33,11 @@ push without publishing it; it will be published as
 
 ## Install with compose
 
-`deploy/compose.example.yaml` runs the pane host of one fleet with
-placeholders only. Set `PANEHOST_IMAGE` in `.env` next to it; optional are
+`deploy/compose.example.yaml` runs the pane host and the drone of one fleet
+with placeholders only. Set `PANEHOST_IMAGE` in `.env` next to it; optional are
 `PANEHOST_MAX_AGENTS` (default 10), `PANEHOST_MEM` (default `2g`) and
-`PANEHOST_CPUS` (default 1.5).
+`PANEHOST_CPUS` (default 1.5). The drone's settings are on
+[drone.md](drone.md#with-compose).
 
 - The container has a read-only root file system, `no-new-privileges`, no
   capabilities and no network. `init: true` puts a small init process in

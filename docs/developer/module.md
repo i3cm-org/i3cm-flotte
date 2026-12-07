@@ -1,6 +1,6 @@
 # The module `flotte`: types, operations, profiles
 
-> **In development, built against a kernel mock until kernel 0.12 provides the pane routes.**
+> **In development, built against a kernel mock until the kernel provides the pane routes.**
 > Nothing here is released. The module's logic, the drone's control part and the pages are built
 > and tested against `tests/mock-kernel/`, a small stand-in for the kernel's HTTP API. The real
 > kernel's checks of `module.ts` (typecat), the flags `directOnly` and `humanOnly`, the pane
@@ -25,11 +25,12 @@ below that one room per agent. Rights act at these rooms.
 
 | Type | Lies in | Content |
 |---|---|---|
-| `flotte:Fleet` | the fleet's room | `name` (unique), `state` (`requested`, `running`, `stopped`, `retired`), `maxAgents` (1 to 64), `profiles` (as the drone reports them), `droneVersion`, `startedAt`, reference `drone` |
+| `flotte:Fleet` | the fleet's room | `name` (unique), `state` (`requested`, `running`, `stopped`, `retired`), `maxAgents` (1 to 64), `profiles` (as the drone reports them), `sealKey`, `droneVersion`, `startedAt`, `droneAssignment` (the assignment of `flotte:drone` made for the bound drone), reference `drone` |
 | `flotte:Agent` | the fleet's room | `name` (unique in the room), `slot`, `profile`, `state` (`active`, `removing`), references `fleet` and `account` |
-| `flotte:Session` | the agent's room | `state` (`stopped`, `starting`, `running`, `trust_prompt`, `auth_prompt`, `exited`), `stateSince`, `paneRef`, `mailSince`, report counters, references `agent`, `account`, `startedBy` |
-| `flotte:Screen` | the agent's room | the last snapshot in the text `flotte:screen`; earlier ones are versions |
-| `flotte:Job` | the agent's room | `kind` (`screen`, `start`, `stop`, `keys`, `enroll`, `wipe`), `state` (`open`, `claimed`, `done`, `failed`, `expired`, `unknown`), times, `payload` and `enter` for inputs, `error` |
+| `flotte:Session` | the agent's room | `state` (`stopped`, `starting`, `running`, `trust_prompt`, `auth_prompt`, `exited`), `stateSince`, `paneRef`, `startedAt`, `mailSince`, the report counters `reportDay`, `reportCount`, `lastReportAt`, `holders` (the pane profiles assigned for this run, `<mode>:<account>:<assignment>`), `agentName` and `accountId` (copied for holders of a pane profile, who may read neither the agent nor its account), references `agent`, `account`, `startedBy` |
+| `flotte:Screen` | the agent's room | the last snapshot in the text `flotte:screen`, `at`, `paneRef`, reference `session`; earlier snapshots are versions |
+| `flotte:Job` | the agent's room | `kind` (`screen`, `start`, `stop`, `keys`, `enroll`, `wipe`), `state` (`open`, `claimed`, `done`, `failed`, `expired`, `unknown`), `requestedAt`, `claimedAt`, `closedAt`, `paneRef`, `payload` and `enter` for inputs, `error` (`pane_changed`, `host_down`, `rejected`, `not_running`, `drone_timeout`, `stale_key`, `code_expired`), references `session` and `requestedBy` |
+| `flotte:AdminRight`, `flotte:StartRight`, `flotte:ShareRight`, `flotte:DroneRight` | — | markers: no object of them exists; `create` on one in a profile means "may call these operations here" |
 
 Every object of the module is written only by the module's own account inside an operation; a
 direct write through the object API is refused (`flotte.managed`). Names of fleets and agents
@@ -37,25 +38,27 @@ match `[a-z0-9][a-z0-9-]{0,39}`.
 
 ## Operations
 
-`POST /v1/modules/flotte/ops/{op}` with a JSON body. All operations are `directOnly`: they run
-only when an account calls them itself. Those marked *person* are also `humanOnly`.
+`POST /v1/modules/flotte/ops/{op}` with a JSON body. Every operation below except the data
+sources `overview` and `jobs` is `directOnly`: it runs only when an account calls it itself, never
+through `call`, a hook or a schedule. Those marked *person* are also `humanOnly`. The hook `guard`
+(refuses direct writes) and the schedule `tick` are run by the kernel only.
 
 | Operation | Who | Parameters | Effect |
 |---|---|---|---|
 | `createFleet` | fleet administrator, person | `name`, `maxAgents` | fleet and its room |
 | `bindDrone` | fleet administrator, person | `fleet`, `drone` | binds a drone account, assigns it the profile `drone` at the fleet's room; a new binding ends the old one |
-| `retireFleet` | fleet administrator, person | `fleet` | stops sessions, ends the drone's profile |
+| `retireFleet` | fleet administrator, person | `fleet` | refused while the fleet has agents (`flotte.fleet_not_empty`); ends the drone's profile |
 | `addAgent` | fleet administrator, person | `fleet`, `name`, `profile` | agent with the lowest free slot, its session and room |
 | `linkAccount` | fleet administrator, person | `agent`, `account` | the agent account its pane is found by |
 | `removeAgent` | fleet administrator, person | `agent` | a `wipe` job; the slot is free once the drone has wiped the home |
 | `startSession`, `stopSession` | operator of the fleet | `agent` | a `start` or `stop` job; the starter holds `paneOwner` at the agent's room for the run |
-| `showPane` | reader of the session | `session` | the last snapshot with its age; asks the drone for a new one when it is older than 10 s (within a daily budget) |
+| `showPane` | reader of the session | `session` | the last snapshot with its age; asks the drone for a new one when it is older than 10 s (within a daily budget, counted over the session's own jobs) |
 | `sendKeys` | writer of the session | `session`, `keys` (at most 1,024 characters, no control characters), `enter` | a `keys` job; the drone types it only within 30 s |
-| `sharePane`, `unsharePane` | holder of `paneOwner`, person | `agent`, `to` (a person), `mode` (`view`, `write`) | assigns or ends `paneViewer` or `paneWriter` |
+| `sharePane`, `unsharePane` | holder of `paneOwner`, person | `agent`, `to` (a person), `mode` (`read`, `write`) | assigns or ends `paneViewer` or `paneWriter` |
 | `registerDrone` | the bound drone | `fleet`, `profiles`, `droneVersion` | the fleet runs; sessions that ran count as `exited` |
-| `claimJob`, `reportJob` | the bound drone | `job`; `outcome`, `error`, `state`, `paneRef`, `screen` | claims a job, closes it with its outcome |
-| `reportState` | the bound drone | `session`, `state`, `paneRef`, `mailSince`, `screen` | a session's state; at most 200 reports per session and UTC day, 30 s apart unless the change needs a person |
-| `overview` | data source | `fleet` (optional) | what the caller may see of fleets, agents and sessions, with the actions offered |
+| `claimJob`, `reportJob` | the bound drone | `job`; `outcome`, `error`, `state`, `paneRef`, `screen` | claims a job, closes it with its outcome; for an input the drone reports the screen a second after typing |
+| `reportState` | the bound drone | `session`, `state`, `paneRef`, `mailSince` (missing: unchanged, `null`: cleared), `screen` | a session's state; at most 200 reports per session and UTC day, 30 s apart unless the change needs a person |
+| `overview` | data source | `fleet` (optional) | what the caller may see of fleets, agents and sessions, with the actions offered; without `fleet` also `shared`: sessions shared with the caller whose fleet it cannot see |
 | `jobs` | data source | `session`, `limit` | the last jobs of a session with their outcome |
 
 The kernel routes `GET /v1/agents/{account}/pane` and `POST /v1/agents/{account}/pane/keys`
@@ -74,9 +77,10 @@ vectors are in `tests/vectors/screen.json`.
 | `flotte:jobs` | open jobs; the drone waits on it with a long poll |
 | `flotte:attention` | sessions waiting at a trust or sign-in prompt |
 
-A schedule runs every minute: open inputs older than 30 s expire, unclaimed jobs after 5 minutes
-and claimed ones after 2 minutes become `unknown`, a start that never came is reset, and closed
-jobs are deleted after a day (inputs after 7 days).
+A schedule runs every minute: open inputs older than 30 s expire; other jobs still open after 5
+minutes fail with `drone_timeout`; claimed jobs become `unknown` after 2 minutes (a report is still
+taken up to 10 minutes after the claim); a start that never came is reset; closed jobs are deleted
+after a day (inputs after 7 days).
 
 ## Errors
 

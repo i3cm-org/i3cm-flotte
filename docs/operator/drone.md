@@ -1,6 +1,6 @@
 # The fleet drone (manual start)
 
-> **In development, built against a kernel mock until kernel 0.12 provides the pane routes.**
+> **In development, built against a kernel mock until the kernel provides the pane routes.**
 > Nothing here is released. The drone is tested in CI between the kernel mock
 > (`tests/mock-kernel/`) and a real pane host; against a real kernel it has not run yet.
 
@@ -40,15 +40,29 @@ i3cm-flotte-drone --server https://<kernel> --token-file /run/secrets/drone-toke
 Both containers share one tmpfs volume for the socket. In the images the drone runs as uid 10001
 and the pane host as uid 10020; they share only group 10030, and the socket has mode 0660.
 
+### With compose
+
+`deploy/compose.example.yaml` runs the pane host and the drone of one fleet. Set in `.env` next to
+it `PANEHOST_IMAGE`, `DRONE_IMAGE` and `KERNEL_URL`, and `FLOTTE_FLEET` when the drone account is
+bound to several fleets. Put the token into `secrets/drone-token`, mode 0600 and owned by uid
+10001. The drone's container has a read-only root file system, no capabilities and
+`no-new-privileges`; it mounts only the socket volume and reaches the kernel over the network.
+After exit 3 or 4 it is restarted a few times only: both need a person.
+
 ## What it does
 
-1. Checks its token with the kernel and finds its fleet.
+1. Checks its token with the kernel (`GET /v1/drones/me`) and finds its fleet: the one whose
+   reference `drone` is its account (type listing, then `POST /v1/objects/batch` with
+   references). Infrastructure errors are tried again, with pauses growing up to 30 s.
 2. Calls `registerDrone` with the pane host's profiles and its version. Sessions that ran before
-   count as `exited` until it reports them again.
-3. Waits for open jobs on the filter `flotte:jobs` (long poll, 30 s), claims each job and carries
-   it to the pane host: start, stop, input (only within 30 s of the request), snapshot, wiping an
-   agent's home. Then it reports the outcome. When its cursor is too old (`events.gone`), it reads
-   all open jobs again.
+   count as `exited` until it reports them again. Errors other than a refused token, an unbound
+   or a retired fleet are tried again.
+3. Waits for open jobs on the filter `flotte:jobs` (long poll, 30 s), reads them with
+   `POST /v1/objects/batch`, claims each job and carries it to the pane host: start, stop, input
+   (only within 30 s of the request), snapshot, wiping an agent's home. Then it reports the
+   outcome; after an input it reads the screen a second later and reports it with the job. When
+   its cursor is too old (`events.gone`), it reads all open jobs again. When the kernel has no
+   event stream to spare (`events.too_many`), it reads the open jobs every 5 s until it gets one.
 4. Reads the pane host's listing every 2 s and reports a session's state once it has held for 3 s,
    with a snapshot when the session waits for a person. The kernel limits reports per session; the
    drone keeps only the newest state while it waits.
@@ -65,8 +79,8 @@ before they are reported.
 | Code | Meaning |
 |---|---|
 | 2 | wrong arguments |
-| 3 | no fleet: the account is bound to none (or to several and `I3CM_FLOTTE_FLEET` is missing), or the fleet is retired |
-| 4 | no token accepted: missing or unreadable file, a file others can read, or a token the kernel refuses |
+| 3 | no fleet: the account is bound to none (or to several and `I3CM_FLOTTE_FLEET` is missing), the fleet is bound to another drone, or it is retired (also while running) |
+| 4 | no token accepted: missing or unreadable file, a file others can read, an account that is not a drone, or a token the kernel refuses (also while running, when reading the token file again brings no accepted token) |
 
 ## Image
 

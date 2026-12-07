@@ -165,13 +165,16 @@ hashes of the screen before and after.
 
 ## Planned: flotte as an i3cm module
 
-> **Planned, not built.** This section describes the specified design of the
-> `flotte` module of i3cm. Nothing in it exists in 0.3.0, names and details
-> may change, and no release date is promised. The one part built so far is
-> the module's pane host, in development and not released
-> ([developer/panehost-api.md](developer/panehost-api.md)): one tmux server
-> per agent, every pane call bound to the exact pane the caller saw, still
-> without a uid per agent. The decisions are recorded in
+> **In development, not released.** This section describes the specified
+> design of the `flotte` module of i3cm. Nothing in it is part of 0.3.0, names
+> and details may change, and no release date is promised. Built so far, and
+> tested against a kernel mock until the kernel provides the pane routes: the
+> module's pane host (one tmux server per agent, every pane call bound to the
+> exact pane the caller saw, still without a uid per agent;
+> [developer/panehost-api.md](developer/panehost-api.md)); the module's types, operations
+> and pages ([developer/module.md](developer/module.md)); and the fleet
+> drone's control part ([operator/drone.md](operator/drone.md)). Not built
+> yet: a uid per agent, waking through a2a, enrolment codes. The decisions are recorded in
 > [decisions/0011](decisions/0011-become-an-i3cm-module-with-a-fleet-drone.md)
 > to [0015](decisions/0015-waking-an-agent.md).
 

@@ -74,17 +74,26 @@ docker compose -f deploy/compose.yaml up -d          # after deploy/.env and dep
 | Know the threat model and residual risks | [docs/operator/security.md](docs/operator/security.md) |
 | Set up users, profiles and input approval | [docs/tenant-admin/README.md](docs/tenant-admin/README.md) |
 | Call the HTTP API | [docs/developer/README.md](docs/developer/README.md), [docs/developer/api.md](docs/developer/api.md) |
-| Run or integrate the module's pane host (in development) | [docs/operator/panehost.md](docs/operator/panehost.md), [docs/developer/panehost-api.md](docs/developer/panehost-api.md) |
+| Run or integrate the module's pane host or drone (in development) | [docs/operator/panehost.md](docs/operator/panehost.md), [docs/operator/drone.md](docs/operator/drone.md), [docs/developer/panehost-api.md](docs/developer/panehost-api.md) |
 
-## Pane host of the module (in development)
+## The module `flotte` (in development)
 
-The first part of the module is built: `i3cm-flotte-panehost` in `panehost/`
-runs one tmux server per agent, starts sessions only from fixed profiles and
-types into a pane only if the caller names the exact pane it saw. Black-box
-tests in `tests/protocol/` specify its protocol; `image/Dockerfile.test` runs
-them and builds the test image. It is not released yet, and the fleet drone
-that will use it is planned. See
-[docs/developer/panehost-api.md](docs/developer/panehost-api.md) and
+The module is built against a kernel mock until the kernel provides the pane
+routes; nothing of it is released yet.
+
+- **Pane host:** `i3cm-flotte-panehost` in `panehost/` runs one tmux server
+  per agent, starts sessions only from fixed profiles and types into a pane
+  only if the caller names the exact pane it saw. Black-box tests in
+  `tests/protocol/` specify its protocol; `image/Dockerfile.test` runs them
+  and builds the test image.
+- **Module:** types, operations, profiles and pages in `i3cm/` and `ops/`
+  ([docs/developer/module.md](docs/developer/module.md),
+  [docs/tenant-admin/module.md](docs/tenant-admin/module.md)).
+- **Fleet drone:** `i3cm-flotte-drone` in `drone/` carries jobs from the
+  kernel to the pane host and reports states
+  ([docs/operator/drone.md](docs/operator/drone.md)).
+
+See also [docs/developer/panehost-api.md](docs/developer/panehost-api.md) and
 [docs/operator/panehost.md](docs/operator/panehost.md).
 
 ## License

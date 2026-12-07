@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-# Example: the pane host of one fleet, started by hand with Compose.
-# Placeholders only; set PANEHOST_IMAGE in .env next to this file.
+# Example: one fleet (its pane host and its drone), started by hand with Compose.
+# Placeholders only; set PANEHOST_IMAGE, DRONE_IMAGE and KERNEL_URL in .env next
+# to this file (FLOTTE_FLEET too when the drone account is bound to several
+# fleets), and put the drone account's token into secrets/drone-token (mode
+# 0600, owned by uid 10001; the drone refuses a file others can read).
 #
 # The pane host listens on a Unix socket in a small tmpfs volume (mode 0660,
-# group 10030). Only the fleet's control program may mount that volume; the
-# file mode of the socket is the only access control. The pane host has no
-# network port and opens no connection itself.
+# group 10030). Only the fleet's drone mounts that volume; the file mode of the
+# socket is the only access control. The pane host has no network port and
+# opens no connection itself; the drone connects to the kernel only.
 #
 # This stage runs every agent under the pane host's own uid. Programs in the
 # sessions can therefore reach each other and the socket: run one fleet per
@@ -33,6 +36,27 @@ services:
     volumes:
       - socket:/run/i3cm-flotte
       - homes:/home/agents
+  drone:
+    image: ${DRONE_IMAGE:?image reference, e.g. ghcr.io/i3cm-org/i3cm-flotte-drone@sha256:...}
+    # Exit 3 (no fleet) and 4 (no token accepted) need a person; a few attempts are enough.
+    restart: on-failure:5
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    user: "10001:10030"
+    command: ["--server", "${KERNEL_URL:?the kernel's address, https://...}",
+              "--token-file", "/run/secrets/drone-token"]
+    environment:
+      I3CM_FLOTTE_FLEET: ${FLOTTE_FLEET:-}
+    secrets: [drone-token]
+    mem_limit: 128m
+    pids_limit: 64
+    volumes:
+      - socket:/run/i3cm-flotte
+    depends_on: [panehost]
+secrets:
+  drone-token:
+    file: ./secrets/drone-token
 volumes:
   socket:
     driver_opts:

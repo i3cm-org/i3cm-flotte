@@ -1,6 +1,6 @@
 # The module `flotte`: profiles and rights
 
-> **In development, built against a kernel mock until kernel 0.12 provides the pane routes.**
+> **In development, built against a kernel mock until the kernel provides the pane routes.**
 > Nothing here is released. The rules below are built and tested against a stand-in for the
 > kernel; they hold for a tenant only once the kernel provides the pane routes.
 
@@ -27,6 +27,19 @@ sessions, who sees a pane and types into it.
 No profile of the module lets anyone grant, delete or freeze its objects, and no one but the
 module writes them.
 
+`fleetAdmin` alone is not enough to name accounts: the module checks that the fleet administrator
+can see the account named, with the kernel's rights.
+
+- **Binding a drone** (`bindDrone`) needs the right to read the drone account
+  (`base:DroneAccount`), besides `fleetAdmin`.
+- **Linking an agent account** (`linkAccount`) needs the right to read that agent account
+  (`base:AgentAccount`).
+- **Adding an agent** (`addAgent`) needs no account; its start profile must be one the fleet's
+  drone reported, so the drone has to have started once after binding.
+
+Give fleet administrators a kernel profile that reads these accounts where they lie; without it
+both operations answer `flotte.bad_drone` or `flotte.bad_account`, which never say why.
+
 ## Who sees and types into a pane
 
 - **Seeing the state** of a session needs `viewer`, `operator` or `fleetAdmin` at the fleet.
@@ -39,7 +52,11 @@ module writes them.
   pane profile of the run ends; when the program merely exits, they stay until the next stop or
   start.
 - **Passing a pane on:** the holder of `paneOwner`, if a person, shares it with other people, to
-  view or to write, and ends the sharing again. Agent accounts cannot receive a share.
+  read or to write (mode `read` or `write`), and ends the sharing again. Agent accounts cannot
+  receive a share. Someone who holds only a pane profile sees the shared session on the page
+  "Fleets" in a list of its own, without the fleet.
+- **The pane needs a linked agent account:** the kernel's pane routes find a session by its
+  agent account. Without one the detail says so and shows no pane.
 
 Every input is kept word for word in the kernel's audit and in the job that carried it (7 days),
 and with them in the backup. Tell users never to type secrets into a pane.
