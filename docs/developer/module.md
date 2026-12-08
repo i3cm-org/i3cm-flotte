@@ -13,7 +13,7 @@ as a job from the kernel and claimed there.
 
 | Page | Content |
 |---|---|
-| this page | types, rooms, operations, filters, schedule, errors, code layout |
+| this page | types, rooms, operations, filters, schedule, pages, errors, code layout |
 | [panehost-api.md](panehost-api.md) | the protocol between the drone and the pane host |
 | [../tenant-admin/module.md](../tenant-admin/module.md) | profiles and who may do what |
 | [../operator/drone.md](../operator/drone.md) | running a fleet drone |
@@ -81,6 +81,21 @@ A schedule runs every minute: open inputs older than 30 s expire; other jobs sti
 minutes fail with `drone_timeout`; claimed jobs become `unknown` after 2 minutes (a report is still
 taken up to 10 minutes after the claim); a start that never came is reset; closed jobs are deleted
 after a day (inputs after 7 days).
+
+## Pages
+
+The module declares its pages in `i3cm/module.ts` with the kernel's `PageDef` (`@i3cm/lib`, kernel
+after 0.12.0, on `main`); the kernel lists them with `GET /v1/ui/pages`, in the order declared.
+Their bodies are `<template data-page="flotte" data-name="...">` in `i3cm/ui/flotte.html`.
+
+| Page | Level | Title (text) | `requires` |
+|---|---|---|---|
+| `main` | `work` | Fleets (`flotte-page-main`) | `profiles`: any of `viewer`, `operator`, `fleetAdmin`, `paneViewer`, `paneWriter`, `paneOwner` |
+| `fleets` | `moduleadmin` | Manage fleets (`flotte-page-fleets`) | `may`: `create` on `flotte:AdminRight` at the room `flotte` |
+
+`profiles` decides visibility only, at any room. The page `fleets` asks for the same right the
+administrative operations check, so it shows exactly to those who may use it: holders of
+`fleetAdmin` and tenant administrators. Every call a page makes is checked again by the operations.
 
 ## Errors
 

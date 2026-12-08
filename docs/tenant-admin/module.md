@@ -66,7 +66,7 @@ and with them in the backup. Tell users never to type secrets into a pane.
 | Page | Level | Shown to |
 |---|---|---|
 | Fleets (`flotte/main`) | work | holders of any profile of the module |
-| Manage fleets (`flotte/fleets`) | module administration | `fleetAdmin` |
+| Manage fleets (`flotte/fleets`) | module administration | `fleetAdmin` and tenant administrators (whoever may create and retire fleets) |
 
 Who holds `viewer` and `operator` per fleet is managed on the kernel's generic page "Profiles of
 flotte".

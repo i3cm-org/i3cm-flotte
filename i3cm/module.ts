@@ -1,4 +1,4 @@
-import type { ProfileDef, OperationDef, HookDef, CarrierDef, FilterDef, ScheduleDef } from "@i3cm/lib";
+import type { ProfileDef, OperationDef, HookDef, CarrierDef, FilterDef, ScheduleDef, PageDef } from "@i3cm/lib";
 
 /** The flotte module: fleets of agent sessions on tmux panes. A pane is read and typed into only
  * through the kernel (`showpane`, `sendkeys`), with the kernel's rights and audit; the fleet's
@@ -113,20 +113,15 @@ export const filters: Record<string, FilterDef> = {
 
 export const schedules: ScheduleDef[] = [ { op: "tick", rrule: "FREQ=MINUTELY" } ];
 
-/** Pages of the module, one per level (not yet in a kernel release). */
-interface PageDef {
-  name: string;
-  level: "work" | "self" | "useradmin" | "moduleadmin" | "tenantadmin" | "operator";
-  titleKey: string;
-  order?: number;
-  requires?: { profiles?: string[]; may?: { art: string; type: string; room: string }; tenantAdmin?: boolean };
-}
-
+/** Pages of the module, listed in the order declared here. `main` for whoever holds a profile of
+ * the module at any room (visibility only; the operations check every call). `fleets` for whoever
+ * may call the administrative operations: the same right `createFleet` and the others ask for,
+ * `create` on the marker `flotte:AdminRight` at the module's room (tenant administrators pass it). */
 export const pages: PageDef[] = [
-  { name: "main", level: "work", titleKey: "flotte-page-main", order: 0,
-    requires: { profiles: ["flotte:viewer", "flotte:operator", "flotte:fleetAdmin", "flotte:paneViewer", "flotte:paneWriter", "flotte:paneOwner"] } },
-  { name: "fleets", level: "moduleadmin", titleKey: "flotte-page-fleets", order: 0,
-    requires: { profiles: ["flotte:fleetAdmin"] } },
+  { name: "main", level: "work", title: "Fleets", titleKey: "flotte-page-main",
+    requires: { profiles: ["viewer", "operator", "fleetAdmin", "paneViewer", "paneWriter", "paneOwner"] } },
+  { name: "fleets", level: "moduleadmin", title: "Manage fleets", titleKey: "flotte-page-fleets",
+    requires: { may: { art: "create", type: "flotte:AdminRight", room: "flotte" } } },
 ];
 
 const guarded = ["flotte:Fleet", "flotte:Agent", "flotte:Session", "flotte:Screen", "flotte:Job"];

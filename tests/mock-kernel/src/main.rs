@@ -227,8 +227,9 @@ fn split(path: &str) -> Vec<&str> {
     path.trim_matches('/').split('/').collect()
 }
 
-/// Pages as `GET /v1/ui/pages` lists them: a page shows when the caller holds one of the profiles
-/// it requires, anywhere.
+/// Pages as `GET /v1/ui/pages` lists them for the module, in the kernel's form (a bare array in
+/// declaration order): `main` when the caller holds one of the module's profiles at any room,
+/// `fleets` when the caller has `create` on `flotte:AdminRight` at the module's room.
 fn pages(s: &State, who: &str) -> Value {
     let w = s.k.w.borrow();
     let held: Vec<String> = w.assignments(who).into_iter().map(|(_, p, _)| p).collect();
@@ -242,12 +243,13 @@ fn pages(s: &State, who: &str) -> Value {
         "flotte:paneOwner",
     ];
     if held.iter().any(|p| main.contains(&p.as_str())) {
-        out.push(json!({ "module": "flotte", "name": "main", "level": "work", "titleKey": "flotte-page-main", "href": "#p=flotte/main" }));
+        out.push(json!({ "module": "flotte", "moduleTitle": "flotte", "name": "main", "level": "work", "title": "Fleets", "titleKey": "flotte-page-main" }));
     }
-    if held.iter().any(|p| p == "flotte:fleetAdmin") {
-        out.push(json!({ "module": "flotte", "name": "fleets", "level": "moduleadmin", "titleKey": "flotte-page-fleets", "href": "#p=flotte/fleets" }));
+    let module_room = w.flotte.clone();
+    if w.may(who, &module_room, "create@flotte:AdminRight") {
+        out.push(json!({ "module": "flotte", "moduleTitle": "flotte", "name": "fleets", "level": "moduleadmin", "title": "Manage fleets", "titleKey": "flotte-page-fleets" }));
     }
-    json!({ "pages": out })
+    Value::Array(out)
 }
 
 fn control(s: &mut State, req: &Request, p: &[&str]) -> Response {
