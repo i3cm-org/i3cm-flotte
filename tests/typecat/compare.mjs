@@ -1,11 +1,12 @@
 // Compares the issues of `typecat check` (JSON) with the expected errors and warnings of the
 // module. Usage: node tests/typecat/compare.mjs <typecat.json> [--strict]
 //
-// Every issue is keyed "<error_id> <subject>", the subject being the operation, page, profile or
-// name the issue names (if any). An error not listed in expected-errors.txt fails, an expected
-// error that no longer occurs is reported (remove it from the list). Warnings must match
-// expected-warnings.txt exactly, but only once typecat ran without errors: an error stops the
-// build of the catalog before most warnings are given. With --strict (a tag) any error fails.
+// Every issue is keyed "<error_id> <subject>", the subject being the operation, page, profile,
+// name or type the issue names (if any). An error not listed in expected-errors.txt fails; an
+// expected error that no longer occurs is reported (remove it from the list). Warnings of this
+// module must match expected-warnings.txt exactly, but only once typecat ran without errors: an
+// error stops the build of the catalog before most warnings are given. Warnings about the
+// kernel's own modules are not compared. With --strict (a tag) any error fails.
 import fs from "node:fs";
 import path from "node:path";
 
@@ -17,7 +18,13 @@ const list = (name) =>
   fs.readFileSync(path.join(here, name), "utf8").split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#")).sort();
 const key = (i) => {
   const p = i.params ?? {};
-  return `${i.error_id} ${p.operation ?? p.page ?? p.profile ?? p.name ?? ""}`.trim();
+  return `${i.error_id} ${p.operation ?? p.page ?? p.profile ?? p.name ?? p.type ?? ""}`.trim();
+};
+// typecat also checks the kernel's own example modules: a warning naming a type or module of
+// another namespace is theirs, not this module's
+const foreign = (i) => {
+  const p = i.params ?? {};
+  return (p.module != null && p.module !== "flotte") || (typeof p.type === "string" && !p.type.startsWith("flotte:"));
 };
 
 for (const i of report.issues) console.log(`${i.severity}: ${key(i)}: ${i.description}`);
@@ -32,7 +39,7 @@ if (gone.length) console.log("::warning::expected typecat errors no longer given
 if (strict && errors.length) { console.log("::error::a release needs typecat without errors"); failed = true; }
 
 if (errors.length === 0) {
-  const warnings = report.issues.filter((i) => i.severity === "warning").map(key).sort();
+  const warnings = report.issues.filter((i) => i.severity === "warning" && !foreign(i)).map(key).sort();
   const expectedWarnings = list("expected-warnings.txt");
   if (JSON.stringify(warnings) !== JSON.stringify(expectedWarnings)) {
     console.log("::error::typecat warnings differ from tests/typecat/expected-warnings.txt");
