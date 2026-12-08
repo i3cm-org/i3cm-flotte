@@ -1,0 +1,5 @@
+# Errors typecat is expected to give for the flotte module against the kernel's main branch, one
+# per line as "<error_id> <subject>" (the operation, page, profile or name the error names). Only
+# errors caused by kernel parts the module is built ahead of belong here (the pane declaration,
+# the flags directOnly and humanOnly, the profile field assign). Any other error fails the job,
+# and a release needs none at all.

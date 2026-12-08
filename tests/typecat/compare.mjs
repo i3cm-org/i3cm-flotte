@@ -1,0 +1,45 @@
+// Compares the issues of `typecat check` (JSON) with the expected errors and warnings of the
+// module. Usage: node tests/typecat/compare.mjs <typecat.json> [--strict]
+//
+// Every issue is keyed "<error_id> <subject>", the subject being the operation, page, profile or
+// name the issue names (if any). An error not listed in expected-errors.txt fails, an expected
+// error that no longer occurs is reported (remove it from the list). Warnings must match
+// expected-warnings.txt exactly, but only once typecat ran without errors: an error stops the
+// build of the catalog before most warnings are given. With --strict (a tag) any error fails.
+import fs from "node:fs";
+import path from "node:path";
+
+const here = path.dirname(new URL(import.meta.url).pathname);
+const [file, flag] = process.argv.slice(2);
+const strict = flag === "--strict";
+const report = JSON.parse(fs.readFileSync(file, "utf8"));
+const list = (name) =>
+  fs.readFileSync(path.join(here, name), "utf8").split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#")).sort();
+const key = (i) => {
+  const p = i.params ?? {};
+  return `${i.error_id} ${p.operation ?? p.page ?? p.profile ?? p.name ?? ""}`.trim();
+};
+
+for (const i of report.issues) console.log(`${i.severity}: ${key(i)}: ${i.description}`);
+
+let failed = false;
+const errors = report.issues.filter((i) => i.severity === "error").map(key).sort();
+const expectedErrors = list("expected-errors.txt");
+const unexpected = errors.filter((e) => !expectedErrors.includes(e));
+const gone = expectedErrors.filter((e) => !errors.includes(e));
+if (unexpected.length) { console.log("::error::unexpected typecat errors:", unexpected.join("; ")); failed = true; }
+if (gone.length) console.log("::warning::expected typecat errors no longer given (remove them from tests/typecat/expected-errors.txt):", gone.join("; "));
+if (strict && errors.length) { console.log("::error::a release needs typecat without errors"); failed = true; }
+
+if (errors.length === 0) {
+  const warnings = report.issues.filter((i) => i.severity === "warning").map(key).sort();
+  const expectedWarnings = list("expected-warnings.txt");
+  if (JSON.stringify(warnings) !== JSON.stringify(expectedWarnings)) {
+    console.log("::error::typecat warnings differ from tests/typecat/expected-warnings.txt");
+    console.log("expected:", expectedWarnings, "got:", warnings);
+    failed = true;
+  }
+} else {
+  console.log("::notice::typecat stopped with expected errors; warnings are compared once it runs without errors");
+}
+process.exit(failed ? 1 : 0);

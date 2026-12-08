@@ -124,27 +124,50 @@ export const pages: PageDef[] = [
     requires: { may: { art: "create", type: "flotte:AdminRight", room: "flotte" } } },
 ];
 
-const guarded = ["flotte:Fleet", "flotte:Agent", "flotte:Session", "flotte:Screen", "flotte:Job"];
-const markers = ["flotte:AdminRight", "flotte:StartRight", "flotte:ShareRight", "flotte:DroneRight"];
-const ends: [string, string][] = [
-  ["flotte:Fleet", "drone"], ["flotte:Agent", "fleet"], ["flotte:Agent", "account"],
-  ["flotte:Session", "agent"], ["flotte:Session", "account"], ["flotte:Session", "startedBy"],
-  ["flotte:Screen", "session"], ["flotte:Job", "session"], ["flotte:Job", "requestedBy"],
-];
-
 /** Every write to the module's objects that its carrier does not make is refused (`guard`), also
  * one by a tenant administrator through the object API; no object of a marker type is ever
- * created. Placing, removing and moving run no hook. */
+ * created. Placing, removing and moving run no hook. Written out as a plain literal: typecat reads
+ * `module.ts` statically and accepts no computed values. */
 export const hooks: HookDef[] = [
-  ...guarded.flatMap((type): HookDef[] => [
-    { type, on: "create", phase: "before", op: "guard" },
-    { type, on: "update", phase: "before", op: "guard" },
-    { type, on: "delete", phase: "before", op: "guard" },
-  ]),
+  // create, update and delete of the module's objects
+  { type: "flotte:Fleet", on: "create", phase: "before", op: "guard" },
+  { type: "flotte:Fleet", on: "update", phase: "before", op: "guard" },
+  { type: "flotte:Fleet", on: "delete", phase: "before", op: "guard" },
+  { type: "flotte:Agent", on: "create", phase: "before", op: "guard" },
+  { type: "flotte:Agent", on: "update", phase: "before", op: "guard" },
+  { type: "flotte:Agent", on: "delete", phase: "before", op: "guard" },
+  { type: "flotte:Session", on: "create", phase: "before", op: "guard" },
+  { type: "flotte:Session", on: "update", phase: "before", op: "guard" },
+  { type: "flotte:Session", on: "delete", phase: "before", op: "guard" },
+  { type: "flotte:Screen", on: "create", phase: "before", op: "guard" },
+  { type: "flotte:Screen", on: "update", phase: "before", op: "guard" },
+  { type: "flotte:Screen", on: "delete", phase: "before", op: "guard" },
+  { type: "flotte:Job", on: "create", phase: "before", op: "guard" },
+  { type: "flotte:Job", on: "update", phase: "before", op: "guard" },
+  { type: "flotte:Job", on: "delete", phase: "before", op: "guard" },
   { type: "flotte:Screen", on: "text", phase: "before", op: "guard" },
-  ...markers.map((type): HookDef => ({ type, on: "create", phase: "before", op: "guard" })),
-  ...ends.flatMap(([type, end]): HookDef[] => [
-    { type, on: "link", end, phase: "before", op: "guard" },
-    { type, on: "unlink", end, phase: "before", op: "guard" },
-  ]),
+  // no object of a marker type is ever created
+  { type: "flotte:AdminRight", on: "create", phase: "before", op: "guard" },
+  { type: "flotte:StartRight", on: "create", phase: "before", op: "guard" },
+  { type: "flotte:ShareRight", on: "create", phase: "before", op: "guard" },
+  { type: "flotte:DroneRight", on: "create", phase: "before", op: "guard" },
+  // linking and unlinking every reference of the module's objects
+  { type: "flotte:Fleet", on: "link", end: "drone", phase: "before", op: "guard" },
+  { type: "flotte:Fleet", on: "unlink", end: "drone", phase: "before", op: "guard" },
+  { type: "flotte:Agent", on: "link", end: "fleet", phase: "before", op: "guard" },
+  { type: "flotte:Agent", on: "unlink", end: "fleet", phase: "before", op: "guard" },
+  { type: "flotte:Agent", on: "link", end: "account", phase: "before", op: "guard" },
+  { type: "flotte:Agent", on: "unlink", end: "account", phase: "before", op: "guard" },
+  { type: "flotte:Session", on: "link", end: "agent", phase: "before", op: "guard" },
+  { type: "flotte:Session", on: "unlink", end: "agent", phase: "before", op: "guard" },
+  { type: "flotte:Session", on: "link", end: "account", phase: "before", op: "guard" },
+  { type: "flotte:Session", on: "unlink", end: "account", phase: "before", op: "guard" },
+  { type: "flotte:Session", on: "link", end: "startedBy", phase: "before", op: "guard" },
+  { type: "flotte:Session", on: "unlink", end: "startedBy", phase: "before", op: "guard" },
+  { type: "flotte:Screen", on: "link", end: "session", phase: "before", op: "guard" },
+  { type: "flotte:Screen", on: "unlink", end: "session", phase: "before", op: "guard" },
+  { type: "flotte:Job", on: "link", end: "session", phase: "before", op: "guard" },
+  { type: "flotte:Job", on: "unlink", end: "session", phase: "before", op: "guard" },
+  { type: "flotte:Job", on: "link", end: "requestedBy", phase: "before", op: "guard" },
+  { type: "flotte:Job", on: "unlink", end: "requestedBy", phase: "before", op: "guard" },
 ];
