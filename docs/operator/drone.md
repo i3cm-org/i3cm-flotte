@@ -42,11 +42,14 @@ and the pane host as uid 10020; they share only group 10030, and the socket has 
 
 ### With compose
 
-`deploy/compose.example.yaml` runs the pane host and the drone of one fleet. Set in `.env` next to
-it `PANEHOST_IMAGE`, `DRONE_IMAGE` and `KERNEL_URL`, and `FLOTTE_FLEET` when the drone account is
-bound to several fleets. Put the token into `secrets/drone-token`, mode 0600 and owned by uid
+`deploy/compose.example.yaml` runs the pane host, its relay and the drone of one fleet. Set in
+`.env` next to it `PANEHOST_IMAGE`, `DRONE_IMAGE` and `KERNEL_URL`, for the relay `KERNEL_HOST`,
+`KERNEL_PORT` and `KERNEL_UPSTREAM` ([panehost.md](panehost.md#install-with-compose)), and
+`FLOTTE_FLEET` when the drone account is bound to several fleets. Put the token into `secrets/drone-token`, mode 0600 and owned by uid
 10001. The drone's container has a read-only root file system, no capabilities and
 `no-new-privileges`; it mounts only the socket volume and reaches the kernel over the network.
+It is not in the pane host's internal network: the pane host reaches only the relay, and through
+it only the kernel.
 After exit 3 or 4 it is restarted a few times only: both need a person.
 
 ## What it does
@@ -100,4 +103,6 @@ account (from the job it claimed; ids, no secrets). The pane host lets the agent
 with its own token before the program starts; a start takes up to 25 s for that. If the agent is
 not registered, the session runs anyway and the drone writes one line to its log (`not registered`
 with the reason); the page shows "not registered". Give the pane host `--kernel` (or
-`I3CM_FLOTTE_KERNEL`) and enrol each agent as described in [panehost.md](panehost.md).
+`I3CM_FLOTTE_KERNEL`) and enrol each agent as described in [panehost.md](panehost.md). In the
+example compose file both reach the kernel through the relay; `unreachable` there usually means a
+wrong `KERNEL_HOST`, `KERNEL_PORT` or `KERNEL_UPSTREAM`.

@@ -1,0 +1,33 @@
+# CI of deploy/compose.example.yaml on every push: builds the test image, starts the pane host, the
+# relay and a kernel stand-in with Docker Compose, and checks the pane host's network
+# (tests/compose/check.sh): the resolved configuration (one internal network, shared only with
+# the relay, which carries the kernel's host name and is pinned by digest); a request to the
+# kernel's address that arrives at the stand-in through the relay; refused or unanswered
+# connections to every other target tried (the stand-in itself, the relay's outer address, other
+# ports of the relay, addresses on the internet, the runner and the network's gateway) and no
+# name resolution outside; and an agent enrolled and its pane registered through the relay.
+name: compose
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  network:
+    name: pane host network
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Versions
+        run: docker version --format '{{.Server.Version}}' && docker compose version
+      - name: Build the test image
+        run: docker build -f image/Dockerfile.test -t i3cm-flotte-test:ci .
+      - name: Compose check
+        env:
+          PANEHOST_IMAGE: i3cm-flotte-test:ci
+        run: sh tests/compose/check.sh

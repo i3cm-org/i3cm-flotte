@@ -20,7 +20,7 @@ New records start from [the template](0000-template.md).
 | [0002](0002-input-only-after-one-time-approval-ticket.md) | Input reaches a pane only after a one-time approval ticket | accepted; superseded by 0012 when the module is built |
 | [0003](0003-browser-session-with-csrf-no-bearer-tokens.md) | Sign-in gives a browser session with CSRF, not a bearer token | accepted; superseded by 0011 when the module is built |
 | [0004](0004-sessions-only-from-fixed-profiles.md) | Sessions start only from fixed profiles | accepted |
-| [0005](0005-pane-host-in-separate-container-without-network.md) | Session programs run in a separate pane host without network | accepted; item 3 superseded by 0013 and 0014 when the module is built |
+| [0005](0005-pane-host-in-separate-container-without-network.md) | Session programs run in a separate pane host without network | accepted; item 3 superseded by 0013 and 0014 when the module is built; module example: network to the kernel only, through a relay |
 | [0006](0006-pane-host-answers-are-untrusted.md) | The web service treats every pane host answer as untrusted | accepted |
 | [0007](0007-several-pane-hosts-addressed-by-host-and-name.md) | Several pane hosts, sessions addressed by host and name | accepted |
 | [0008](0008-one-slow-pane-host-must-not-block-the-others.md) | One slow pane host must not block the others | accepted |

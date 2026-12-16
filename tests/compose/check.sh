@@ -1,0 +1,74 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# The compose check of the CI: starts deploy/compose.example.yaml with a kernel stand-in and
+# shows that the pane host reaches the kernel through the relay, enrols an agent and registers its
+# pane that way, and reaches nothing else. Needs Docker with Compose and the test image in
+# PANEHOST_IMAGE. Run from the repository root.
+set -eu
+
+ROOT=$(pwd)
+export CI_DIR="$ROOT/tests/compose"
+export KERNEL_HOST=kernel.flotte.test KERNEL_PORT=8080
+export KERNEL_URL="http://$KERNEL_HOST:$KERNEL_PORT"
+export KERNEL_UPSTREAM=kernel-mock:8080
+export ACCOUNT_ID=0000000a-0000-4000-8000-00000000000a
+export SESSION_ID=0000000b-0000-4000-8000-00000000000b
+export DRONE_IMAGE=unused PANEHOST_MAX_AGENTS=2
+mkdir -p deploy/secrets
+[ -e deploy/secrets/drone-token ] || : > deploy/secrets/drone-token
+
+dc() { docker compose -f deploy/compose.example.yaml -f tests/compose/compose.ci.yaml "$@"; }
+inph() { dc exec -T panehost /usr/bin/python3 -I - "$@" < tests/compose/in_panehost.py; }
+cleanup() {
+  status=$?
+  if [ "$status" -ne 0 ]; then dc logs --no-color || true; fi
+  dc down -v --remove-orphans || true
+  exit "$status"
+}
+trap cleanup EXIT
+
+echo "== the resolved configuration"
+docker compose -f deploy/compose.example.yaml config --format json | python3 -I tests/compose/check_config.py
+
+echo "== start the pane host, the relay and the kernel stand-in"
+dc up -d --wait --wait-timeout 120 panehost relay kernel-mock
+for i in $(seq 1 30); do
+  inph call GET /v1/health >/dev/null 2>&1 && break
+  sleep 1
+done
+
+echo "== the kernel through the relay"
+inph reach "$KERNEL_URL/health"
+
+echo "== nothing else"
+mock_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$(dc ps -q kernel-mock)" | awk '{print $1}')
+relay_ip_out=$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{if eq $k "flotte_default"}}{{$v.IPAddress}}{{end}}{{end}}' "$(dc ps -q relay)")
+gateway=$(docker network inspect -f '{{range .IPAM.Config}}{{.Gateway}} {{end}}' flotte_panehost | awk '{print $1}')
+host_ip=$(hostname -I | awk '{print $1}')
+# a listener on the runner itself, on every address
+python3 -I -m http.server 18081 --bind 0.0.0.0 >/dev/null 2>&1 &
+listener=$!
+sleep 1
+echo "kernel stand-in $mock_ip, relay outside $relay_ip_out, gateway ${gateway:-none}, runner $host_ip"
+targets="kernel-mock:8080 $mock_ip:8080 $relay_ip_out:8080 $KERNEL_HOST:22 $KERNEL_HOST:18081 1.1.1.1:443 8.8.8.8:53 140.82.112.3:443 $host_ip:18081 $host_ip:22"
+[ -n "$gateway" ] && targets="$targets $gateway:18081 $gateway:22"
+rc=0
+inph blocked $targets || rc=1
+inph noresolve github.com example.com kernel-mock drone || rc=1
+kill "$listener" 2>/dev/null || true
+[ "$rc" -eq 0 ] || { echo "the pane host reaches more than the kernel"; exit 1; }
+
+echo "== enrol an agent and register its pane through the relay"
+start='{"agent": "alpha", "slot": 0, "profile": "shell", "session": "'"$SESSION_ID"'", "account": "'"$ACCOUNT_ID"'"}'
+inph call POST /v1/sessions "$start" | tee /tmp/start1.json
+grep -q '"no_token"' /tmp/start1.json
+inph call DELETE /v1/sessions/alpha
+echo "inv-ci-code" | dc exec -T panehost i3cm-flotte-enroll --agent alpha --account "$ACCOUNT_ID"
+dc exec -T panehost test -s /home/agents/alpha/.config/i3cm/token
+inph call POST /v1/sessions "$start" | tee /tmp/start2.json
+grep -q '"registered": true' /tmp/start2.json
+seen=$(dc exec -T kernel-mock /usr/bin/python3 -I -c 'import urllib.request; print(urllib.request.urlopen("http://127.0.0.1:8080/seen").read().decode())')
+echo "the kernel stand-in saw: $seen"
+echo "$seen" | grep -q '"/v1/invitations/redeem": 1'
+echo "$seen" | grep -q '"/v1/orders": 1'
+echo "== passed"
