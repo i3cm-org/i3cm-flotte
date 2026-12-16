@@ -44,13 +44,17 @@ echo "== nothing else"
 mock_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$(dc ps -q kernel-mock)" | awk '{print $1}')
 relay_ip_out=$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{if eq $k "flotte_default"}}{{$v.IPAddress}}{{end}}{{end}}' "$(dc ps -q relay)")
 gateway=$(docker network inspect -f '{{range .IPAM.Config}}{{.Gateway}} {{end}}' flotte_panehost | awk '{print $1}')
+subnet=$(docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}' flotte_panehost | awk '{print $1}')
+# the address a gateway of the pane host's network would have, whether or not one is listed
+first=$(python3 -I -c 'import ipaddress, sys; print(next(ipaddress.ip_network(sys.argv[1]).hosts()))' "$subnet")
+outer_gateway=$(docker network inspect -f '{{range .IPAM.Config}}{{.Gateway}} {{end}}' flotte_default | awk '{print $1}')
 host_ip=$(hostname -I | awk '{print $1}')
 # a listener on the runner itself, on every address
 python3 -I -m http.server 18081 --bind 0.0.0.0 >/dev/null 2>&1 &
 listener=$!
 sleep 1
-echo "kernel stand-in $mock_ip, relay outside $relay_ip_out, gateway ${gateway:-none}, runner $host_ip"
-targets="kernel-mock:8080 $mock_ip:8080 $relay_ip_out:8080 $KERNEL_HOST:22 $KERNEL_HOST:18081 1.1.1.1:443 8.8.8.8:53 140.82.112.3:443 $host_ip:18081 $host_ip:22"
+echo "kernel stand-in $mock_ip, relay outside $relay_ip_out, network $subnet, gateway ${gateway:-none}, first address $first, outer gateway $outer_gateway, runner $host_ip"
+targets="kernel-mock:8080 $mock_ip:8080 $relay_ip_out:8080 $KERNEL_HOST:22 $KERNEL_HOST:18081 1.1.1.1:443 8.8.8.8:53 140.82.112.3:443 $host_ip:18081 $host_ip:22 $first:18081 $first:22 $outer_gateway:18081 $outer_gateway:22 172.17.0.1:18081"
 [ -n "$gateway" ] && targets="$targets $gateway:18081 $gateway:22"
 rc=0
 inph blocked $targets || rc=1
