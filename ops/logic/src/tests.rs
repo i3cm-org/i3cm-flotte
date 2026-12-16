@@ -290,11 +290,11 @@ fn declarations_match_the_code() {
         .collect();
     let derived: Vec<String> = OPERATIONS
         .iter()
-        .filter(|o| o.impersonates && !o.human_only && !o.hook_only)
+        .filter(|o| o.impersonates && !o.human_only)
         .map(|o| format!("operation.grants_without_human {}", o.name))
         .collect();
     assert_eq!(expected, derived);
-    assert_eq!(derived.len(), 8);
+    assert_eq!(derived.len(), 9);
 }
 
 // ---------------------------------------------------------------------------------------------
