@@ -858,7 +858,9 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
         let _ = sys.order(&json!([{ "op": "delete", "id": asg }]));
         return Err(e);
     }
-    // last, the old account is switched off, once the new one is bound
+    // last, the old account is switched off, once the new one is bound. The operation is one
+    // order: when switching it off or ending its tokens fails, the kernel aborts the whole order,
+    // the binding above included, so nothing is left half done and a repeated call does it all.
     if let Some(o) = old.filter(|o| o != account) {
         retire_account(sys, &o)?;
     }

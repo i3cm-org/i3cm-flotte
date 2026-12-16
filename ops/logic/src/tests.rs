@@ -2269,6 +2269,88 @@ fn link_account_keeps_the_old_account_when_the_new_one_is_refused() {
     assert_eq!(w.attr(&session, "accountId"), json!(acc));
 }
 
+/// When the earlier account cannot be switched off after the new one is bound, the whole
+/// operation fails and nothing stays changed: the earlier account is still bound, assigned and
+/// switched on, its code still open. A repeated call then does it all; it never answers
+/// `unchanged` with the earlier account left active.
+#[test]
+fn link_account_leaves_nothing_half_done_when_the_old_account_stays_on() {
+    let t = T::new();
+    let r = ok(t.k.call(
+        &t.admin,
+        "addAgent",
+        json!({ "fleet": t.fleet, "name": "made", "profile": "shell" }),
+        Via::Request,
+    ));
+    let (agent, session) = (s(&r, "agent"), s(&r, "session"));
+    let acc = s(
+        &ok(t.k.call(
+            &t.admin,
+            "createAccount",
+            json!({ "agent": agent }),
+            Via::Request,
+        )),
+        "account",
+    );
+    ok(t.k.call(
+        &t.admin,
+        "issueCode",
+        json!({ "agent": agent }),
+        Via::Request,
+    ));
+    let open_codes = |a: &str| {
+        let w = t.k.w.borrow();
+        w.codes
+            .values()
+            .filter(|c| c.account == a && !c.ended)
+            .count()
+    };
+    assert_eq!(open_codes(&acc), 1);
+    let other = t.k.agent_account("replacement");
+    let room = t.k.w.borrow().objs[&session].rooms[0].clone();
+    t.k.w.borrow_mut().fail_revoke = true;
+    assert_eq!(
+        eid(t.k.call(
+            &t.admin,
+            "linkAccount",
+            json!({ "agent": agent, "account": other }),
+            Via::Request
+        )),
+        "kernel.unavailable"
+    );
+    {
+        let w = t.k.w.borrow();
+        assert_eq!(
+            w.targets(&agent, "account"),
+            vec![acc.clone()],
+            "the earlier account stays bound"
+        );
+        assert!(w.holds_at(&acc, "flotte:agent", &room));
+        assert!(!w.holds_at(&other, "flotte:agent", &room));
+        assert!(!w.deactivated(&acc));
+        assert_eq!(w.attr(&session, "accountId"), json!(acc));
+    }
+    assert_eq!(open_codes(&acc), 1);
+    t.k.w.borrow_mut().fail_revoke = false;
+    let r = ok(t.k.call(
+        &t.admin,
+        "linkAccount",
+        json!({ "agent": agent, "account": other }),
+        Via::Request,
+    ));
+    assert!(
+        r.get("unchanged").is_none(),
+        "the repeat does the work: {r}"
+    );
+    let w = t.k.w.borrow();
+    assert_eq!(w.targets(&agent, "account"), vec![other.clone()]);
+    assert!(w.holds_at(&other, "flotte:agent", &room));
+    assert!(!w.holds_at(&acc, "flotte:agent", &room));
+    assert!(w.deactivated(&acc), "the earlier account is switched off");
+    drop(w);
+    assert_eq!(open_codes(&acc), 0, "and its code is ended");
+}
+
 /// The kernel finds one pane object per agent and caller; two the agent registered and the
 /// caller reads answer `pane.ambiguous` with their ids. Input checks its length before the pane.
 #[test]

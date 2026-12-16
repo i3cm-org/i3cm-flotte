@@ -219,6 +219,8 @@ pub struct World {
     pub history: Vec<Value>,
     /// a counter for secrets
     pub drawn: u64,
+    /// tests: `revoke-tokens` fails as a kernel that is not reachable would
+    pub fail_revoke: bool,
     /// objects written in the open order
     touched: BTreeSet<String>,
     /// filter membership of touched objects when the order first touched them
@@ -977,6 +979,9 @@ impl World {
     fn revoke_tokens(&mut self, me: &str, account: &str) -> Result<u32, String> {
         if me != self.carrier {
             return Err(err("module.not_carrier", 400));
+        }
+        if self.fail_revoke {
+            return Err(err("kernel.unavailable", 503));
         }
         if !self.module_agent(account) {
             return Err(err("agent.not_found", 404));
