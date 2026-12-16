@@ -29,7 +29,7 @@ Session programs no longer reach the audit log, the password hash or the web ser
 
 The module's pane host runs two programs that must reach the kernel: the enrolment tool, which redeems an agent's code and writes its token, and the registration helper, which registers an agent's pane with the agent's own token before the agent's program starts. Without any network both fail. Docker has no filter per destination, so `deploy/compose.example.yaml` does this:
 
-1. The pane host lies in one network with `internal: true` (no route out) and in no other.
+1. The pane host lies in one network with `internal: true` (no route out) and in no other. The host gets no address on that network's bridge (`com.docker.network.bridge.inhibit_ipv4`): with one, services of the host listening on every address would be reachable through the gateway, as the CI check showed.
 2. A relay (a plain TCP forwarder, `socat` in an image pinned by digest, read-only, no capabilities) lies in that network and in one other. In the internal network it carries the kernel's host name as an alias, so the pane host connects to the kernel's own address and TLS checks the kernel's certificate end to end. It passes connections to one fixed address, the kernel's, and to nothing else.
 3. `I3CM_FLOTTE_KERNEL` is set in the pane host's environment, so the pane host, the registration helper and `docker exec … i3cm-flotte-enroll` all use that address.
 4. A CI check starts the file with a kernel stand-in and shows that the pane host reaches the kernel through the relay, enrols and registers an agent that way, and reaches no other address tried.

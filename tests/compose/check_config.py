@@ -31,6 +31,9 @@ def main() -> int:
     need(len(ph_nets) == 1, f"the pane host is in exactly one network ({ph_nets})")
     net = ph_nets[0] if ph_nets else ""
     need(bool(networks.get(net, {}).get("internal")), f"its network {net!r} is internal")
+    opts = networks.get(net, {}).get("driver_opts") or {}
+    need(opts.get("com.docker.network.bridge.inhibit_ipv4") == "true",
+         "the host has no address on that bridge (inhibit_ipv4), so the gateway leads nowhere")
     need(not ph.get("ports"), "the pane host publishes no port")
     env = ph.get("environment") or {}
     need(env.get("I3CM_FLOTTE_KERNEL") == kernel_url,

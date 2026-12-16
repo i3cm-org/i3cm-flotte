@@ -48,7 +48,11 @@ relay itself). Optional are `PANEHOST_MAX_AGENTS` (default 10), `PANEHOST_MEM`
   front of the pane host, so ended tmux servers and session programs are
   reaped instead of filling the process limit as zombies.
 - **Network to the kernel only.** The pane host lies in an internal network
-  (`internal: true`, no route out) and in no other. Its only neighbour there
+  (`internal: true`, no route out) and in no other. The host itself has no
+  address on that network's bridge
+  (`com.docker.network.bridge.inhibit_ipv4`); otherwise services of the host
+  that listen on every address, such as SSH, would be reachable through the
+  network's gateway. Its only neighbour there
   is the relay, a plain TCP forwarder (`socat`, image pinned by digest) that
   answers to the kernel's host name and passes connections on to
   `KERNEL_UPSTREAM`, nothing else. The pane host, the registration helper and

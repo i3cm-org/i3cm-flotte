@@ -90,6 +90,10 @@ networks:
   # no route out of this network; the relay is the pane host's only neighbour
   panehost:
     internal: true
+    driver_opts:
+      # no address of the host on this bridge: without it, services of the host that
+      # listen on every address would be reachable through the network's gateway
+      com.docker.network.bridge.inhibit_ipv4: "true"
 secrets:
   drone-token:
     file: ./secrets/drone-token
