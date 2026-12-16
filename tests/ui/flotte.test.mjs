@@ -5,7 +5,7 @@ import { fakeApi, installDom, settle } from "@i3cm/testing";
 
 installDom();
 const { runs, age } = await import("./screen.js");
-const { visible, signal, commands, accountCommands, FlotteMain } = await import("./flotte.js");
+const { visible, signal, commands, accountCommands, serverOf, tokenEndsSoon, FlotteMain } = await import("./flotte.js");
 
 const ESC = "\u001b";
 const ACC = "00000000-0000-4000-8000-00000000acc1";
@@ -243,8 +243,109 @@ test("account lines: create without an account, code and enrolment with one, nev
   assert.match(none.create, /curl -sS -K - /, "the token goes through standard input");
   const some = accountCommands(A1, "builder", ACC);
   assert.match(some.code, /ops\/issueCode"$/);
-  assert.equal(some.enroll, `docker exec -i <container> i3cm-flotte-enroll --agent builder --account ${ACC}`);
+  assert.equal(some.enroll, `docker exec -it -u <agent-uid> <container> i3cm-flotte-enroll --agent builder --account ${ACC}`,
+    "typed without echo, under the uid that owns the agent's home");
+  assert.equal(some.enrollFile,
+    `docker exec -i -u <agent-uid> <container> i3cm-flotte-enroll --agent builder --account ${ACC} < <code-file>`);
+  assert.match(some.code, /"\$I3CM_SERVER\/v1\/modules/);
+  assert.match(some.code, /Bearer %s"\\n'/, "printf gets the two characters of an escape, not a line break");
+  assert.doesNotMatch(some.code, /\n.*curl/, "one line");
+  const here = accountCommands(A1, "builder", ACC, "https://kernel.example:8443");
+  assert.match(here.code, /"https:\/\/kernel\.example:8443\/v1\/modules\/flotte\/ops\/issueCode"$/);
+  assert.equal(accountCommands(A1, "builder", ACC, "https://x/$(id)"), null);
+  assert.equal(serverOf("https://kernel.example"), "https://kernel.example");
+  assert.equal(serverOf("javascript:alert(1)"), "$I3CM_SERVER");
+  assert.equal(serverOf(undefined), "$I3CM_SERVER");
+  assert.equal(accountCommands("not-a-uuid", "builder", ACC), null, "ids as the enrolment tool takes them");
   assert.equal(accountCommands(A1, "x; rm -rf ~", ACC), null);
   assert.equal(accountCommands("$(id)", "builder", ACC), null);
   assert.equal(accountCommands(A1, "builder", "$(id)"), null);
+});
+
+const fleetsPage = (routes) => {
+  const p = document.connect(document.createElement("flotte-fleets"));
+  const api = fakeApi(routes);
+  Object.assign(p, { api, t: (k) => k, lang: "en", theme: "light" });
+  return { p, api };
+};
+
+test("the token's end is announced 14 days ahead", () => {
+  const now = "2026-12-07T10:00:00.000Z";
+  assert.equal(tokenEndsSoon("2027-03-01T00:00:00.000Z", now), false);
+  assert.equal(tokenEndsSoon("2026-12-20T10:00:00.000Z", now), true);
+  assert.equal(tokenEndsSoon("2026-12-01T00:00:00.000Z", now), true, "an ended token too");
+  assert.equal(tokenEndsSoon(null, now), false);
+});
+
+test("manage fleets: state of account, token and registration per agent, never a code or a token", async () => {
+  const info = { active: true, tokens: 1, tokenExpires: "2026-12-15T00:00:00.000Z", redeemedAt: "2026-09-16T08:00:00.000Z", attemptsAfterUse: 2, lastUsed: null };
+  const { p } = fleetsPage({
+    "POST /v1/modules/flotte/ops/overview": { body: { ...overview(agent({ registered: false, accountInfo: info })), canAdmin: true } },
+  });
+  await settle(); await settle();
+  const state = (name) => find(p, "data-state", name);
+  assert.match(state("token-expires").textContent, /flotte-ui-token-expires 2026-12-15/);
+  assert.match(state("token-warning").getAttribute("class"), /flotte-warning/, "ends within 14 days");
+  assert.match(state("redeemed-at").textContent, /2026-09-16T08:00/);
+  assert.match(state("attempts").textContent, /flotte-ui-attempts-after-use 2/);
+  assert.match(state("attempts").getAttribute("class"), /flotte-warning/, "attempts after use stand out");
+  assert.ok(state("not-registered"));
+  assert.equal(state("account-disabled"), null);
+  const enroll = find(p, "data-command", "enroll").querySelector("code").textContent;
+  assert.match(enroll, /^docker exec -it -u <agent-uid> /);
+  assert.ok(find(p, "data-command", "enroll-file"));
+  assert.match(p.textContent, /flotte-ui-command-enroll-exits/);
+  assert.match(p.textContent, /flotte-ui-command-code-note/);
+  assert.match(p.textContent, /flotte-ui-command-server/, "without a usable origin the page asks for I3CM_SERVER");
+});
+
+test("manage fleets: a switched-off account, a registered pane, no warning far from the end", async () => {
+  const info = { active: false, tokens: 0, tokenExpires: "2027-03-01T00:00:00.000Z", redeemedAt: null, attemptsAfterUse: 0, lastUsed: null };
+  const { p } = fleetsPage({
+    "POST /v1/modules/flotte/ops/overview": { body: { ...overview(agent({ registered: true, accountInfo: info })), canAdmin: true } },
+  });
+  await settle(); await settle();
+  const state = (name) => find(p, "data-state", name);
+  assert.match(state("account-disabled").getAttribute("class"), /flotte-warning/);
+  assert.equal(state("token-warning"), null);
+  assert.doesNotMatch(state("attempts").getAttribute("class"), /flotte-warning/);
+  assert.match(state("redeemed-at").textContent, /–/);
+  assert.ok(state("registered"));
+});
+
+test("manage fleets: an unexpected id gets a hint instead of a line", async () => {
+  const { p } = fleetsPage({
+    "POST /v1/modules/flotte/ops/overview": { body: { ...overview(agent({ id: "not-a-uuid" })), canAdmin: true } },
+  });
+  await settle(); await settle();
+  assert.match(p.textContent, /flotte-ui-command-bad-id/);
+  assert.equal(find(p, "data-command", "code"), null);
+});
+
+test("the tile marks a pane the agent has not registered", async () => {
+  const { p } = page({ "POST /v1/modules/flotte/ops/overview": { body: overview(agent({ registered: false })) } });
+  await settle(); await settle();
+  assert.match(find(p, "data-agent", A1).textContent, /flotte-ui-not-registered-short/);
+  const { p: q } = page({ "POST /v1/modules/flotte/ops/overview": { body: overview(agent({ registered: null })) } });
+  await settle(); await settle();
+  assert.doesNotMatch(find(q, "data-agent", A1).textContent, /flotte-ui-not-registered-short/);
+});
+
+test("every error id of the pane routes has its own text", async () => {
+  // run.mjs runs the tests from the repository's root
+  const en = (await import("node:fs")).readFileSync("i3cm/i18n/en.ftl", "utf8");
+  for (const id of ["pane.no_provider", "pane.ambiguous", "pane.token_required", "pane.keys_too_long", "rights.denied",
+    "operation.pane_only", "module.upgrade_pending", "module.no_runtime", "flotte.own_pane"]) {
+    const { p } = page({
+      "POST /v1/modules/flotte/ops/overview": { body: overview(agent({ canScreen: true })) },
+      [`GET /v1/agents/${ACC}/pane`]: { status: 409, body: { error_id: id, description: "raw" } },
+      "POST /v1/modules/flotte/ops/jobs": { body: { jobs: [] } },
+    });
+    await settle(); await settle();
+    click(find(p, "data-agent", A1));
+    await settle(); await settle();
+    const key = `flotte-ui-error-${id.replace(".", "-")}`;
+    assert.match(p.querySelector(".flotte-note").textContent, new RegExp(key), id);
+    assert.match(en, new RegExp(`^${key} = `, "m"), `${key} in en.ftl`);
+  }
 });
