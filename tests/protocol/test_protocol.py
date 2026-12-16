@@ -738,7 +738,7 @@ class FakeKernel:
             def do_POST(self):
                 size = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(size) or b"null")
-                kernel.requests.append((self.command, self.path, dict(self.headers), body))
+                kernel.requests.append((self.command, self.path, {k.lower(): v for k, v in self.headers.items()}, body))
                 if self.path == "/v1/objects/batch":
                     status, out = 200, {"objects": [{"id": SESSION_ID, "references": {}}]}
                 elif self.path == "/v1/orders":
@@ -815,7 +815,7 @@ class Registration(unittest.TestCase):
         orders = [r for r in self.kernel.requests if r[1] == "/v1/orders"]
         self.assertEqual(len(orders), 1)
         _, _, headers, body = orders[0]
-        self.assertEqual(headers.get("Authorization"), "Bearer " + CANARY)
+        self.assertEqual(headers.get("authorization"), "Bearer " + CANARY)
         self.assertEqual(body, {"ops": [{"op": "link", "reference": "flotte:Session.account",
                                          "from": SESSION_ID, "to": ACCOUNT_ID}]})
         self.assertNotIn(CANARY, json.dumps(out))
@@ -877,7 +877,7 @@ class Enrolment(unittest.TestCase):
         self.assertNotIn(CANARY, proc.stdout + proc.stderr)
         self.assertNotIn("inv_code-1", proc.stdout + proc.stderr)
         _, _, headers, body = self.kernel.requests[-1]
-        self.assertEqual((headers.get("X-I3cm-Request"), headers.get("Authorization")), ("1", None))
+        self.assertEqual((headers.get("x-i3cm-request"), headers.get("authorization")), ("1", None))
         self.assertEqual(body, {"secret": "inv_code-1"})
 
     def test_other_account_writes_nothing(self):
