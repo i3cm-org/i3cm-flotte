@@ -751,12 +751,41 @@ pub fn create_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Va
 
 /// A redemption code for the agent's account: 60 minutes, once. Only the account's sponsor gets
 /// one (the kernel checks it), only with a token of their own; the answer is never kept.
+///
+/// A soft lock: while the agent's session runs or starts, the operation refuses with
+/// `flotte.session_running` and issues no code, unless `force: true` is given. The usual way is
+/// to stop the agent, issue the code, enroll and start again; `force` is for an emergency (a lost
+/// token while the agent runs).
 pub fn issue_code(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
     let agent_id = param(p, "agent")?;
+    let force = match p.get("force") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad_parameters("force", "Give true or false.")),
+    };
     readable(caller, agent_id, AGENT)?;
     let ctx = ctx_of_agent(sys, agent_id)?;
+    if attr_str(&ctx.fleet, FLEET, "state") == "retired" {
+        return Err(error(
+            "flotte.fleet_retired",
+            409,
+            "the fleet is retired",
+            "Create a new fleet.",
+            json!({ "fleet": ctx.fleet_id }),
+        ));
+    }
     if attr_str(&ctx.agent, AGENT, "state") != "active" {
         return Err(agent_removed(agent_id));
+    }
+    let state = ctx.session_state();
+    if !force && state != "stopped" && state != "exited" {
+        return Err(error(
+            "flotte.session_running",
+            409,
+            "the agent's session runs or is starting",
+            "Stop the agent first, then issue the code. To issue one anyway, call again with `force: true`.",
+            json!({ "agent": agent_id, "sessionState": state }),
+        ));
     }
     let account = first_ref(&ctx.agent, "account").ok_or_else(|| {
         error(
@@ -810,16 +839,8 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     if old.as_deref() == Some(account) && has_asg {
         return Ok(json!({ "agent": agent_id, "account": account, "unchanged": true }));
     }
-    let mut ops = Vec::new();
-    if has_asg {
-        ops.push(json!({ "op": "delete", "id": old_asg }));
-    }
-    ops.extend(bind_account_ops(&ctx, account));
-    sys.order(&json!(ops))?;
-    if let Some(o) = old.filter(|o| o != account) {
-        retire_account(sys, &o)?;
-    }
-    // the kernel refuses the profile to an account a person invited or another module made
+    // first the new assignment: the kernel refuses the profile to an account a person invited or
+    // another module made, and then nothing has changed yet
     let asg = assign(sys, AGENT_PROFILE, account, &ctx.agent_room).map_err(|e| {
         if error_id(&e).starts_with("grant.") {
             bad()
@@ -827,11 +848,20 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
             e
         }
     })?;
-    sys.order(&json!([update(
-        agent_id,
-        AGENT,
-        json!({ "accountAssignment": asg })
-    )]))?;
+    let mut ops = Vec::new();
+    if has_asg && old_asg != asg {
+        ops.push(json!({ "op": "delete", "id": old_asg }));
+    }
+    ops.extend(bind_account_ops(&ctx, account));
+    ops.push(update(agent_id, AGENT, json!({ "accountAssignment": asg })));
+    if let Err(e) = sys.order(&json!(ops)) {
+        let _ = sys.order(&json!([{ "op": "delete", "id": asg }]));
+        return Err(e);
+    }
+    // last, the old account is switched off, once the new one is bound
+    if let Some(o) = old.filter(|o| o != account) {
+        retire_account(sys, &o)?;
+    }
     Ok(json!({ "agent": agent_id, "account": account }))
 }
 
@@ -1166,6 +1196,17 @@ pub fn show_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, 
 pub fn send_keys(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
     let ctx = pane_target(caller, sys, p, &["agent", "object", "keys", "enter"])?;
     let session_id = ctx.session_id.as_str();
+    // the agent account holds `write` on its session only to register its pane; it never types
+    // into its own pane through the kernel
+    if caller.me() == attr_str(&ctx.session, SESSION, "accountId") {
+        return Err(error(
+            "flotte.own_pane",
+            403,
+            "an agent account does not type into its own pane",
+            "A person or another agent with a pane profile types into this pane.",
+            json!({ "agent": attr_str(&ctx.session, SESSION, "accountId") }),
+        ));
+    }
     let keys = p
         .get("keys")
         .and_then(Value::as_str)

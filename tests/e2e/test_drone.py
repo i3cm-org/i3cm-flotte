@@ -15,6 +15,7 @@ import json
 import os
 import shlex
 import socket
+import stat
 import subprocess
 import tempfile
 import threading
@@ -63,13 +64,15 @@ class Http:
     def __init__(self, base: str):
         self.base = base
 
-    def call(self, method: str, path: str, body=None, token: str | None = None):
+    def call(self, method: str, path: str, body=None, token: str | None = None, headers: dict | None = None):
         data = None if body is None else json.dumps(body).encode()
         req = urllib.request.Request(self.base + path, data=data, method=method)
         if data is not None:
             req.add_header("Content-Type", "application/json")
         if token:
             req.add_header("Authorization", "Bearer " + token)
+        for k, v in (headers or {}).items():
+            req.add_header(k, v)
         try:
             with urllib.request.urlopen(req, timeout=70) as r:
                 return r.status, json.loads(r.read() or b"null")
@@ -145,8 +148,9 @@ class World(unittest.TestCase):
     def account(self, kind, login):
         return self.ctl("accounts", {"kind": kind, "login": login})
 
-    def call(self, who, op, params):
-        return self.http.call("POST", f"/v1/modules/flotte/ops/{op}", params, who["token"])
+    def call(self, who, op, params, key=None):
+        headers = {"Idempotency-Key": key} if key else None
+        return self.http.call("POST", f"/v1/modules/flotte/ops/{op}", params, who["token"], headers)
 
     def ok(self, who, op, params):
         status, v = self.call(who, op, params)
@@ -367,7 +371,7 @@ class Cmdlines:
                             self.seen.append(fh.read().replace(b"\0", b" ").decode("utf-8", "replace"))
                     except OSError:
                         pass
-            time.sleep(0.05)
+            time.sleep(0.01)
 
     def stop(self) -> str:
         self.done.set()
@@ -404,8 +408,31 @@ class RegistrationTests(World):
         for p in self.procs:
             self.assertNotIn(self.agent_account["token"], self.output(p))
 
+    def enroll(self, agent, acct, code):
+        return subprocess.run([*ENROLL, "--agent", agent, "--account", acct, "--kernel", self.http.base,
+                               "--homes", self.homes], input=code + "\n", capture_output=True, text=True,
+                              timeout=30, env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")})
+
+    def files_with(self, marker: str) -> list[str]:
+        """Every regular file below the run's directory (homes, logs, sockets aside) holding the marker."""
+        found = []
+        for root, _, files in os.walk(self.tmp):
+            for name in files:
+                path = os.path.join(root, name)
+                try:
+                    if not stat.S_ISREG(os.lstat(path).st_mode):
+                        continue
+                    with open(path, "rb") as fh:
+                        if marker.encode() in fh.read():
+                            found.append(os.path.relpath(path, self.tmp))
+                except OSError:
+                    pass
+        return found
+
     def test_account_code_enrolment_and_no_secret_anywhere(self):
-        """createAccount, issueCode, enrolment; neither code nor token in objects, versions, logs or argv."""
+        """createAccount, issueCode, enrolment, then start, registration, input, snapshot and stop:
+        neither code nor token in objects, versions, audit, logs, process arguments or any file but
+        the one token file."""
         self.running_drone()
         r = self.ok(self.admin, "addAgent", {"fleet": self.fleet, "name": "eta", "profile": "shell"})
         a = self.ok(self.admin, "createAccount", {"agent": r["agent"]})
@@ -416,36 +443,85 @@ class RegistrationTests(World):
             self.ok(self.op, "startSession", {"agent": r["agent"]})
             self.wait_state(self.op, r["session"], "running")
             self.assertEqual(self.pane(acct)[1]["error_id"], "pane.no_provider")
+            # no code while the agent runs, unless forced
+            status, v = self.call(self.admin, "issueCode", {"agent": r["agent"]})
+            self.assertEqual((status, v["error_id"]), (409, "flotte.session_running"), v)
+            self.assertNotIn("code", v)
             self.ok(self.op, "stopSession", {"agent": r["agent"]})
             self.wait_state(self.op, r["session"], "stopped")
             c = self.ok(self.admin, "issueCode", {"agent": r["agent"]})
             code = c["code"]
-            enroll = subprocess.run([*ENROLL, "--agent", "eta", "--account", acct, "--kernel", self.http.base,
-                                     "--homes", self.homes], input=code + "\n", capture_output=True, text=True,
-                                    timeout=30, env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")})
+            enroll = self.enroll("eta", acct, code)
             self.assertEqual(enroll.returncode, 0, enroll.stderr)
             with open(os.path.join(self.homes, "eta", ".config", "i3cm", "token"), encoding="ascii") as fh:
                 token = fh.read()
             # a code works once
-            again = subprocess.run([*ENROLL, "--agent", "eta", "--account", acct, "--kernel", self.http.base,
-                                    "--homes", self.homes], input=code + "\n", capture_output=True, text=True,
-                                   timeout=30, env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")})
+            again = self.enroll("eta", acct, code)
             self.assertEqual(again.returncode, 3, again.stderr)
             self.ok(self.op, "startSession", {"agent": r["agent"]})
             self.wait_state(self.op, r["session"], "running")
             self.assertTrue(wait_for(lambda: self.pane(acct)[0] == 200), self.pane(acct))
             info = self.entry(r["agent"]).get("accountInfo") or {}
             self.assertEqual(info.get("tokens"), 1, self.entry(r["agent"]))
+            # input and snapshot through the kernel's routes, as `i3cm sendkeys` and `i3cm showpane`
+            status, v = self.http.call("POST", f"/v1/agents/{acct}/pane/keys", {"keys": "canary-input", "enter": True},
+                                       token=self.op["token"])
+            self.assertEqual(status, 200, v)
+            job = v["job"]
+            self.assertTrue(wait_for(lambda: self.http.call("GET", f"/v1/objects/{job}", token=self.op["token"])[1]
+                                     ["parts"][0]["attributes"]["state"] == "done"), self.output(self.procs[-1]))
+            self.assertTrue(wait_for(lambda: "canary-input" in (self.pane(acct)[1].get("text") or "")))
+            # the agent itself, with its own token, does not type into its own pane
+            status, v = self.http.call("POST", f"/v1/agents/{acct}/pane/keys", {"keys": "x"}, token=token)
+            self.assertEqual((status, v["error_id"]), (403, "flotte.own_pane"), v)
+            self.ok(self.op, "stopSession", {"agent": r["agent"]})
+            self.wait_state(self.op, r["session"], "stopped")
         finally:
             seen = argv.stop()
         status, dump = self.http.call("GET", "/mock/dump")
         self.assertEqual(status, 200)
-        places = {"objects and versions": json.dumps(dump), "process arguments": seen,
+        self.assertTrue(any(l.get("action") == "pane.keys" and l.get("keys") == "canary-input"
+                            for l in dump["audit"]), "the input stands in the audit")
+        places = {"objects, versions and audit": json.dumps(dump), "process arguments": seen,
                   "enrolment output": enroll.stdout + enroll.stderr + again.stdout + again.stderr}
         places.update({f"log {i}": self.output(p) for i, p in enumerate(self.procs)})
         for where, text in places.items():
             self.assertNotIn(token, text, f"the token in {where}")
             self.assertNotIn(code, text, f"the code in {where}")
+        # on disk: the token in its one file, the code nowhere
+        self.assertEqual(self.files_with(token), [os.path.join("homes", "eta", ".config", "i3cm", "token")])
+        self.assertEqual(self.files_with(code), [])
+
+    def test_repeats_with_an_idempotency_key(self):
+        """A repeat of issueCode with the same key gets no code; createAccount's answer is replayed."""
+        self.running_drone()
+        r = self.ok(self.admin, "addAgent", {"fleet": self.fleet, "name": "theta", "profile": "shell"})
+        status, a = self.call(self.admin, "createAccount", {"agent": r["agent"]}, key="acct-1")
+        self.assertEqual(status, 200, a)
+        status, again = self.call(self.admin, "createAccount", {"agent": r["agent"]}, key="acct-1")
+        self.assertEqual((status, again), (200, a), "the stored answer, not a second account")
+        status, v = self.call(self.admin, "createAccount", {"agent": r["agent"]})
+        self.assertEqual((status, v["error_id"]), (409, "flotte.account_exists"))
+        status, c = self.call(self.admin, "issueCode", {"agent": r["agent"]}, key="code-1")
+        self.assertEqual(status, 200, c)
+        first = c["code"]
+        status, v = self.call(self.admin, "issueCode", {"agent": r["agent"]}, key="code-1")
+        self.assertEqual((status, v["error_id"]), (409, "idempotency.secret_result"), v)
+        self.assertNotIn(first, json.dumps(v))
+        # a new call without the key gets a new code and ends the first one
+        status, c2 = self.call(self.admin, "issueCode", {"agent": r["agent"]})
+        self.assertEqual(status, 200, c2)
+        self.assertNotEqual(c2["code"], first)
+        status, v = self.http.call("POST", "/v1/invitations/redeem", {"secret": first},
+                                   headers={"X-I3cm-Request": "1"})
+        self.assertEqual((status, v["error_id"]), (401, "invitation.revoked"), v)
+        status, v = self.http.call("POST", "/v1/invitations/redeem", {"secret": c2["code"]},
+                                   headers={"X-I3cm-Request": "1"})
+        self.assertEqual(status, 200, v)
+        self.assertEqual(v["account"], a["account"])
+        status, v = self.http.call("POST", "/v1/invitations/redeem", {"secret": c2["code"]},
+                                   headers={"X-I3cm-Request": "1"})
+        self.assertEqual((status, v["error_id"]), (401, "invitation.used"), v)
 
 
 if __name__ == "__main__":

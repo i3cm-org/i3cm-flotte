@@ -687,6 +687,15 @@ impl World {
                         return Err(err("object.not_found", 404));
                     }
                     let reference = s("reference");
+                    // the kernel refuses a profile to an account another module made
+                    if reference == "base:Assignment.holder"
+                        && self
+                            .attr(&to, "origin")
+                            .as_str()
+                            .is_some_and(|o| o != crate::ORIGIN)
+                    {
+                        return Err(err("grant.reserved", 404));
+                    }
                     // a reference to one object (all of the module's) takes one link
                     if !self.targets(&from, forward(&reference)).is_empty()
                         && reference.starts_with("flotte:")
@@ -909,7 +918,7 @@ impl World {
     pub fn redeem(&mut self, secret: &str) -> Result<Value, String> {
         let now = self.clock;
         let Some(code) = self.codes.get(&hash(secret)).cloned() else {
-            return Err(err("invitation.unknown", 409));
+            return Err(err("invitation.unknown", 401));
         };
         if code.used {
             let n = self
@@ -919,16 +928,16 @@ impl World {
             if let Some(o) = self.objs.get_mut(&code.account) {
                 o.attrs.insert("attemptsAfterUse".into(), json!(n + 1));
             }
-            return Err(err("invitation.used", 409));
+            return Err(err("invitation.used", 401));
         }
         if code.ended {
-            return Err(err("invitation.revoked", 409));
+            return Err(err("invitation.revoked", 401));
         }
         if code.expires <= now {
-            return Err(err("invitation.expired", 409));
+            return Err(err("invitation.expired", 401));
         }
         if self.deactivated(&code.account) {
-            return Err(err("invitation.inactive", 409));
+            return Err(err("invitation.inactive", 401));
         }
         if let Some(c) = self.codes.get_mut(&hash(secret)) {
             c.used = true;
@@ -1363,19 +1372,32 @@ impl Kernel {
         )
     }
 
-    /// The session that names this agent account, as the kernel finds it (`pane.type`): only a
-    /// link the agent account wrote itself counts.
-    fn pane_session(&self, account: &str) -> Option<String> {
+    /// The pane object of `account` for `caller`, as the kernel finds it: the sessions the agent
+    /// account linked to itself (its own write), of those the ones the caller reads.
+    /// `pane.no_provider` when there is none, `pane.ambiguous` (409, with `objects`) when there are
+    /// several.
+    fn pane_target(&self, caller: &str, account: &str) -> Result<String, String> {
         let w = self.w.borrow();
-        w.links
-            .iter()
-            .find(|l| {
-                l.reference == "flotte:Session.account"
-                    && l.to == account
-                    && l.by == account
-                    && w.is(&l.from, "flotte:Session")
-            })
-            .map(|l| l.from.clone())
+        let mut found: Vec<String> = Vec::new();
+        for l in &w.links {
+            if l.reference == "flotte:Session.account"
+                && l.to == account
+                && l.by == account
+                && w.is(&l.from, "flotte:Session")
+                && w.reads(caller, &l.from)
+                && !found.contains(&l.from)
+            {
+                found.push(l.from.clone());
+            }
+        }
+        match found.len() {
+            0 => Err(err("pane.no_provider", 404)),
+            1 => Ok(found.remove(0)),
+            _ => {
+                found.sort();
+                Err(json!({ "error_id": "pane.ambiguous", "description": "pane.ambiguous", "status": 409, "params": { "agent": account, "objects": found.join(", ") } }).to_string())
+            }
+        }
     }
 
     /// `POST /v1/orders` of an account: the kernel's rights for each operation, then the
@@ -1441,10 +1463,7 @@ impl Kernel {
 
     /// `GET /v1/agents/{account}/pane`.
     pub fn pane_show(&self, caller: &str, account: &str) -> Result<Value, String> {
-        let session = self
-            .pane_session(account)
-            .filter(|s| self.w.borrow().reads(caller, s))
-            .ok_or_else(|| err("pane.no_provider", 404))?;
+        let session = self.pane_target(caller, account)?;
         {
             let mut w = self.w.borrow_mut();
             let key = (caller.to_string(), account.to_string());
@@ -1466,12 +1485,10 @@ impl Kernel {
         )
     }
 
-    /// `POST /v1/agents/{account}/pane/keys`.
+    /// `POST /v1/agents/{account}/pane/keys`, with the kernel's order of checks after the token:
+    /// the body, the length of the input, the pane object (`pane.no_provider`, `pane.ambiguous`),
+    /// then `write` (`rights.denied`).
     pub fn pane_keys(&self, caller: &str, account: &str, body: &Value) -> Result<Value, String> {
-        let session = self
-            .pane_session(account)
-            .filter(|s| self.w.borrow().reads(caller, s))
-            .ok_or_else(|| err("pane.no_provider", 404))?;
         let keys = body
             .get("keys")
             .and_then(Value::as_str)
@@ -1480,6 +1497,7 @@ impl Kernel {
         if length > PANE_KEYS_LIMIT {
             return Err(json!({ "error_id": "pane.keys_too_long", "description": "pane.keys_too_long", "status": 400, "params": { "max": PANE_KEYS_LIMIT, "length": length } }).to_string());
         }
+        let session = self.pane_target(caller, account)?;
         if !self.w.borrow().may(caller, &session, "write") {
             return Err(err("rights.denied", 404));
         }

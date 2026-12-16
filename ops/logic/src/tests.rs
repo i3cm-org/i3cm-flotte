@@ -1984,3 +1984,330 @@ fn link_account_moves_the_registration() {
         (json!(other), json!(t.session))
     );
 }
+
+/// Every hook `i3cm/module.ts` declares, read from the file, not copied: the agent's own account
+/// as caller (and `other` its own account at a reference) gets `flotte.managed` for each, except
+/// the one registration; so do the fleet administrator, the operator and the drone. Every
+/// reference of the module's types (`Ref<…>` in `i3cm/types/flotte.ts`, the datum ends) has a
+/// `link` and an `unlink` hook, and every type of objects one for create, update and delete.
+#[test]
+fn every_hook_of_module_ts_refuses_all_but_the_registration() {
+    let t = T::new();
+    t.k.w
+        .borrow_mut()
+        .links
+        .retain(|l| l.reference != "flotte:Session.account");
+    t.start(&t.op, REF1);
+    let screen = t.k.w.borrow().targets(&t.session, "screen")[0].clone();
+    let job = t.k.w.borrow().of_type("flotte:Job")[0].clone();
+    let ts = include_str!("../../../i3cm/module.ts");
+    let start = ts.find("export const hooks").expect("hooks in module.ts");
+    let block = &ts[start..start + ts[start..].find("\n];").unwrap()];
+    let field = |line: &str, key: &str| -> Option<String> {
+        let i = line.find(&format!("{key}: \""))? + key.len() + 3;
+        Some(line[i..].split('"').next()?.to_string())
+    };
+    let mut hooks: Vec<(String, String, Option<String>)> = Vec::new();
+    for line in block.lines() {
+        if let (Some(ty), Some(on)) = (field(line, "type"), field(line, "on")) {
+            hooks.push((ty, on, field(line, "end")));
+        }
+    }
+    assert!(
+        hooks.len() > 30,
+        "hooks read from module.ts: {}",
+        hooks.len()
+    );
+    let id_of_type = |ty: &str| -> Value {
+        match ty {
+            "flotte:Fleet" => json!(t.fleet),
+            "flotte:Agent" => json!(t.agent),
+            "flotte:Session" => json!(t.session),
+            "flotte:Screen" => json!(screen),
+            "flotte:Job" => json!(job),
+            _ => Value::Null,
+        }
+    };
+    let mut passed = 0;
+    for (ty, on, end) in &hooks {
+        for who in [&t.account, &t.admin, &t.op, &t.drone] {
+            let mut p = json!({ "phase": "before", "on": on, "type": ty, "id": id_of_type(ty) });
+            if let Some(e) = end {
+                p["end"] = json!(e);
+                p["other"] = json!(who);
+                p["reference"] = json!(format!("{ty}.{e}"));
+            }
+            let registration = who == &t.account
+                && ty == "flotte:Session"
+                && on == "link"
+                && end.as_deref() == Some("account");
+            let want = if registration { "ok" } else { "flotte.managed" };
+            assert_eq!(guard_says(&t, who, p), want, "{who}: {ty} {on} {end:?}");
+            if registration {
+                passed += 1;
+            }
+        }
+    }
+    assert_eq!(passed, 1, "exactly one event passes");
+    let types = include_str!("../../../i3cm/types/flotte.ts");
+    let mut class = String::new();
+    let mut ends: Vec<(String, String)> = Vec::new();
+    for line in types.lines() {
+        if let Some(rest) = line.strip_prefix("export class ") {
+            class = rest.split_whitespace().next().unwrap().to_string();
+        } else if line.contains(": Ref<") {
+            let name = line.trim().split(['?', '!', ':']).next().unwrap().trim();
+            ends.push((format!("flotte:{class}"), name.to_string()));
+        }
+    }
+    assert_eq!(ends.len(), 9, "{ends:?}");
+    for (ty, end) in &ends {
+        for on in ["link", "unlink"] {
+            assert!(
+                hooks
+                    .iter()
+                    .any(|(h, o, e)| h == ty && o == on && e.as_deref() == Some(end.as_str())),
+                "no {on} hook for {ty}.{end}"
+            );
+        }
+    }
+    for ty in [
+        "flotte:Fleet",
+        "flotte:Agent",
+        "flotte:Session",
+        "flotte:Screen",
+        "flotte:Job",
+    ] {
+        for on in ["create", "update", "delete"] {
+            assert!(
+                hooks
+                    .iter()
+                    .any(|(h, o, e)| h == ty && o == on && e.is_none()),
+                "no {on} hook for {ty}"
+            );
+        }
+    }
+}
+
+/// An agent that is being removed cannot register, through the hook or through the kernel.
+#[test]
+fn no_registration_while_the_agent_is_removed() {
+    let t = T::new();
+    t.k.w
+        .borrow_mut()
+        .links
+        .retain(|l| l.reference != "flotte:Session.account");
+    t.k.w
+        .borrow_mut()
+        .objs
+        .get_mut(&t.agent)
+        .unwrap()
+        .attrs
+        .insert("state".into(), json!("removing"));
+    assert_eq!(
+        guard_says(
+            &t,
+            &t.account,
+            link_event(&t.session, "account", &t.account)
+        ),
+        "flotte.managed"
+    );
+    assert!(register(&t.k, &t.account, &t.session).is_err());
+    assert!(linked(&t, &t.session).is_empty());
+}
+
+/// The agent account holds `write` on its session only to register its pane: through the pane
+/// route it never types into it, and no job is made.
+#[test]
+fn the_agent_does_not_type_into_its_own_pane() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let before = t.open_jobs().len();
+    assert_eq!(
+        eid(t.k.pane_keys(
+            &t.account,
+            &t.account,
+            &json!({ "keys": "ls", "enter": true })
+        )),
+        "flotte.own_pane"
+    );
+    assert_eq!(t.open_jobs().len(), before, "no job");
+    assert!(
+        !t.k.w
+            .borrow()
+            .audit
+            .iter()
+            .any(|l| l["action"] == json!("pane.keys")),
+        "no audit line for a refused input"
+    );
+    ok(t.keys(&t.op, "ls"));
+}
+
+/// `issueCode` while the agent's session runs: refused without a code, unless `force: true`.
+#[test]
+fn issue_code_waits_for_a_stopped_agent_unless_forced() {
+    let t = T::new();
+    let r = ok(t.k.call(
+        &t.admin,
+        "addAgent",
+        json!({ "fleet": t.fleet, "name": "made", "profile": "shell" }),
+        Via::Request,
+    ));
+    let agent = s(&r, "agent");
+    ok(t.k.call(
+        &t.admin,
+        "createAccount",
+        json!({ "agent": agent }),
+        Via::Request,
+    ));
+    ok(t.k.call(
+        &t.op,
+        "startSession",
+        json!({ "agent": agent }),
+        Via::Request,
+    ));
+    let codes = || t.k.w.borrow().codes.len();
+    assert_eq!(
+        eid(t.k.call(
+            &t.admin,
+            "issueCode",
+            json!({ "agent": agent }),
+            Via::Request
+        )),
+        "flotte.session_running",
+        "starting"
+    );
+    t.drone_does("start", REF2, None);
+    assert_eq!(
+        eid(t.k.call(
+            &t.admin,
+            "issueCode",
+            json!({ "agent": agent }),
+            Via::Request
+        )),
+        "flotte.session_running",
+        "running"
+    );
+    assert_eq!(codes(), 0, "no code is made");
+    assert_eq!(
+        eid(t.k.call(
+            &t.admin,
+            "issueCode",
+            json!({ "agent": agent, "force": "yes" }),
+            Via::Request
+        )),
+        "flotte.bad_parameters"
+    );
+    let c = ok(t.k.call(
+        &t.admin,
+        "issueCode",
+        json!({ "agent": agent, "force": true }),
+        Via::Request,
+    ));
+    assert!(c["code"].is_string(), "force passes the lock");
+    ok(t.k.call(
+        &t.op,
+        "stopSession",
+        json!({ "agent": agent }),
+        Via::Request,
+    ));
+    t.drone_does("stop", "", None);
+    let c = ok(t.k.call(
+        &t.admin,
+        "issueCode",
+        json!({ "agent": agent }),
+        Via::Request,
+    ));
+    assert!(c["code"].is_string(), "a stopped agent gets a code");
+}
+
+/// `linkAccount` binds the new account first: when the kernel refuses it the profile, the old
+/// account stays bound, assigned and switched on.
+#[test]
+fn link_account_keeps_the_old_account_when_the_new_one_is_refused() {
+    let t = T::new();
+    let r = ok(t.k.call(
+        &t.admin,
+        "addAgent",
+        json!({ "fleet": t.fleet, "name": "made", "profile": "shell" }),
+        Via::Request,
+    ));
+    let (agent, session) = (s(&r, "agent"), s(&r, "session"));
+    let acc = s(
+        &ok(t.k.call(
+            &t.admin,
+            "createAccount",
+            json!({ "agent": agent }),
+            Via::Request,
+        )),
+        "account",
+    );
+    // an account another module made: the kernel refuses it the profile `flotte:agent`
+    let foreign = t.k.agent_account("foreign");
+    t.k.w
+        .borrow_mut()
+        .objs
+        .get_mut(&foreign)
+        .unwrap()
+        .attrs
+        .insert("origin".into(), json!("module:other"));
+    assert_eq!(
+        eid(t.k.call(
+            &t.admin,
+            "linkAccount",
+            json!({ "agent": agent, "account": foreign }),
+            Via::Request
+        )),
+        "flotte.bad_account"
+    );
+    let w = t.k.w.borrow();
+    let room = w.objs[&session].rooms[0].clone();
+    assert!(!w.deactivated(&acc), "the old account stays switched on");
+    assert!(w.holds_at(&acc, "flotte:agent", &room));
+    assert!(!w.holds_at(&foreign, "flotte:agent", &room));
+    assert_eq!(w.targets(&agent, "account"), vec![acc.clone()]);
+    assert_eq!(w.attr(&session, "accountId"), json!(acc));
+}
+
+/// The kernel finds one pane object per agent and caller; two the agent registered and the
+/// caller reads answer `pane.ambiguous` with their ids. Input checks its length before the pane.
+#[test]
+fn ambiguous_pane_and_order_of_the_input_checks() {
+    let t = T::new();
+    let (_, session2, _) = second_agent(&t);
+    // a second registration of the builder's account, as only a broken kernel state could make
+    t.k.w
+        .borrow_mut()
+        .link_by("flotte:Session.account", &session2, &t.account, &t.account);
+    let tenant_admin = t.k.person("tenant-admin");
+    t.k.assign("test:tenantAdmin", &tenant_admin, "root");
+    let e = t.k.pane_show(&tenant_admin, &t.account).unwrap_err();
+    assert_eq!(error_id(&e), "pane.ambiguous");
+    let v: Value = serde_json::from_str(&e).unwrap();
+    let objects = v["params"]["objects"].as_str().unwrap();
+    assert!(
+        objects.contains(&t.session) && objects.contains(&session2),
+        "{v}"
+    );
+    // without the second link: one pane again
+    t.k.w
+        .borrow_mut()
+        .links
+        .retain(|l| !(l.from == session2 && l.reference == "flotte:Session.account"));
+    ok(t.k.pane_show(&tenant_admin, &t.account));
+    // too long goes before the pane and the right
+    let long = "x".repeat(1025);
+    let stranger = t.k.person("stranger");
+    assert_eq!(
+        eid(t
+            .k
+            .pane_keys(&stranger, &t.account, &json!({ "keys": long }))),
+        "pane.keys_too_long"
+    );
+    assert_eq!(
+        eid(t
+            .k
+            .pane_keys(&stranger, &t.account, &json!({ "keys": "ls" }))),
+        "pane.no_provider"
+    );
+}

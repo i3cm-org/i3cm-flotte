@@ -20,9 +20,10 @@
 //! - `GET /v1/agents/{account}/pane` and `POST /v1/agents/{account}/pane/keys`: the pane routes.
 //!   They call `showPane` with `{agent, object}` and `sendKeys` with `{agent, object, keys,
 //!   enter}` (`agent` the account, `object` the session), with the rights check of the table
-//!   below and the error ids `pane.no_provider`, `pane.token_required`, `pane.keys_too_long`,
-//!   `pane.bad_request`, `rights.denied`. Called through `POST /v1/modules/flotte/ops/{op}`, the
-//!   two operations answer `409 operation.pane_only`.
+//!   below and the error ids `pane.no_provider`, `pane.ambiguous`, `pane.token_required`,
+//!   `pane.keys_too_long`, `pane.bad_request`, `rights.denied`. Called through
+//!   `POST /v1/modules/flotte/ops/{op}`, the two operations answer `409 operation.pane_only`.
+//!   Not mocked: `module.upgrade_pending` and `module.no_runtime`.
 //! - `GET /v1/drones/me`, `GET /v1/objects/{id}`, `POST /v1/objects/batch`,
 //!   `GET /v1/types/{t}/objects?where=&after=&limit=`, `PATCH /v1/objects/{id}` (a direct write,
 //!   refused for the module's types), in the answer forms of the kernel: object reads without
@@ -33,13 +34,18 @@
 //!
 //! Rights of the pane routes (caller's profiles on the session's room or above):
 //!
-//! | route | needs | otherwise |
+//! | route | needs, in the order checked | otherwise |
 //! |---|---|---|
 //! | show | `read` on the session (a pane profile) | `404 pane.no_provider` |
+//! | show | one such session | `409 pane.ambiguous` with `objects` |
 //! | keys | a token of the caller's own, not one made in a browser session | `403 pane.token_required` |
-//! | keys | `read` on the session | `404 pane.no_provider` |
-//! | keys | `write` on the session (`paneWriter`, `paneOwner`) | `404 rights.denied` |
 //! | keys | at most 1,024 characters | `400 pane.keys_too_long` |
+//! | keys | `read` on the session | `404 pane.no_provider` |
+//! | keys | one such session | `409 pane.ambiguous` with `objects` |
+//! | keys | `write` on the session (`paneWriter`, `paneOwner`) | `404 rights.denied` |
+//!
+//! Redeeming answers `401` for `invitation.used`, `invitation.revoked`, `invitation.expired`,
+//! `invitation.unknown` and `invitation.inactive`, as the kernel does.
 //!
 //! The clock runs with real time; `POST /mock/advance` moves it forward on top. The minutely
 //! schedule runs on its own every 60 s of mock time, and on `POST /mock/schedule`.
@@ -345,11 +351,9 @@ fn handle(s: &mut State, req: &Request) -> Response {
     if p.first() == Some(&"mock") {
         return control(s, req, &p);
     }
-    // redeeming takes no token, but the header every changing request without one carries
+    // redeeming takes no token; the kernel asks `X-I3cm-Request: 1` only of requests signed in
+    // by the device cookie, so the mock does not refuse a request without it
     if req.method == "POST" && p.as_slice() == ["v1", "invitations", "redeem"] {
-        if req.headers.get("x-i3cm-request").map(String::as_str) != Some("1") {
-            return refuse(400, "request.header_required", "X-I3cm-Request: 1 expected");
-        }
         let Some(secret) = req.body.get("secret").and_then(Value::as_str) else {
             return refuse(400, "invitation.bad_request", "{\"secret\"} expected");
         };
@@ -409,16 +413,18 @@ fn handle(s: &mut State, req: &Request) -> Response {
             Ok(v) => ok(v),
             Err(e) => fail(&e),
         },
+        // the kernel's order: the body, the token, the length of the input, the pane object,
+        // then `write` (the kernel looks at an `Idempotency-Key` only after these)
         ("POST", ["v1", "agents", account, "pane", "keys"]) => {
+            if !req.body.is_object() {
+                return refuse(400, "pane.bad_request", "JSON object expected");
+            }
             if token(req).is_some_and(|t| s.browser.contains(t)) {
                 return refuse(
                     403,
                     "pane.token_required",
                     "typing into a pane takes a token of the caller's own",
                 );
-            }
-            if !req.body.is_object() {
-                return refuse(400, "pane.bad_request", "JSON object expected");
             }
             match s.k.pane_keys(&who, account, &req.body) {
                 Ok(v) => ok(v),
