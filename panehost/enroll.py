@@ -4,28 +4,38 @@
     i3cm-flotte-enroll --agent <name> --account <account id> [--kernel URL] [--homes DIR]
 
 Whoever runs the fleet enters the code that the agent's sponsor got from the
-operation ``issueCode``. The code is read without echo at a terminal, or from
-standard input otherwise (for example ``docker exec -i ... < file``); it is never
-taken from the command line. The program redeems it at the kernel
-(``POST /v1/invitations/redeem``, no token) and writes the token, and nothing
-else, to ``~/.config/i3cm/token`` in the agent's home (directory 0700, file
-0600, written under a temporary name and then renamed). It writes no
-configuration file: the agent's program gets server, tenant and the path of the
-token file from the pane host's environment.
+operation ``issueCode``. The code is read without echo at a terminal (``docker
+exec -it -u <agent-uid> ...``), or from standard input otherwise (for example
+``docker exec -i -u <agent-uid> ... < file``); it is never taken from the command
+line. Run it under the uid that owns the agent's home: the token file must
+belong to the agent.
+
+Before the code is used, the program checks everything it needs to write the
+token: the home exists and belongs to this uid, ``~/.config/i3cm`` exists or can
+be made as a private directory of this uid, there is free space, and a probe file
+can be written there and removed again. Only then does it redeem the code at the
+kernel (``POST /v1/invitations/redeem``, no token) and write the token, and
+nothing else, to ``~/.config/i3cm/token`` (directory 0700, file 0600, written
+under a random temporary name and then renamed). It writes no configuration
+file: the agent's program gets server, tenant and the path of the token file from
+the pane host's environment.
 
 The answer names the account the code belongs to. If it is not the account given
 with ``--account``, nothing is written and the program ends with 5: the token is
-dropped here, but stays valid at the kernel until the sponsor issues a new code
-or switches the account off.
+dropped here. The kernel decides whether a new code ends the current token; until
+then treat both as valid and stop the agent first.
 
-The kernel's address comes from ``--kernel`` or ``I3CM_FLOTTE_KERNEL`` (the pane
-host's setting), the homes from ``--homes`` or ``I3CM_FLOTTE_HOMES`` (default
-``/home/agents``). The agent's home must exist: the pane host makes it at the
-agent's first start.
+The kernel's address comes from ``--kernel`` or ``I3CM_FLOTTE_KERNEL`` (the same
+variable the pane host reads, so set it once for the container), the homes from
+``--homes`` or ``I3CM_FLOTTE_HOMES`` (default ``/home/agents``). The agent's home
+must exist: the pane host makes it at the agent's first start.
 
 Exit codes: 0 enrolled; 2 wrong call (also a code given as an argument);
-3 code refused (used, expired, revoked or unknown); 4 kernel not reachable or
-not understood; 5 the code belongs to another account; 6 no home for the agent.
+3 code refused (used, expired, revoked or unknown); 4 kernel not reachable or not
+understood (the code may or may not be used); 5 the code belongs to another
+account; 6 no home for the agent; 7 the token file cannot be written (checked
+before the code is used; the code is still good); 8 the code was used but the
+token could not be written (the token is lost; ask the sponsor for a new code).
 
 The file stands alone (standard library only), so it runs with ``python3 -I``.
 """
@@ -37,6 +47,7 @@ import getpass
 import json
 import os
 import re
+import secrets
 import stat
 import sys
 import urllib.error
@@ -51,8 +62,10 @@ ERROR_RE = re.compile(r"[a-z0-9_.]{1,64}")
 TIMEOUT = 10.0
 MAX_ANSWER = 64 * 1024
 DEFAULT_HOMES = "/home/agents"
+MIN_FREE = 64 * 1024    # bytes free on the home's file system before a code is used
+PROBE = b"x" * 4096     # as large as the largest token
 
-OK, USAGE, REFUSED, UNREACHABLE, OTHER_ACCOUNT, NO_HOME = 0, 2, 3, 4, 5, 6
+OK, USAGE, REFUSED, UNREACHABLE, OTHER_ACCOUNT, NO_HOME, NOT_WRITABLE, TOKEN_LOST = 0, 2, 3, 4, 5, 6, 7, 8
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -67,10 +80,17 @@ _OPENER = urllib.request.build_opener(_NoRedirect())
 
 class _Parser(argparse.ArgumentParser):
     def error(self, message):
+        # never echo an unexpected argument: it may be the code
+        if message.startswith("unrecognized arguments"):
+            message = "unexpected arguments"
         self.print_usage(sys.stderr)
         print(f"{self.prog}: {message}; the code is read from standard input, never from the command line",
               file=sys.stderr)
         sys.exit(USAGE)
+
+
+class NotWritable(Exception):
+    """The token file cannot be written; raised before the code is used."""
 
 
 def _fail(code: int, message: str) -> int:
@@ -99,48 +119,102 @@ def redeem(kernel: str, code: str) -> tuple[int, object]:
             return e.code, None
 
 
-def _private_dir(parent_fd: int, name: str) -> int:
+def _own(fd: int, what: str, private: bool) -> None:
+    st = os.fstat(fd)
+    if st.st_uid != os.geteuid():
+        raise NotWritable(f"{what} belongs to uid {st.st_uid}, not to this uid {os.geteuid()}; "
+                          "run the tool as the agent's uid (docker exec -u <agent-uid>)")
+    if private and st.st_mode & 0o077:
+        raise NotWritable(f"{what} is open to others (mode {stat.S_IMODE(st.st_mode):04o}); expected 0700")
+
+
+def _private_dir(parent_fd: int, name: str, what: str) -> int:
     """Open (or make, mode 0700) a directory below ``parent_fd``, never through a link."""
     try:
         os.mkdir(name, 0o700, dir_fd=parent_fd)
     except FileExistsError:
         pass
-    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
-    st = os.fstat(fd)
-    if st.st_uid != os.geteuid() or st.st_mode & 0o077:
+    except OSError as exc:
+        raise NotWritable(f"cannot make {what}: {exc.strerror or exc}") from None
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    except OSError as exc:
+        raise NotWritable(f"cannot open {what}: {exc.strerror or exc}") from None
+    try:
+        _own(fd, what, private=True)
+    except NotWritable:
         os.close(fd)
-        raise OSError(f"{name} is not a private directory of this user")
+        raise
     return fd
 
 
-def write_token(home: str, token: str) -> str:
-    """Write the token to ``<home>/.config/i3cm/token`` (0600) and answer the path."""
-    fds = [os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)]
+def _write_new(d: int, data: bytes) -> str:
+    """Write ``data`` to a new file with a random name in directory ``d`` (0600); answer the name."""
+    name = f".token.{secrets.token_hex(8)}"
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=d)
     try:
-        fds.append(_private_dir(fds[-1], ".config"))
-        fds.append(_private_dir(fds[-1], "i3cm"))
-        d = fds[-1]
-        tmp = f".token.{os.getpid()}"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=d)
         try:
-            os.write(fd, token.encode("ascii"))
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
             os.fsync(fd)
         finally:
             os.close(fd)
+    except OSError:
+        os.unlink(name, dir_fd=d)
+        raise
+    return name
+
+
+class Target:
+    """The checked directory ``<home>/.config/i3cm``, held open from the check to the write."""
+
+    def __init__(self, home: str):
+        self.path = os.path.join(home, ".config", "i3cm", "token")
+        self.fds: list[int] = []
+        try:
+            try:
+                self.fds.append(os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW))
+            except OSError as exc:
+                raise NotWritable(f"cannot open the home {home}: {exc.strerror or exc}") from None
+            _own(self.fds[-1], f"the home {home}", private=False)
+            self.fds.append(_private_dir(self.fds[-1], ".config", "~/.config"))
+            self.fds.append(_private_dir(self.fds[-1], "i3cm", "~/.config/i3cm"))
+            d = self.fds[-1]
+            try:
+                vfs = os.fstatvfs(d)
+            except OSError as exc:
+                raise NotWritable(f"cannot check the free space: {exc.strerror or exc}") from None
+            if vfs.f_bavail * vfs.f_frsize < MIN_FREE:
+                raise NotWritable("no free space on the home's file system")
+            try:
+                os.unlink(_write_new(d, PROBE), dir_fd=d)
+            except OSError as exc:
+                raise NotWritable(f"a probe file cannot be written in ~/.config/i3cm: {exc.strerror or exc}") from None
+        except BaseException:
+            self.close()
+            raise
+
+    def write(self, token: str) -> str:
+        """Write the token atomically: random temporary name, 0600, fsync, rename, fsync."""
+        d = self.fds[-1]
+        tmp = _write_new(d, token.encode("ascii"))
         try:
             os.replace(tmp, "token", src_dir_fd=d, dst_dir_fd=d)
         except OSError:
             os.unlink(tmp, dir_fd=d)
             raise
         os.fsync(d)
-    finally:
-        for fd in reversed(fds):
+        return self.path
+
+    def close(self) -> None:
+        for fd in reversed(self.fds):
             os.close(fd)
-    return os.path.join(home, ".config", "i3cm", "token")
+        self.fds = []
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = _Parser(prog="i3cm-flotte-enroll",
+    p = _Parser(prog="i3cm-flotte-enroll", allow_abbrev=False,
                 description="Redeem an agent's code; the token goes to ~/.config/i3cm/token in its home.")
     p.add_argument("--agent", required=True, help="the agent's name in its fleet")
     p.add_argument("--account", required=True, help="the id of the agent's account (Session.accountId)")
@@ -164,35 +238,47 @@ def main(argv: list[str] | None = None) -> int:
             raise FileNotFoundError(home)
     except OSError:
         return _fail(NO_HOME, f"no home for {args.agent}; start the agent's session once, stop it, then enroll")
-    code = read_code()
-    if not CODE_RE.fullmatch(code):
-        return _fail(USAGE, "no code on standard input")
+    # every condition for writing the token is checked before the code is read or used
     try:
-        status, answer = redeem(kernel, code)
-    except (OSError, ValueError):
-        return _fail(UNREACHABLE, "the kernel is not reachable")
-    finally:
-        code = ""
-    if status != 200:
-        error = answer.get("error_id") if isinstance(answer, dict) else None
-        error = error if isinstance(error, str) and ERROR_RE.fullmatch(error) else "unknown"
-        if 400 <= status < 500 and (error.startswith("invitation.") or error == "claim.invalid"):
-            return _fail(REFUSED, f"the code was refused ({error}); ask the agent's sponsor for a new one")
-        return _fail(UNREACHABLE, f"the kernel answered {status} ({error})")
-    token = answer.get("token") if isinstance(answer, dict) else None
-    account = answer.get("account") if isinstance(answer, dict) else None
-    if not (isinstance(token, str) and TOKEN_RE.fullmatch(token) and isinstance(account, str)):
-        return _fail(UNREACHABLE, "the kernel's answer was not understood")
-    if account != args.account:
-        token = ""
-        return _fail(OTHER_ACCOUNT, "the code belongs to another account; nothing was written. Its token stays "
-                                    "valid until the sponsor issues a new code or switches that account off")
+        target = Target(home)
+    except NotWritable as exc:
+        return _fail(NOT_WRITABLE, f"{exc}. The code was not used.")
     try:
-        path = write_token(home, token)
-    except OSError as exc:
-        return _fail(UNREACHABLE, f"the token could not be written: {exc.strerror or exc}")
+        code = read_code()
+        if not CODE_RE.fullmatch(code):
+            return _fail(USAGE, "no code on standard input")
+        try:
+            status, answer = redeem(kernel, code)
+        except (OSError, ValueError):
+            return _fail(UNREACHABLE, "the kernel is not reachable")
+        finally:
+            code = ""
+        if status != 200:
+            error = answer.get("error_id") if isinstance(answer, dict) else None
+            error = error if isinstance(error, str) and ERROR_RE.fullmatch(error) else "unknown"
+            if 400 <= status < 500 and (error.startswith("invitation.") or error == "claim.invalid"):
+                return _fail(REFUSED, f"the code was refused ({error}); ask the agent's sponsor for a new one")
+            return _fail(UNREACHABLE, f"the kernel answered {status} ({error})")
+        token = answer.get("token") if isinstance(answer, dict) else None
+        account = answer.get("account") if isinstance(answer, dict) else None
+        if not (isinstance(token, str) and TOKEN_RE.fullmatch(token) and isinstance(account, str)):
+            return _fail(UNREACHABLE, "the kernel's answer was not understood")
+        if account != args.account:
+            token = ""
+            return _fail(OTHER_ACCOUNT, "the code belongs to another account; nothing was written. The kernel "
+                                        "decides whether a new code ends that account's current token; until "
+                                        "then treat it as valid")
+        try:
+            path = target.write(token)
+        except OSError as exc:
+            return _fail(TOKEN_LOST, f"the code is used, but the token could not be written "
+                                     f"({exc.strerror or exc}); it is lost here. Stop the agent and ask the "
+                                     "sponsor for a new code. The kernel decides whether a new code ends the "
+                                     "current token; until then treat both as valid")
+        finally:
+            token = ""
     finally:
-        token = ""
+        target.close()
     expires = answer.get("expires") if isinstance(answer.get("expires"), str) else "?"
     print(f"enrolled {args.agent}: token of account {args.account} in {path}, valid until {expires[:40]}")
     return OK

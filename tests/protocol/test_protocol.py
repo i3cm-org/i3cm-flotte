@@ -728,7 +728,7 @@ class FakeKernel:
     def __init__(self):
         self.requests: list[tuple[str, str, dict, object]] = []
         self.status = 200
-        self.redeem: tuple[int, dict] = (409, {"error_id": "invitation.unknown"})
+        self.redeem: tuple[int, dict] = (401, {"error_id": "invitation.unknown"})
         kernel = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -888,7 +888,7 @@ class Enrolment(unittest.TestCase):
         self.assertNotIn(CANARY, proc.stdout + proc.stderr)
 
     def test_refused_and_wrong_calls(self):
-        self.kernel.redeem = (409, {"error_id": "invitation.used"})
+        self.kernel.redeem = (401, {"error_id": "invitation.used"})
         self.assertEqual(self.enroll().returncode, 3)
         self.assertEqual(self.enroll("inv_code-1").returncode, 2, "a code as an argument is refused")
         self.assertEqual(self.enroll(code="").returncode, 2)
@@ -900,6 +900,53 @@ class Enrolment(unittest.TestCase):
         self.assertFalse(os.path.exists(self.token_file()))
         self.assertEqual(len([r for r in self.kernel.requests if r[1] == "/v1/invitations/redeem"]), 1,
                          "wrong calls never reach the kernel")
+
+    def redeems(self) -> int:
+        return len([r for r in self.kernel.requests if r[1] == "/v1/invitations/redeem"])
+
+    def test_nothing_is_redeemed_unless_the_token_can_be_written(self):
+        self.kernel.redeem = (200, {"account": ACCOUNT_ID, "token": CANARY, "expires": "2027-03-01T00:00:00Z"})
+        home = os.path.join(self.homes, "alpha")
+        config = os.path.join(home, ".config")
+        # ~/.config is a file, not a directory
+        with open(config, "w", encoding="ascii") as fh:
+            fh.write("x")
+        self.assertEqual(self.enroll().returncode, 7)
+        os.unlink(config)
+        # ~/.config is open to others
+        os.mkdir(config, 0o755)
+        os.chmod(config, 0o755)
+        self.assertEqual(self.enroll().returncode, 7)
+        os.rmdir(config)
+        # the home is not writable
+        os.chmod(home, 0o500)
+        try:
+            proc = self.enroll()
+        finally:
+            os.chmod(home, 0o700)
+        self.assertEqual(proc.returncode, 7, proc.stderr)
+        self.assertIn("not used", proc.stderr)
+        self.assertEqual(self.redeems(), 0, "the code is never used when the token cannot be written")
+        self.assertFalse(os.path.exists(self.token_file()))
+
+    def test_token_lost_after_the_code_was_used(self):
+        self.kernel.redeem = (200, {"account": ACCOUNT_ID, "token": CANARY, "expires": "2027-03-01T00:00:00Z"})
+        blocker = self.token_file()
+        os.makedirs(os.path.join(blocker, "x"), 0o700)
+        os.chmod(os.path.dirname(os.path.dirname(blocker)), 0o700)
+        os.chmod(os.path.dirname(blocker), 0o700)
+        proc = self.enroll()
+        self.assertEqual(proc.returncode, 8, proc.stderr)
+        self.assertEqual(self.redeems(), 1)
+        self.assertNotIn(CANARY, proc.stdout + proc.stderr)
+        self.assertEqual(sorted(os.listdir(os.path.dirname(blocker))), ["token"], "no temporary file is left")
+
+    def test_unexpected_argument_is_not_echoed(self):
+        proc = self.enroll("--", "secret-looking-code-9")
+        self.assertEqual(proc.returncode, 2)
+        self.assertNotIn("secret-looking-code-9", proc.stdout + proc.stderr)
+        proc = self.enroll("--acc", ACCOUNT_ID)
+        self.assertEqual(proc.returncode, 2, "no abbreviated options")
 
 
 if __name__ == "__main__":
