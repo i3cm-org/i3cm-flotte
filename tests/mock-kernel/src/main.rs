@@ -6,7 +6,15 @@
 //!
 //! What it serves:
 //! - `POST /v1/modules/flotte/ops/{op}`: the module's operations (data sources included), with
-//!   `Idempotency-Key` replay, run through the module's own logic on an in-memory tenant.
+//!   `Idempotency-Key` replay, run through the module's own logic on an in-memory tenant. The
+//!   answer of an operation marked `secretResult` is never kept: a repeat answers
+//!   `409 idempotency.secret_result`. A token made in a browser session gets
+//!   `agent.token_required` from the agent account functions.
+//! - `POST /v1/orders {"ops"}`: an order of the caller with the kernel's rights and the module's
+//!   `before` hook; the pane routes count a link of `flotte:Session.account` only when the agent
+//!   account wrote it itself.
+//! - `POST /v1/invitations/redeem {"secret"}` (no token, `X-I3cm-Request: 1`): a redemption
+//!   code of an agent account of the module, once, for a token of 90 days.
 //! - `GET /v1/filters/{ns:name}/events?after=&wait=`: filter events with long-poll; an old cursor
 //!   gets `410 events.gone`; without `after` only the head.
 //! - `GET /v1/agents/{account}/pane` and `POST /v1/agents/{account}/pane/keys`: the pane routes.
@@ -20,7 +28,8 @@
 //!   refused for the module's types), in the answer forms of the kernel: object reads without
 //!   `references` except from the batch with `references: true`, lists as bare arrays of summaries.
 //! - `GET /v1/ui/pages`: the module's pages as the kernel would list them for the caller.
-//! - `/mock/...`: test control (accounts, assignments, clock, schedule, audit, events).
+//! - `/mock/...`: test control (accounts, assignments, clock, schedule, audit, events, and a dump
+//!   of the tenant with every version for the search of a marker).
 //!
 //! Rights of the pane routes (caller's profiles on the session's room or above):
 //!
@@ -230,7 +239,8 @@ fn token(req: &Request) -> Option<&str> {
 }
 
 fn caller(s: &State, req: &Request) -> Option<String> {
-    s.tokens.get(token(req)?).cloned()
+    let t = token(req)?;
+    s.tokens.get(t).cloned().or_else(|| s.k.token_account(t))
 }
 
 fn split(path: &str) -> Vec<&str> {
@@ -318,6 +328,7 @@ fn control(s: &mut State, req: &Request, p: &[&str]) -> Response {
             ok(json!({}))
         }
         ("GET", "audit") => ok(json!({ "audit": s.k.w.borrow().audit.clone() })),
+        ("GET", "dump") => ok(s.k.dump()),
         ("GET", "rooms") => {
             let w = s.k.w.borrow();
             ok(json!({ "root": w.root, "flotte": w.flotte, "carrier": w.carrier }))
@@ -334,15 +345,36 @@ fn handle(s: &mut State, req: &Request) -> Response {
     if p.first() == Some(&"mock") {
         return control(s, req, &p);
     }
+    // redeeming takes no token, but the header every changing request without one carries
+    if req.method == "POST" && p.as_slice() == ["v1", "invitations", "redeem"] {
+        if req.headers.get("x-i3cm-request").map(String::as_str) != Some("1") {
+            return refuse(400, "request.header_required", "X-I3cm-Request: 1 expected");
+        }
+        let Some(secret) = req.body.get("secret").and_then(Value::as_str) else {
+            return refuse(400, "invitation.bad_request", "{\"secret\"} expected");
+        };
+        return match s.k.redeem(secret) {
+            Ok(v) => ok(v),
+            Err(e) => fail(&e),
+        };
+    }
     let Some(who) = caller(s, req) else {
         return refuse(401, "auth.invalid_token", "no or unknown bearer token");
     };
     match (req.method.as_str(), p.as_slice()) {
         ("POST", ["v1", "modules", "flotte", "ops", op]) => {
             let key = req.headers.get("idempotency-key").cloned();
+            let secret = flotte_logic::op_def(op).is_some_and(|d| d.secret_result);
             if let Some(k) = &key
                 && let Some((status, body)) = s.replay.get(&(who.clone(), k.clone()))
             {
+                if secret {
+                    return refuse(
+                        409,
+                        "idempotency.secret_result",
+                        "the answer carried a secret and is not kept",
+                    );
+                }
                 return Response {
                     status: *status,
                     body: body.clone(),
@@ -354,15 +386,22 @@ fn handle(s: &mut State, req: &Request) -> Response {
             } else {
                 req.body.clone()
             };
-            let r = match s.k.call(&who, op, params, Via::Request) {
+            let browser = token(req).is_some_and(|t| s.browser.contains(t));
+            let r = match s.k.call_as(&who, op, params, Via::Request, browser) {
                 Ok(v) => ok(v),
                 Err(e) => fail(&e),
             };
             if let Some(k) = key {
-                s.replay.insert((who, k), (r.status, r.body.clone()));
+                // a secret answer is never kept, only that the key was used
+                let kept = if secret { Value::Null } else { r.body.clone() };
+                s.replay.insert((who, k), (r.status, kept));
             }
             r
         }
+        ("POST", ["v1", "orders"]) => match s.k.order(&who, &req.body) {
+            Ok(v) => ok(json!({ "created": v })),
+            Err(e) => fail(&e),
+        },
         ("POST", ["v1", "modules", _, "ops", _]) => {
             refuse(404, "module.unknown", "only the fleet module is mocked")
         }

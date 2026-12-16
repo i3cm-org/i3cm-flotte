@@ -21,19 +21,26 @@ as a job from the kernel and claimed there.
 ## Rooms and types
 
 The module has one room, `flotte`. Below it the module's account creates one room per fleet, and
-below that one room per agent. Rights act at these rooms.
+below that one room per agent and the room `_accounts`, which holds the agent accounts the module
+makes for the fleet (the kernel never deletes an account, so they do not lie in an agent's room).
+Rights act at these rooms.
 
 | Type | Lies in | Content |
 |---|---|---|
-| `flotte:Fleet` | the fleet's room | `name` (unique), `state` (`requested`, `running`, `stopped`, `retired`), `maxAgents` (1 to 64), `profiles` (as the drone reports them), `sealKey`, `droneVersion`, `startedAt`, `droneAssignment` (the assignment of `flotte:drone` made for the bound drone), reference `drone` |
-| `flotte:Agent` | the fleet's room | `name` (unique in the room), `slot`, `profile`, `state` (`active`, `removing`), references `fleet` and `account` |
+| `flotte:Fleet` | the fleet's room | `name` (unique), `state` (`requested`, `running`, `stopped`, `retired`), `maxAgents` (1 to 20: a person sponsors at most 20 agent accounts of one module), `profiles` (as the drone reports them), `sealKey`, `droneVersion`, `startedAt`, `droneAssignment` (the assignment of `flotte:drone` made for the bound drone), `accountsRoom` (the room `_accounts`), reference `drone` |
+| `flotte:Agent` | the fleet's room | `name` (unique in the room), `slot`, `profile`, `state` (`active`, `removing`), `accountAssignment` (the assignment of `flotte:agent` made for the agent's account), references `fleet` and `account` (the account meant for the agent) |
 | `flotte:Session` | the agent's room | `state` (`stopped`, `starting`, `running`, `trust_prompt`, `auth_prompt`, `exited`), `stateSince`, `paneRef`, `startedAt`, `mailSince`, the report counters `reportDay`, `reportCount`, `lastReportAt`, `holders` (the pane profiles assigned for this run, `<mode>:<account>:<assignment>`), `agentName` and `accountId` (copied for holders of a pane profile, who may read neither the agent nor its account), references `agent`, `account`, `startedBy` |
 | `flotte:Screen` | the agent's room | the last snapshot in the text `flotte:screen`, `at`, `paneRef`, reference `session`; earlier snapshots are versions |
 | `flotte:Job` | the agent's room | `kind` (`screen`, `start`, `stop`, `keys`, `enroll`, `wipe`), `state` (`open`, `claimed`, `done`, `failed`, `expired`, `unknown`), `requestedAt`, `claimedAt`, `closedAt`, `paneRef`, `payload` and `enter` for inputs, `error` (`pane_changed`, `host_down`, `rejected`, `not_running`, `drone_timeout`, `stale_key`, `code_expired`), references `session` and `requestedBy` |
 | `flotte:AdminRight`, `flotte:StartRight`, `flotte:ShareRight`, `flotte:DroneRight` | — | markers: no object of them exists; `create` on one in a profile means "may call these operations here" |
 
 Every object of the module is written only by the module's own account inside an operation; a
-direct write through the object API is refused (`flotte.managed`). Names of fleets and agents
+direct write through the object API is refused (`flotte.managed`, by the `before` hook `guard`).
+One write is let through: the account in `Agent.account` links the reference `account` of that
+agent's own session to itself (`POST /v1/orders` with `{"op": "link", "reference":
+"flotte:Session.account", "from": <session>, "to": <own account>}`). That is how an agent registers
+its pane. Unlinking it, linking it to another account or at another session, and any other write
+by the agent are refused; only the module ends a registration. Names of fleets and agents
 match `[a-z0-9][a-z0-9-]{0,39}`.
 
 ## Operations
@@ -49,16 +56,18 @@ through `call`, a hook or a schedule. Those marked *person* are also `humanOnly`
 | `bindDrone` | fleet administrator, person | `fleet`, `drone` | binds a drone account, assigns it the profile `drone` at the fleet's room; a new binding ends the old one |
 | `retireFleet` | fleet administrator, person | `fleet` | refused while the fleet has agents (`flotte.fleet_not_empty`); ends the drone's profile |
 | `addAgent` | fleet administrator, person | `fleet`, `name`, `profile` | agent with the lowest free slot, its session and room |
-| `linkAccount` | fleet administrator, person | `agent`, `account` | the agent account its pane is found by |
-| `removeAgent` | fleet administrator, person | `agent` | a `wipe` job; the slot is free once the drone has wiped the home |
+| `createAccount` | fleet administrator, person, with a token of their own | `agent` | makes the agent's account (`create-agent-account`) named `<fleet>/<agent>` in the fleet's room `_accounts`, the caller its sponsor; assigns it `flotte:agent` at the agent's room; refused if the agent has an account (`flotte.account_exists`) |
+| `issueCode` | the account's sponsor, person, with a token of their own | `agent` | a redemption code for the agent's account, 60 minutes, once (`issue-redeem-code`); answers `code` and `expires`. Marked `secretResult`: the kernel never keeps the answer, and a repeat with the same `Idempotency-Key` answers `409 idempotency.secret_result` |
+| `linkAccount` | fleet administrator, person | `agent`, `account` | makes an agent account the module did not make the agent's account: assigns it `flotte:agent` at the agent's room; an earlier account loses its assignment and its registration, and is switched off if the module made it. It registers nothing: the agent does that with its own token |
+| `removeAgent` | fleet administrator, person | `agent` | a `wipe` job; the slot is free once the drone has wiped the home. An account the module made is switched off and its tokens end; it stays in `_accounts` |
 | `startSession`, `stopSession` | operator of the fleet | `agent` | a `start` or `stop` job; the starter holds `paneOwner` at the agent's room for the run |
 | `showPane` | reader of the session; only through `GET /v1/agents/{account}/pane` | `agent`, `object` (from the kernel) | the last snapshot in `text` with its age; asks the drone for a new one when it is older than 10 s (within a daily budget, counted over the session's own jobs); without a pane profile no `text`, but `reason: "no_screen_right"` |
 | `sendKeys` | writer of the session; only through `POST /v1/agents/{account}/pane/keys` | `agent`, `object` (from the kernel), `keys` (at most 1,024 characters, no control characters), `enter` | a `keys` job; the drone types it only within 30 s |
 | `sharePane`, `unsharePane` | holder of `paneOwner`, person | `agent`, `to` (a person), `mode` (`read`, `write`) | assigns or ends `paneViewer` or `paneWriter` |
 | `registerDrone` | the bound drone | `fleet`, `profiles`, `droneVersion` | the fleet runs; sessions that ran count as `exited` |
-| `claimJob`, `reportJob` | the bound drone | `job`; `outcome`, `error`, `state`, `paneRef`, `screen` | claims a job, closes it with its outcome; for an input the drone reports the screen a second after typing |
+| `claimJob`, `reportJob` | the bound drone | `job`; `outcome`, `error`, `state`, `paneRef`, `screen` | claims a job (the answer names the session and the agent's account, ids only), closes it with its outcome; for an input the drone reports the screen a second after typing |
 | `reportState` | the bound drone | `session`, `state`, `paneRef`, `mailSince` (missing: unchanged, `null`: cleared), `screen` | a session's state; at most 200 reports per session and UTC day, 30 s apart unless the change needs a person |
-| `overview` | data source | `fleet` (optional) | what the caller may see of fleets, agents and sessions, with the actions offered; without `fleet` also `shared`: sessions shared with the caller whose fleet it cannot see |
+| `overview` | data source | `fleet` (optional) | what the caller may see of fleets, agents and sessions, with the actions offered; per session `registered` (`true`, `false`, or `null` when the caller cannot read the account); for a fleet administrator per agent `accountInfo` of an account the module made (`active`, `tokens`, `tokenExpires`, `redeemedAt`, `attemptsAfterUse`, `lastUsed`, never a code or a token); without `fleet` also `shared`: sessions shared with the caller whose fleet it cannot see |
 | `jobs` | data source | `session`, `limit` | the last jobs of a session with their outcome |
 
 The kernel routes `GET /v1/agents/{account}/pane` and `POST /v1/agents/{account}/pane/keys`
@@ -134,6 +143,7 @@ Errors carry `error_id`, `description`, `hint`, `params`. The module's own:
 | `flotte.managed` | 422 | a direct write to the module's objects |
 | `flotte.bad_account`, `flotte.bad_drone`, `flotte.human_required`, `flotte.unknown_profile` | 422 | the account or profile named does not fit |
 | `flotte.name_taken`, `flotte.no_slot`, `flotte.fleet_not_empty` | 409 | name used, no free slot, agents left |
+| `flotte.account_exists`, `flotte.no_account` | 409 | the agent has an account already, or none yet |
 | `flotte.not_bound`, `flotte.fleet_retired`, `flotte.fleet_not_running` | 409 | the drone is not the fleet's drone, or the fleet is retired or not running |
 | `flotte.session_running`, `flotte.session_not_running`, `flotte.input_pending`, `flotte.agent_removed` | 409 | the session or agent cannot do this now |
 | `flotte.job_taken`, `flotte.job_expired`, `flotte.job_not_claimable`, `flotte.job_not_claimed`, `flotte.job_closed` | 409 | the job cannot be claimed or reported in its state |
@@ -157,3 +167,35 @@ What the caller may not see is answered like a missing object: `404 rights.denie
 
 Tests run in CI only: `.github/workflows/module.yml` (logic, component, UI tests),
 `drone.yml` (drone image with its integration tests), `test-image.yml` (pane host).
+
+## The agent's account and the registration of its pane
+
+The kernel's pane routes find a session by `Session.account`, and they count that link only when
+the agent account wrote it itself. The module never writes it; it only ends it (`linkAccount`,
+`removeAgent`). So a pane can be shown only after the agent has proved, with its own token, that
+it is the account meant for the agent (`Agent.account`).
+
+1. A fleet administrator makes the account with `createAccount` (or names an existing one with
+   `linkAccount`). `createAccount` and `issueCode` need a token of the caller's own: the kernel
+   refuses them from a browser session (`agent.token_required`), and a person sponsors at most 20
+   agent accounts of one module (`agent.module_limit`).
+2. The agent's first start makes its home in the pane host; without a token the pane is started
+   but not registered.
+3. The sponsor gets a code with `issueCode` (60 minutes, once). Whoever runs the fleet stops the
+   agent and enters the code with `i3cm-flotte-enroll` (see
+   [../operator/panehost.md](../operator/panehost.md)); the token (90 days) goes to
+   `~/.config/i3cm/token` in the agent's home.
+4. At every start the pane host runs `i3cm-flotte-register` for the agent, before its program:
+   it links the session to the agent's account with the agent's token. The drone gives the pane
+   host only the ids of the session and the account (from `claimJob`).
+
+A token is renewed the same way, with a new code while the agent rests; a new code ends the open
+one. No code and no token is ever written to an object, a version, a job, a log or a command line.
+
+| Kernel error | When |
+|---|---|
+| `agent.token_required` (403) | `createAccount` or `issueCode` from a browser session |
+| `agent.not_sponsor` (404) | `issueCode` by someone other than the account's sponsor |
+| `agent.module_limit` (409) | a 21st agent account of the same sponsor |
+| `agent.inactive` (409) | `issueCode` for a switched-off account |
+| `idempotency.secret_result` (409) | `issueCode` repeated with the same `Idempotency-Key` |

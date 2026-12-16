@@ -1,0 +1,4 @@
+#!/bin/sh
+# Runs i3cm-flotte-enroll from the installed package; -I keeps the environment and the
+# current directory out of Python's module search.
+exec /usr/bin/python3 -I -B /opt/i3cm-flotte/panehost/enroll.py "$@"

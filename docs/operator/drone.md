@@ -92,3 +92,12 @@ before they are reported.
 docker build -f image/Dockerfile.drone .                 # tests, then the runtime image
 docker build -f image/Dockerfile.drone --target test .   # tests only
 ```
+
+## Registration of panes
+
+When the drone starts a session it passes the pane host the ids of the session and of the agent's
+account (from the job it claimed; ids, no secrets). The pane host lets the agent register its pane
+with its own token before the program starts; a start takes up to 25 s for that. If the agent is
+not registered, the session runs anyway and the drone writes one line to its log (`not registered`
+with the reason); the page shows "not registered". Give the pane host `--kernel` (or
+`I3CM_FLOTTE_KERNEL`) and enrol each agent as described in [panehost.md](panehost.md).

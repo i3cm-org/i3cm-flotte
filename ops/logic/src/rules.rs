@@ -16,9 +16,10 @@ pub fn name_ok(s: &str) -> bool {
 
 /// Characters one input may have at most (the kernel's pane route has the same limit).
 pub const MAX_KEYS: usize = 1024;
-/// Slots of a fleet: default and upper limit.
+/// Slots of a fleet: default and upper limit. A person sponsors at most 20 agent accounts of one
+/// module, so a fleet has at most 20 slots.
 pub const DEFAULT_MAX_AGENTS: i64 = 10;
-pub const MAX_AGENTS_LIMIT: i64 = 64;
+pub const MAX_AGENTS_LIMIT: i64 = 20;
 /// Start profiles a drone may report at most.
 pub const MAX_PROFILES: usize = 32;
 

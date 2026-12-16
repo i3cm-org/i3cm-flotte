@@ -502,19 +502,31 @@ impl Drone {
                 self.report(&id, outcome);
             }
             "start" => {
-                if self.claim(&id).is_none() {
-                    return;
-                }
-                let mut r = self.host.create(&agent.name, agent.slot, &agent.profile);
+                let Some(c) = self.claim(&id) else { return };
+                // ids of the kernel, no secrets: the agent registers its pane with them
+                let text = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                let (sid, account) = (text("session"), text("account"));
+                let create = || {
+                    self.host
+                        .create(&agent.name, agent.slot, &agent.profile, &sid, &account)
+                };
+                let mut r = create();
                 if r.as_ref().is_err_and(|e| e.is("exists")) {
                     // a dead pane of an earlier run still counts as a session
                     let _ = self.host.stop(&agent.name);
-                    r = self.host.create(&agent.name, agent.slot, &agent.profile);
+                    r = create();
                 }
                 let outcome = match r {
-                    Ok(pane_ref) => {
-                        self.set_reported(&session, "running", &pane_ref);
-                        json!({ "outcome": "done", "state": "running", "paneRef": pane_ref })
+                    Ok(started) => {
+                        if !started.registered {
+                            // only in the trace: the page sees it on the session's reference
+                            log(&format!(
+                                "start {id}: pane of {} not registered ({})",
+                                agent.name, started.reason
+                            ));
+                        }
+                        self.set_reported(&session, "running", &started.pane_ref);
+                        json!({ "outcome": "done", "state": "running", "paneRef": started.pane_ref })
                     }
                     Err(e) => Self::host_failure(&e),
                 };

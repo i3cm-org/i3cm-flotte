@@ -31,6 +31,10 @@ export interface AgentView {
   profile: string;
   state: string;
   account: string | null;
+  /** whether the agent registered its pane itself; null when the caller cannot tell */
+  registered?: boolean | null;
+  /** the state of an account the module made, for its sponsor: never a code or a token */
+  accountInfo?: { active?: boolean; tokens?: number; tokenExpires?: string | null } | null;
   session?: SessionView;
   canStart?: boolean;
   canShare?: boolean;
@@ -74,6 +78,29 @@ export function commands(account: string): { input: string; wake: string; show: 
     input: `i3cm sendkeys ${account} --enter -`,
     wake: `i3cm sendkeys ${account} --enter -- "${WAKE_LINE}"`,
     show: `i3cm showpane ${account}`,
+  };
+}
+
+/** Agent names as the module takes them; anything else gets no command line. */
+const AGENT_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
+
+/** A line that sends the caller's own token from its file to curl without putting it on a
+ * command line, for an operation the kernel takes only with a token of the caller's own. */
+function opLine(op: string, agent: string): string {
+  return `printf 'header = "Authorization: Bearer %s"\n' "$(cat ~/.config/i3cm/token)" | curl -sS -K - `
+    + `-H 'Content-Type: application/json' -d '{"agent":"${agent}"}' "$I3CM_SERVER/v1/modules/flotte/ops/${op}"`;
+}
+
+/** The command lines for an agent's own account: make it, issue a code (its sponsor only), and
+ * redeem the code where the fleet runs. None for ids or names that are not ones. */
+export function accountCommands(agent: string, name: string, account: string | null):
+  { create?: string; code?: string; enroll?: string } | null {
+  if (!ACCOUNT_ID.test(agent) || !AGENT_NAME.test(name)) return null;
+  if (!account) return { create: opLine("createAccount", agent) };
+  if (!ACCOUNT_ID.test(account)) return null;
+  return {
+    code: opLine("issueCode", agent),
+    enroll: `docker exec -i <container> i3cm-flotte-enroll --agent ${name} --account ${account}`,
   };
 }
 
@@ -330,6 +357,9 @@ export class FlotteMain extends FlottePage {
       // the pane routes go through the agent's account; without one there is nothing to show
       box.append(el("p", { class: "flotte-no-account" }, this.t("flotte-ui-no-account")));
     } else {
+      if (a.registered === false) {
+        box.append(el("p", { class: "flotte-not-registered" }, this.t("flotte-ui-not-registered")));
+      }
       box.append(el("div", { class: "flotte-actions" },
         el("button", { type: "button", "data-do": "show", onclick: () => { void this.show(a); void this.jobs(a); } }, this.t("flotte-ui-refresh"))),
         this.screenOf(a));
@@ -426,7 +456,7 @@ export class FlotteFleets extends FlottePage {
     const d = this.data;
     if (!d) return;
     const name = el("input", { type: "text", "aria-label": this.t("flotte-ui-fleet-name") }) as HTMLInputElement;
-    const max = el("input", { type: "number", min: "1", max: "64", value: "10", "aria-label": this.t("flotte-ui-max-agents") }) as HTMLInputElement;
+    const max = el("input", { type: "number", min: "1", max: "20", value: "10", "aria-label": this.t("flotte-ui-max-agents") }) as HTMLInputElement;
     const create = el("section", { class: "flotte-create" }, el("h3", {}, this.t("flotte-ui-create-fleet")),
       el("label", {}, this.t("flotte-ui-fleet-name"), " ", name), el("label", {}, this.t("flotte-ui-max-agents"), " ", max),
       el("button", { type: "button", "data-do": "create", onclick: () => void this.act("createFleet", { name: name.value.trim(), maxAgents: Number(max.value) }) }, this.t("flotte-ui-create-fleet")));
@@ -463,9 +493,33 @@ export class FlotteFleets extends FlottePage {
       agents.append(el("li", { "data-agent": a.id }, link(a.id, a.name), ` · ${this.t("flotte-ui-slot")} ${a.slot} · ${a.profile} · ${this.state("Agent", a.state)} `,
         a.account ? link(a.account, a.account) : el("span", {}, acct,
           el("button", { type: "button", "data-do": "link", onclick: () => void this.act("linkAccount", { agent: a.id, account: acct.value.trim() }) }, this.t("flotte-ui-link-account"))),
-        a.state === "active" ? el("button", { type: "button", "data-do": "remove", onclick: () => { if (confirm(this.t("flotte-ui-remove-confirm"))) void this.act("removeAgent", { agent: a.id }); } }, this.t("flotte-ui-remove")) : ""));
+        a.state === "active" ? el("button", { type: "button", "data-do": "remove", onclick: () => { if (confirm(this.t("flotte-ui-remove-confirm"))) void this.act("removeAgent", { agent: a.id }); } }, this.t("flotte-ui-remove")) : "",
+        a.state === "active" ? this.accountLines(a) : ""));
     }
     box.append(agents);
+    return box;
+  }
+
+  /** Lines to copy for the agent's own account: the page holds no token of its own, and the
+   * kernel makes accounts and codes only for a person with one. */
+  private accountLines(a: AgentView): HTMLElement {
+    const box = el("div", { class: "flotte-commands", "data-account-lines": a.id });
+    const c = accountCommands(a.id, a.name, a.account);
+    if (!c) return box;
+    const line = (name: string, label: string, text: string) =>
+      el("div", { class: "flotte-command", "data-command": name },
+        el("span", {}, label), " ", el("code", {}, text), " ",
+        el("button", {
+          type: "button", "data-copy": name,
+          onclick: () => void (globalThis.navigator?.clipboard?.writeText(text) ?? Promise.resolve()).catch(() => undefined),
+        }, this.t("flotte-ui-copy")));
+    if (c.create) box.append(line("create", this.t("flotte-ui-command-create-account"), c.create));
+    if (c.code) box.append(line("code", this.t("flotte-ui-command-issue-code"), c.code));
+    if (c.enroll) box.append(line("enroll", this.t("flotte-ui-command-enroll"), c.enroll));
+    const info = a.accountInfo;
+    if (info && info.tokenExpires) {
+      box.append(el("p", { class: "flotte-token-expires" }, `${this.t("flotte-ui-token-expires")} ${info.tokenExpires}`));
+    }
     return box;
   }
 }

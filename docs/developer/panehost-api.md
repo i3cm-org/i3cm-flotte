@@ -36,7 +36,7 @@ other implementation can be checked against them.
   a command line, an argument vector, a path or an environment.
 - **Agent names** match `[a-z0-9][a-z0-9-]{0,39}`.
 - **Slots:** each agent has a slot from 0 to `--max-agents` − 1 (default 10,
-  at most 64). An agent keeps its slot until it is removed; no two agents
+  at most 20). An agent keeps its slot until it is removed; no two agents
   share one. The pane host keeps the slots in its own file next to the homes,
   never inside a home.
 - **`paneRef`** identifies one run of one pane:
@@ -86,7 +86,7 @@ Success is status 200. Errors are a JSON object:
 | GET | `/v1/health` | — | `{"version", "sessions", "agents", "maxAgents"}`: running sessions, agents with a slot, slots. |
 | GET | `/v1/profiles` | — | Object from profile name to description. |
 | GET | `/v1/sessions` | — | Array with one record per agent (below), with or without a session. |
-| POST | `/v1/sessions` | `{"agent": "alpha", "slot": 0, "profile": "demo-agent"}` | `{"agent", "slot", "paneRef"}` |
+| POST | `/v1/sessions` | `{"agent": "alpha", "slot": 0, "profile": "demo-agent"}`, optionally `"session"` and `"account"` (ids) | `{"agent", "slot", "paneRef", "registered", "reason"}` |
 | DELETE | `/v1/sessions/{agent}` | — | `{"ok": true}` — ends the agent's tmux server and checks that it is gone; the home and the slot stay. 404 if no server was running. |
 | GET | `/v1/panes/{pane}/capture?escapes=1&agent=…&ref=…` | — | `{"content", "paneRef", "state", "dead"}` |
 | POST | `/v1/panes/{pane}/text` | `{"agent": "alpha", "text": "y", "paneRef": "…"}` | `{"ok": true}` |
@@ -103,9 +103,26 @@ most one session per agent: a second start gives 409 `exists` until the
 session is ended with `DELETE /v1/sessions/{agent}`.
 
 The session program runs in the agent's home with a fixed environment: `PATH`,
-`HOME`, `TMPDIR` and `TMUX_TMPDIR` in the home, and `LANG`. Nothing is taken
-over from the pane host's own environment; tmux adds its own `TMUX` and
-`TMUX_PANE` for its server.
+`HOME`, `TMPDIR` and `TMUX_TMPDIR` in the home, `LANG`, and `I3CM_TOKEN_FILE`
+(`~/.config/i3cm/token` in the home), `I3CM_SERVER` and `I3CM_TENANT` when the
+pane host was given `--kernel` and `--tenant`. Nothing is taken over from the
+pane host's own environment; tmux adds its own `TMUX` and `TMUX_PANE` for its
+server.
+
+The body may carry `session` and `account`, the kernel's ids of the agent's
+session and of its account (both or neither; ids only, never a secret). With
+them the pane host runs `i3cm-flotte-register` for the agent before the
+program starts (at most 10 s): it links the session to the account with the
+token in the agent's home. The program starts either way. The answer says how
+it went:
+
+```json
+{"agent": "alpha", "slot": 0, "paneRef": "4711:$0:1767268800:%0", "registered": false, "reason": "no_token"}
+```
+
+`reason` is `no_account` (no ids given), `no_token` (no token file),
+`unreachable` (no kernel address, or the kernel did not answer) or `refused`
+(the kernel refused the link). The token never appears in an answer or a log.
 
 ### Session record
 

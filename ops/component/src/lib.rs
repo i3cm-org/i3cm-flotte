@@ -53,6 +53,21 @@ impl Host for Kernel<'_> {
             .map_err(|e| e.to_string())?;
         Ok(since.as_millis() as i64)
     }
+    fn create_agent_account(&self, name: &str, room: &str) -> Result<String, String> {
+        self.0.create_agent_account(name, room)
+    }
+    fn issue_redeem_code(&self, account: &str, ttl_minutes: u32) -> Result<Value, String> {
+        parse(self.0.issue_redeem_code(account, ttl_minutes))
+    }
+    fn deactivate_account(&self, account: &str) -> Result<(), String> {
+        self.0.deactivate_account(account)
+    }
+    fn revoke_tokens(&self, account: &str) -> Result<u32, String> {
+        self.0.revoke_tokens(account)
+    }
+    fn account_info(&self, account: &str) -> Result<Value, String> {
+        parse(self.0.account_info(account))
+    }
 }
 
 impl Guest for Flotte {

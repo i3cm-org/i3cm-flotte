@@ -96,7 +96,8 @@ def check_text(text) -> str:
 class AgentTmux:
     """The tmux server of one agent, on a socket in the agent's home."""
 
-    def __init__(self, binary: str, home: str, name: str, conf: str = CONF, timeout: float = TMUX_TIMEOUT):
+    def __init__(self, binary: str, home: str, name: str, conf: str = CONF, timeout: float = TMUX_TIMEOUT,
+                 extra_env: dict[str, str] | None = None):
         if not os.path.isabs(binary):
             raise ValueError("tmux must be given with an absolute path")
         if not os.path.isabs(home):
@@ -108,15 +109,18 @@ class AgentTmux:
         self.timeout = timeout
         self.socket = os.path.join(home, STATE_DIR, SOCKET_NAME)
         self.agent = AsAgent(home)
+        self.extra_env = dict(extra_env or {})
 
     def env(self) -> dict[str, str]:
-        """The complete environment of tmux and of the session program."""
+        """The complete environment of tmux and of the session program (with the kernel's address,
+        tenant and the path of the token file, when the pane host knows them)."""
         return {
             "PATH": FIXED_PATH,
             "HOME": self.home,
             "TMPDIR": os.path.join(self.home, STATE_DIR, "tmp"),
             "TMUX_TMPDIR": os.path.join(self.home, STATE_DIR),
             "LANG": "C.UTF-8",
+            **self.extra_env,
         }
 
     def _run(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:

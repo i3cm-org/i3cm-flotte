@@ -4,7 +4,9 @@
 They start the pane host as a separate program and speak to it only over its
 Unix socket. They never import the pane host's code, so they hold for any
 implementation of the protocol. The program is taken from the environment
-variable PANEHOST (default ``i3cm-flotte-panehost``); tmux must be installed.
+variable PANEHOST (default ``i3cm-flotte-panehost``), the enrolment tool from
+ENROLL (default ``i3cm-flotte-enroll``); tmux must be installed. A small fake
+kernel on 127.0.0.1 answers the agents' registration and the redemption of codes.
 
 Every test runs its own pane host with its own socket, homes and profiles in a
 temporary directory, and never touches the default tmux server of the account.
@@ -20,11 +22,21 @@ import shutil
 import socket
 import subprocess
 import sys
+import stat
 import tempfile
+import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PANEHOST = shlex.split(os.environ.get("PANEHOST", "i3cm-flotte-panehost"))
+ENROLL = shlex.split(os.environ.get("ENROLL", "i3cm-flotte-enroll"))
+# a marker in place of a real token: it must appear nowhere but in the token file and the
+# Authorization header the fake kernel receives
+CANARY = "canary-token-7f3a9c1e"
+SESSION_ID = "0190a0b0-0000-7000-8000-00000000000a"
+ACCOUNT_ID = "0190a0b0-0000-7000-8000-00000000000b"
+OTHER_ID = "0190a0b0-0000-7000-8000-00000000000c"
 TMUX = shutil.which("tmux")
 
 
@@ -78,7 +90,8 @@ def wait_for(fn, timeout=8.0, step=0.1):
 class PaneHostProcess:
     """One pane host on its own socket, homes and profiles."""
 
-    def __init__(self, tmp: str, max_agents: int | None = None, env: dict | None = None):
+    def __init__(self, tmp: str, max_agents: int | None = None, env: dict | None = None,
+                 extra: list[str] | None = None):
         self.tmp = tmp
         self.socket = os.path.join(tmp, "ph.sock")
         self.homes = os.path.join(tmp, "homes")
@@ -89,6 +102,7 @@ class PaneHostProcess:
         args = [*PANEHOST, "--socket", self.socket, "--homes", self.homes, "--profiles", profiles]
         if max_agents is not None:
             args += ["--max-agents", str(max_agents)]
+        args += extra or []
         self.log = open(os.path.join(tmp, "panehost.log"), "w+", encoding="utf-8")
         self.args, self.env = args, env if env is not None else dict(os.environ)
         self._spawn()
@@ -420,7 +434,7 @@ class OwnServers(Base):
 
 
 class StartArguments(Base):
-    """Unknown profile, bad name, slot outside 0..63 refused; extra fields start nothing."""
+    """Unknown profile, bad name, slot outside 0..19 refused; extra fields start nothing."""
 
     def test_refused(self):
         bad = [
@@ -435,7 +449,11 @@ class StartArguments(Base):
             {"agent": 7, "slot": 0, "profile": "idle"},
             {"slot": 0, "profile": "idle"},
             {"agent": "alpha", "slot": -1, "profile": "idle"},
-            {"agent": "alpha", "slot": 64, "profile": "idle"},
+            {"agent": "alpha", "slot": 20, "profile": "idle"},
+            {"agent": "alpha", "slot": 0, "profile": "idle", "session": SESSION_ID},
+            {"agent": "alpha", "slot": 0, "profile": "idle", "account": ACCOUNT_ID},
+            {"agent": "alpha", "slot": 0, "profile": "idle", "session": "x", "account": ACCOUNT_ID},
+            {"agent": "alpha", "slot": 0, "profile": "idle", "session": SESSION_ID, "account": 7},
             {"agent": "alpha", "slot": "1", "profile": "idle"},
             {"agent": "alpha", "slot": True, "profile": "idle"},
             {"agent": "alpha", "slot": 1.0, "profile": "idle"},
@@ -666,7 +684,7 @@ class MaxAgents(Base):
         for slot in (3, 0, 2):
             status, out = self.ph.call("POST", "/v1/sessions", {"agent": "agent3", "slot": slot, "profile": "idle"})
             self.assertEqual(status, 409, out)
-        self.assertEqual(self.ph.call("POST", "/v1/sessions", {"agent": "agent3", "slot": 64, "profile": "idle"})[0],
+        self.assertEqual(self.ph.call("POST", "/v1/sessions", {"agent": "agent3", "slot": 20, "profile": "idle"})[0],
                          400)
         self.assertFalse(os.path.exists(self.ph.home("agent3")))
         # A freed slot can be used again.
@@ -680,14 +698,16 @@ class MaxAgents(Base):
 
 
 class StartOptions(unittest.TestCase):
-    """--max-agents outside 1..64 and a bad socket mode stop the pane host at start."""
+    """--max-agents outside 1..20, a bad kernel address and a bad socket mode stop the pane host."""
 
     def test_refused_options(self):
         tmp = tempfile.mkdtemp(prefix="ph")
         try:
             os.mkdir(os.path.join(tmp, "homes"))
             base = [*PANEHOST, "--socket", os.path.join(tmp, "s"), "--homes", os.path.join(tmp, "homes")]
-            for extra in (["--max-agents", "0"], ["--max-agents", "65"], ["--max-agents", "x"],
+            for extra in (["--max-agents", "0"], ["--max-agents", "21"], ["--max-agents", "x"],
+                          ["--kernel", "ftp://kernel"], ["--kernel", "kernel.example"],
+                          ["--tenant", "a tenant"],
                           ["--socket-mode", "0666"], ["--homes", "relative"],
                           ["--socket", "/" + "s" * 120], ["--homes", "/" + "h" * 70]):
                 proc = subprocess.run(base + extra, capture_output=True, timeout=10)
@@ -695,6 +715,191 @@ class StartOptions(unittest.TestCase):
                 self.assertFalse(os.path.exists(os.path.join(tmp, "s")))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class FakeKernel:
+    """The two kernel calls the pane host's helpers make, on 127.0.0.1.
+
+    ``POST /v1/objects/batch`` answers the session without links; ``POST /v1/orders``
+    records the link and answers ``status`` (default 200); ``POST /v1/invitations/redeem``
+    answers ``redeem`` (a status and a body).
+    """
+
+    def __init__(self):
+        self.requests: list[tuple[str, str, dict, object]] = []
+        self.status = 200
+        self.redeem: tuple[int, dict] = (409, {"error_id": "invitation.unknown"})
+        kernel = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                size = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(size) or b"null")
+                kernel.requests.append((self.command, self.path, dict(self.headers), body))
+                if self.path == "/v1/objects/batch":
+                    status, out = 200, {"objects": [{"id": SESSION_ID, "references": {}}]}
+                elif self.path == "/v1/orders":
+                    status, out = kernel.status, ({"created": []} if kernel.status == 200
+                                                  else {"error_id": "flotte.managed"})
+                elif self.path == "/v1/invitations/redeem":
+                    status, out = kernel.redeem
+                else:
+                    status, out = 404, {"error_id": "route.not_found"}
+                data = json.dumps(out).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _write_token(home: str, token: str) -> None:
+    d = os.path.join(home, ".config", "i3cm")
+    os.makedirs(d, 0o700, exist_ok=True)
+    fd = os.open(os.path.join(d, "token"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(token)
+
+
+@unittest.skipUnless(TMUX, "tmux not installed")
+class Registration(unittest.TestCase):
+    """Before the program starts, the agent registers its pane with its own token."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ph")
+        self.kernel = FakeKernel()
+        self.ph = PaneHostProcess(self.tmp, extra=["--kernel", self.kernel.url, "--tenant", "acme"])
+
+    def tearDown(self):
+        self.ph.stop()
+        self.kernel.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def create(self, **extra) -> dict:
+        status, out = self.ph.call("POST", "/v1/sessions", {"agent": "alpha", "slot": 0, "profile": "env", **extra})
+        self.assertEqual(status, 200, out)
+        return out
+
+    def restart(self, **extra) -> dict:
+        self.assertEqual(self.ph.call("DELETE", "/v1/sessions/alpha")[0], 200)
+        return self.create(**extra)
+
+    def test_without_ids_nothing_is_asked(self):
+        out = self.create()
+        self.assertEqual((out["registered"], out["reason"]), (False, "no_account"))
+        self.assertEqual(self.kernel.requests, [])
+
+    def test_without_token(self):
+        out = self.create(session=SESSION_ID, account=ACCOUNT_ID)
+        self.assertEqual((out["registered"], out["reason"]), (False, "no_token"))
+        self.assertEqual(self.kernel.requests, [])
+        self.assertTrue(out["paneRef"], "the program starts anyway")
+
+    def test_registers_with_the_agents_token_and_never_shows_it(self):
+        self.create()
+        _write_token(self.ph.home("alpha"), CANARY)
+        out = self.restart(session=SESSION_ID, account=ACCOUNT_ID)
+        self.assertEqual(out["registered"], True, out)
+        self.assertNotIn("reason", out)
+        orders = [r for r in self.kernel.requests if r[1] == "/v1/orders"]
+        self.assertEqual(len(orders), 1)
+        _, _, headers, body = orders[0]
+        self.assertEqual(headers.get("Authorization"), "Bearer " + CANARY)
+        self.assertEqual(body, {"ops": [{"op": "link", "reference": "flotte:Session.account",
+                                         "from": SESSION_ID, "to": ACCOUNT_ID}]})
+        self.assertNotIn(CANARY, json.dumps(out))
+        self.assertNotIn(CANARY, self.ph.output())
+        # the agent's program learns where the kernel and its token are, not the token
+        envfile = os.path.join(self.ph.home("alpha"), "env")
+        self.assertTrue(wait_for(lambda: os.path.exists(envfile) and os.path.getsize(envfile) > 0))
+        with open(envfile, encoding="utf-8") as fh:
+            env = dict(line.split("=", 1) for line in fh.read().splitlines() if "=" in line)
+        self.assertEqual(env["I3CM_SERVER"], self.kernel.url)
+        self.assertEqual(env["I3CM_TENANT"], "acme")
+        self.assertEqual(env["I3CM_TOKEN_FILE"], os.path.join(self.ph.home("alpha"), ".config", "i3cm", "token"))
+        self.assertNotIn(CANARY, "".join(env.values()))
+
+    def test_refused_and_unreachable(self):
+        self.create()
+        _write_token(self.ph.home("alpha"), CANARY)
+        self.kernel.status = 404
+        out = self.restart(session=SESSION_ID, account=ACCOUNT_ID)
+        self.assertEqual((out["registered"], out["reason"]), (False, "refused"))
+        self.kernel.close()
+        out = self.restart(session=SESSION_ID, account=ACCOUNT_ID)
+        self.assertEqual((out["registered"], out["reason"]), (False, "unreachable"))
+        self.assertNotIn(CANARY, self.ph.output())
+
+
+class Enrolment(unittest.TestCase):
+    """The enrolment tool: code from standard input, token file 0600 in the agent's home."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="en")
+        self.homes = os.path.join(self.tmp, "homes")
+        os.makedirs(os.path.join(self.homes, "alpha"), 0o700)
+        self.kernel = FakeKernel()
+
+    def tearDown(self):
+        self.kernel.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def enroll(self, *args, code="inv_code-1", agent="alpha", account=ACCOUNT_ID):
+        argv = [*ENROLL, "--agent", agent, "--account", account, "--kernel", self.kernel.url,
+                "--homes", self.homes, *args]
+        return subprocess.run(argv, input=code + "\n", capture_output=True, text=True, timeout=20,
+                              env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")})
+
+    def token_file(self) -> str:
+        return os.path.join(self.homes, "alpha", ".config", "i3cm", "token")
+
+    def test_enrolled(self):
+        self.kernel.redeem = (200, {"account": ACCOUNT_ID, "token": CANARY, "expires": "2027-03-01T00:00:00Z"})
+        proc = self.enroll()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        path = self.token_file()
+        with open(path, encoding="ascii") as fh:
+            self.assertEqual(fh.read(), CANARY)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode), 0o700)
+        self.assertEqual(sorted(os.listdir(os.path.dirname(path))), ["token"], "no configuration file")
+        self.assertNotIn(CANARY, proc.stdout + proc.stderr)
+        self.assertNotIn("inv_code-1", proc.stdout + proc.stderr)
+        _, _, headers, body = self.kernel.requests[-1]
+        self.assertEqual((headers.get("X-I3cm-Request"), headers.get("Authorization")), ("1", None))
+        self.assertEqual(body, {"secret": "inv_code-1"})
+
+    def test_other_account_writes_nothing(self):
+        self.kernel.redeem = (200, {"account": OTHER_ID, "token": CANARY, "expires": "2027-03-01T00:00:00Z"})
+        proc = self.enroll()
+        self.assertEqual(proc.returncode, 5, proc.stderr)
+        self.assertFalse(os.path.exists(self.token_file()))
+        self.assertNotIn(CANARY, proc.stdout + proc.stderr)
+
+    def test_refused_and_wrong_calls(self):
+        self.kernel.redeem = (409, {"error_id": "invitation.used"})
+        self.assertEqual(self.enroll().returncode, 3)
+        self.assertEqual(self.enroll("inv_code-1").returncode, 2, "a code as an argument is refused")
+        self.assertEqual(self.enroll(code="").returncode, 2)
+        self.assertEqual(self.enroll(agent="Bad_Name").returncode, 2)
+        self.assertEqual(self.enroll(account="not-an-id").returncode, 2)
+        self.assertEqual(self.enroll(agent="beta").returncode, 6, "no home")
+        self.kernel.close()
+        self.assertEqual(self.enroll().returncode, 4)
+        self.assertFalse(os.path.exists(self.token_file()))
+        self.assertEqual(len([r for r in self.kernel.requests if r[1] == "/v1/invitations/redeem"]), 1,
+                         "wrong calls never reach the kernel")
 
 
 if __name__ == "__main__":

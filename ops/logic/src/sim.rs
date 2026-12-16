@@ -3,7 +3,11 @@
 //! rooms, the module's carrier, filter events, an audit trail, a clock that tests can move, and
 //! the kernel's side of the pane routes (`GET /v1/agents/{account}/pane`,
 //! `POST /v1/agents/{account}/pane/keys`) with `directOnly`, `humanOnly` and the rule that the
-//! pane operations run only from those routes (`operation.pane_only`).
+//! pane operations run only from those routes (`operation.pane_only`). The pane routes count a
+//! link of `flotte:Session.account` only when the agent account wrote it itself. Writes of
+//! accounts other than the carrier run the module's own `before` hook (`guard`), with the
+//! parameters the kernel gives it. Agent accounts of the module (`create-agent-account`,
+//! redemption codes, tokens of 90 days) are kept with hashes of their secrets only.
 //!
 //! It knows only what the module uses, and decides rights the way the kernel's rules describe
 //! them: a right of a profile assigned at room R covers what lies in R or below; `write`
@@ -43,6 +47,7 @@ pub fn profile_rights(name: &str) -> Vec<(&'static [&'static str], &'static [&'s
             (RW, &["flotte:Session"]),
             (C, &["flotte:ShareRight"]),
         ],
+        "flotte:agent" => vec![(RW, &["flotte:Session"])],
         "flotte:drone" => vec![
             (
                 R,
@@ -55,6 +60,32 @@ pub fn profile_rights(name: &str) -> Vec<(&'static [&'static str], &'static [&'s
                 ],
             ),
             (C, &["flotte:DroneRight"]),
+        ],
+        // not of the module: what a tenant administrator may do with the module's objects
+        "test:tenantAdmin" => vec![
+            (
+                RW,
+                &[
+                    "flotte:Fleet",
+                    "flotte:Agent",
+                    "flotte:Session",
+                    "flotte:Screen",
+                    "flotte:Job",
+                    "base:PersonAccount",
+                    "base:AgentAccount",
+                    "base:DroneAccount",
+                ],
+            ),
+            (
+                C,
+                &[
+                    "flotte:Fleet",
+                    "flotte:Agent",
+                    "flotte:Session",
+                    "flotte:Screen",
+                    "flotte:Job",
+                ],
+            ),
         ],
         // not of the module: lets a test account read accounts (as a tenant administrator would)
         "test:accountReader" => vec![(
@@ -77,7 +108,9 @@ pub const PROFILES: &[&str] = &[
     "flotte:paneWriter",
     "flotte:paneOwner",
     "flotte:drone",
+    "flotte:agent",
     "test:accountReader",
+    "test:tenantAdmin",
 ];
 
 /// Named filters of the module, as `i3cm/module.ts` declares them.
@@ -107,6 +140,44 @@ pub struct Link {
     pub reference: String,
     pub from: String,
     pub to: String,
+    /// the account whose order made the link
+    pub by: String,
+}
+
+/// A redemption code, kept by the hash of its secret only.
+#[derive(Clone, Debug)]
+pub struct Code {
+    pub account: String,
+    pub expires: i64,
+    pub used: bool,
+    pub ended: bool,
+}
+
+/// A bearer token, kept by its hash only.
+#[derive(Clone, Debug)]
+pub struct Token {
+    pub account: String,
+    pub expires: i64,
+    pub revoked: bool,
+}
+
+/// Days a token from a redemption code lives.
+pub const TOKEN_DAYS: i64 = 90;
+/// Agent accounts one person sponsors at most for one module.
+pub const MODULE_AGENTS: usize = 20;
+
+/// A hash of a secret (FNV-1a, 64 bit, twice): the world keeps no secret in the clear.
+pub fn hash(secret: &str) -> String {
+    let f = |seed: u64| {
+        secret.bytes().fold(seed, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        })
+    };
+    format!(
+        "{:016x}{:016x}",
+        f(0xcbf2_9ce4_8422_2325),
+        f(0x8422_2325_cbf2_9ce4)
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -136,6 +207,18 @@ pub struct World {
     pub audit: Vec<Value>,
     /// last `showpane` audit line per caller and agent account
     pub show_audit: BTreeMap<(String, String), i64>,
+    /// the request that started the open order: the account and whether its token was made in a
+    /// browser session
+    pub request: Option<(String, bool)>,
+    /// whether the open operation is marked `secretResult`
+    pub secret_op: bool,
+    /// redemption codes and tokens by the hashes of their secrets
+    pub codes: BTreeMap<String, Code>,
+    pub tokens: BTreeMap<String, Token>,
+    /// every committed state of every object, oldest first (the versions of the tenant)
+    pub history: Vec<Value>,
+    /// a counter for secrets
+    pub drawn: u64,
     /// objects written in the open order
     touched: BTreeSet<String>,
     /// filter membership of touched objects when the order first touched them
@@ -241,12 +324,47 @@ impl World {
     }
 
     pub fn link(&mut self, reference: &str, from: &str, to: &str) {
+        let by = self.carrier.clone();
+        self.link_by(reference, from, to, &by);
+    }
+
+    pub fn link_by(&mut self, reference: &str, from: &str, to: &str, by: &str) {
         reverse(reference);
         self.links.push(Link {
             reference: reference.into(),
             from: from.into(),
             to: to.into(),
+            by: by.into(),
         });
+    }
+
+    /// A fresh secret with a prefix, never twice the same.
+    pub fn secret(&mut self, prefix: &str) -> String {
+        self.drawn += 1;
+        let mix = |mut z: u64| {
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let seed = (self.clock as u64) ^ self.drawn.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        format!("{prefix}{:016x}{:016x}", mix(seed), mix(seed ^ 0xa5a5_a5a5))
+    }
+
+    /// The account a valid token names.
+    pub fn token_account(&self, token: &str) -> Option<String> {
+        let t = self.tokens.get(&hash(token))?;
+        (!t.revoked && t.expires > self.clock && !self.deactivated(&t.account))
+            .then(|| t.account.clone())
+    }
+
+    pub fn deactivated(&self, account: &str) -> bool {
+        self.attr(account, "deactivated").as_bool().unwrap_or(false)
+    }
+
+    /// Whether an account was made by the module (`origin` `module:flotte`).
+    pub fn module_agent(&self, account: &str) -> bool {
+        self.is(account, "base:AgentAccount")
+            && self.attr(account, "origin") == json!(crate::ORIGIN)
     }
 
     pub fn profile(&self, name: &str) -> String {
@@ -319,7 +437,7 @@ impl World {
     }
 
     /// Whether `account` has `art` on type `t` at a room in `places` (or above).
-    fn right(&self, account: &str, art: &str, t: &str, places: &[String]) -> bool {
+    pub fn right(&self, account: &str, art: &str, t: &str, places: &[String]) -> bool {
         let ups: Vec<String> = places.iter().flat_map(|r| self.up(r)).collect();
         self.assignments(account).iter().any(|(_, p, room)| {
             ups.contains(room)
@@ -469,7 +587,6 @@ impl World {
                     .to_string()
             };
             let kind = s("op");
-            // the module's guard: only its carrier writes its objects
             let target_type = match kind.as_str() {
                 "create" => op["types"]
                     .as_object()
@@ -482,14 +599,9 @@ impl World {
                     .map(|o| o.types[0].clone())
                     .unwrap_or_default(),
             };
+            // the module's `before` hook runs for every write of its types by another account
             if target_type.starts_with("flotte:") && account != self.carrier {
-                return Err(error(
-                    "flotte.managed",
-                    422,
-                    "objects of the flotte module are written only by its operations",
-                    "Use the module's operations.",
-                    json!({}),
-                ));
+                self.hook(account, op)?;
             }
             if (target_type.starts_with("base:") || target_type.is_empty())
                 && account != self.carrier
@@ -574,9 +686,15 @@ impl World {
                     if !self.objs.contains_key(&from) || !self.objs.contains_key(&to) {
                         return Err(err("object.not_found", 404));
                     }
-                    self.touch(&from);
                     let reference = s("reference");
-                    self.link(&reference, &from, &to);
+                    // a reference to one object (all of the module's) takes one link
+                    if !self.targets(&from, forward(&reference)).is_empty()
+                        && reference.starts_with("flotte:")
+                    {
+                        return Err(err("cardinality.violated", 409));
+                    }
+                    self.touch(&from);
+                    self.link_by(&reference, &from, &to, account);
                 }
                 "unlink" => {
                     let id = self.resolve(&s("id"));
@@ -610,6 +728,8 @@ impl World {
             let rooms = self.objs.get(&id).map(|o| o.rooms.clone()).unwrap_or(rooms);
             if let Some(o) = self.objs.get_mut(&id) {
                 o.version += 1;
+                let entry = json!({ "id": id, "version": o.version, "types": o.types, "attributes": o.attrs, "texts": o.texts });
+                self.history.push(entry);
             }
             for (f, _, _) in FILTERS {
                 let (a, b) = (was.iter().any(|x| x == f), now.iter().any(|x| x == f));
@@ -643,74 +763,273 @@ impl World {
             .and_then(|o| o.attrs.get(a).cloned())
             .unwrap_or(Value::Null)
     }
+
+    /// The module's `before` hook for one order operation of an account other than the carrier,
+    /// with the parameters the kernel gives it: `{phase, on, type, id, op}`, for links also
+    /// `end`, `other` and `reference`. It runs `guard` of the module on read-only handles.
+    fn hook(&self, account: &str, op: &Value) -> Result<(), String> {
+        let s = |k: &str| op.get(k).and_then(Value::as_str).unwrap_or_default();
+        let ty = |id: &str| {
+            self.objs
+                .get(id)
+                .map(|o| o.types[0].clone())
+                .unwrap_or_default()
+        };
+        let params = match s("op") {
+            "create" => {
+                let t = op["types"]
+                    .as_object()
+                    .and_then(|t| t.keys().next().cloned())
+                    .unwrap_or_default();
+                json!({ "phase": "before", "on": "create", "type": t, "id": null, "op": op })
+            }
+            "link" => {
+                let reference = s("reference");
+                let (t, end) = reference.rsplit_once('.').unwrap_or((reference, ""));
+                let (from, to) = (self.resolve(s("from")), self.resolve(s("to")));
+                json!({ "phase": "before", "on": "link", "type": t, "id": from, "end": end, "other": to, "reference": reference, "op": op })
+            }
+            "unlink" => {
+                let id = self.resolve(s("id"));
+                let end = s("end");
+                let other = self.targets(&id, end).first().cloned();
+                json!({ "phase": "before", "on": "unlink", "type": ty(&id), "id": id, "end": end, "other": other, "op": op })
+            }
+            kind => {
+                let id = self.resolve(s("id"));
+                json!({ "phase": "before", "on": kind, "type": ty(&id), "id": id, "op": op })
+            }
+        };
+        let caller = View {
+            w: self,
+            me: account.to_string(),
+        };
+        let sys = View {
+            w: self,
+            me: self.carrier.clone(),
+        };
+        crate::ops::guard(&caller, &sys, &params).map(|_| ())
+    }
+
+    /// The person who asks, as the agent account functions need it.
+    fn asker(&self) -> Result<String, String> {
+        match &self.request {
+            Some((who, browser))
+                if self.is(who, "base:PersonAccount") && !self.deactivated(who) =>
+            {
+                if *browser {
+                    Err(err("agent.token_required", 403))
+                } else {
+                    Ok(who.clone())
+                }
+            }
+            _ => Err(err("agent.not_requested", 409)),
+        }
+    }
+
+    fn audit_line(&mut self, action: &str, account: &str) {
+        let line =
+            json!({ "at": crate::time::iso(self.clock), "action": action, "target": account });
+        self.audit.push(line);
+    }
+
+    fn create_agent_account(&mut self, me: &str, name: &str, room: &str) -> Result<String, String> {
+        if me != self.carrier {
+            return Err(err("module.not_carrier", 400));
+        }
+        let person = self.asker()?;
+        if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
+            return Err(err("agent.bad_name", 400));
+        }
+        if !self.is(room, "base:Room") || !self.up(room).contains(&self.flotte) {
+            return Err(err("agent.bad_room", 400));
+        }
+        let mine = self
+            .objs
+            .iter()
+            .filter(|(id, o)| {
+                self.module_agent(id) && o.attrs.get("sponsor") == Some(&json!(person))
+            })
+            .count();
+        if mine >= MODULE_AGENTS {
+            return Err(err("agent.module_limit", 409));
+        }
+        let login = format!("agent:{}", &self.secret("")[..12]);
+        let id = self.add(
+            "base:AgentAccount",
+            json!({ "login": login, "purpose": name, "origin": crate::ORIGIN, "sponsor": person, "deactivated": false }),
+            &[room],
+        );
+        self.audit_line("agent.create", &id);
+        Ok(id)
+    }
+
+    fn issue_code(&mut self, me: &str, account: &str, ttl: u32) -> Result<Value, String> {
+        if me != self.carrier {
+            return Err(err("module.not_carrier", 400));
+        }
+        if !self.secret_op {
+            return Err(err("module.secret_result_needed", 400));
+        }
+        if !self.module_agent(account) {
+            return Err(err("agent.not_found", 404));
+        }
+        let person = self.asker()?;
+        if self.attr(account, "sponsor") != json!(person) {
+            return Err(err("agent.not_sponsor", 404));
+        }
+        if self.deactivated(account) {
+            return Err(err("agent.inactive", 409));
+        }
+        if !(1..=60).contains(&ttl) {
+            return Err(err("invitation.ttl", 400));
+        }
+        for c in self.codes.values_mut().filter(|c| c.account == account) {
+            c.ended = true;
+        }
+        let secret = self.secret("inv_");
+        let expires = self.clock + i64::from(ttl) * 60_000;
+        self.codes.insert(
+            hash(&secret),
+            Code {
+                account: account.into(),
+                expires,
+                used: false,
+                ended: false,
+            },
+        );
+        let invitation = self.id();
+        self.audit_line("agent.code", account);
+        Ok(
+            json!({ "invitation": invitation, "secret": secret, "expires": crate::time::iso(expires) }),
+        )
+    }
+
+    /// `POST /v1/invitations/redeem {"secret"}`: once, a token of 90 days.
+    pub fn redeem(&mut self, secret: &str) -> Result<Value, String> {
+        let now = self.clock;
+        let Some(code) = self.codes.get(&hash(secret)).cloned() else {
+            return Err(err("invitation.unknown", 409));
+        };
+        if code.used {
+            let n = self
+                .attr(&code.account, "attemptsAfterUse")
+                .as_i64()
+                .unwrap_or(0);
+            if let Some(o) = self.objs.get_mut(&code.account) {
+                o.attrs.insert("attemptsAfterUse".into(), json!(n + 1));
+            }
+            return Err(err("invitation.used", 409));
+        }
+        if code.ended {
+            return Err(err("invitation.revoked", 409));
+        }
+        if code.expires <= now {
+            return Err(err("invitation.expired", 409));
+        }
+        if self.deactivated(&code.account) {
+            return Err(err("invitation.inactive", 409));
+        }
+        if let Some(c) = self.codes.get_mut(&hash(secret)) {
+            c.used = true;
+        }
+        let token = self.secret("i3cm_");
+        let expires = now + TOKEN_DAYS * 86_400_000;
+        self.tokens.insert(
+            hash(&token),
+            Token {
+                account: code.account.clone(),
+                expires,
+                revoked: false,
+            },
+        );
+        if let Some(o) = self.objs.get_mut(&code.account) {
+            o.attrs
+                .insert("redeemedAt".into(), json!(crate::time::iso(now)));
+        }
+        Ok(json!({ "account": code.account, "token": token, "expires": crate::time::iso(expires) }))
+    }
+
+    fn deactivate_account(&mut self, me: &str, account: &str) -> Result<(), String> {
+        if me != self.carrier {
+            return Err(err("module.not_carrier", 400));
+        }
+        if !self.module_agent(account) {
+            return Err(err("agent.not_found", 404));
+        }
+        if let Some(o) = self.objs.get_mut(account) {
+            o.attrs.insert("deactivated".into(), json!(true));
+            o.attrs.insert("deactivatedBy".into(), json!("module"));
+        }
+        self.audit_line("agent.deactivate", account);
+        Ok(())
+    }
+
+    fn revoke_tokens(&mut self, me: &str, account: &str) -> Result<u32, String> {
+        if me != self.carrier {
+            return Err(err("module.not_carrier", 400));
+        }
+        if !self.module_agent(account) {
+            return Err(err("agent.not_found", 404));
+        }
+        let now = self.clock;
+        let mut n = 0;
+        for t in self.tokens.values_mut().filter(|t| t.account == account) {
+            if !t.revoked && t.expires > now {
+                n += 1;
+            }
+            t.revoked = true;
+        }
+        for c in self.codes.values_mut().filter(|c| c.account == account) {
+            c.ended = true;
+        }
+        self.audit_line("agent.revoke_tokens", account);
+        Ok(n)
+    }
+
+    fn account_info(&self, me: &str, account: &str) -> Result<Value, String> {
+        if !self.module_agent(account)
+            || (me != self.carrier && self.attr(account, "sponsor") != json!(me))
+        {
+            return Err(err("agent.not_found", 404));
+        }
+        let now = self.clock;
+        let valid: Vec<&Token> = self
+            .tokens
+            .values()
+            .filter(|t| t.account == account && !t.revoked && t.expires > now)
+            .collect();
+        Ok(json!({
+            "account": account, "active": !self.deactivated(account),
+            "sponsor": self.attr(account, "sponsor"), "redeemedAt": self.attr(account, "redeemedAt"),
+            "attemptsAfterUse": self.attr(account, "attemptsAfterUse").as_i64().unwrap_or(0),
+            "tokens": valid.len(),
+            "tokenExpires": valid.iter().map(|t| t.expires).max().map(crate::time::iso),
+            "lastUsed": Value::Null,
+        }))
+    }
 }
 
-/// A handle on the world as one account.
-pub struct Handle<'a> {
-    pub w: &'a RefCell<World>,
+/// A read-only handle on a borrowed world: what a `before` hook gets.
+pub struct View<'a> {
+    pub w: &'a World,
     pub me: String,
-    /// a data source: every write is refused
-    pub read_only: bool,
 }
 
-impl Host for Handle<'_> {
+impl Host for View<'_> {
     fn me(&self) -> String {
         self.me.clone()
     }
     fn get(&self, id: &str) -> Result<Value, String> {
         self.w
-            .borrow()
             .view(&self.me, id)
             .ok_or_else(|| err("object.not_found", 404))
     }
     fn query(&self, t: &str, filter: &Value) -> Result<Value, String> {
-        let w = self.w.borrow();
-        let sub = |o: &Obj| {
-            o.types[0] == t || (t == "base:AgentAccount" && o.types[0] == "base:DroneAccount")
-        };
-        if let Some(eq) = filter.get("equals").and_then(Value::as_object) {
-            let items: Vec<Value> = w
-                .objs
-                .iter()
-                .filter(|(id, o)| sub(o) && (w.reads(&self.me, id) || o.types[0] == "base:Profile"))
-                .filter(|(_, o)| eq.iter().all(|(k, v)| o.attrs.get(k) == Some(v)))
-                .map(|(id, o)| w.view(&self.me, id).unwrap_or_else(|| json!({ "id": id, "parts": [{ "type": o.types[0], "attributes": o.attrs }] })))
-                .collect();
-            return Ok(json!(items));
-        }
-        let wh = filter.get("where").and_then(Value::as_str).unwrap_or("");
-        let wh = FILTERS
-            .iter()
-            .find(|(n, _, _)| wh == format!("@{n}"))
-            .map(|(_, _, w)| *w)
-            .unwrap_or(wh);
-        let after = filter
-            .get("after")
-            .and_then(Value::as_str)
-            .map(String::from);
-        let limit = filter
-            .get("limit")
-            .and_then(Value::as_u64)
-            .unwrap_or(100)
-            .clamp(1, 500) as usize;
-        let all: Vec<String> = w
-            .objs
-            .iter()
-            .filter(|(id, o)| sub(o) && w.reads(&self.me, id))
-            .filter(|(id, _)| after.as_ref().is_none_or(|a| id.as_str() > a.as_str()))
-            .filter(|(_, o)| matches(o, wh))
-            .map(|(id, _)| id.clone())
-            .collect();
-        let page: Vec<Value> = all
-            .iter()
-            .take(limit)
-            .filter_map(|id| w.view(&self.me, id))
-            .collect();
-        let next = (all.len() > limit).then(|| all[limit - 1].clone());
-        Ok(json!({ "items": page, "next": next }))
+        query(self.w, &self.me, t, filter)
     }
     fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String> {
-        let w = self.w.borrow();
+        let w = self.w;
         if !w.reads(&self.me, id) {
             return Err(err("object.not_found", 404));
         }
@@ -721,31 +1040,167 @@ impl Host for Handle<'_> {
             .filter(|x| w.reads(&self.me, x))
             .collect())
     }
-    fn order(&self, ops: &Value) -> Result<Value, String> {
-        if self.read_only {
-            return Err(err("module.read_only", 400));
-        }
-        self.w.borrow_mut().apply(&self.me, ops)
+    fn order(&self, _ops: &Value) -> Result<Value, String> {
+        Err(err("module.read_only", 400))
     }
     fn text(&self, id: &str, text_type: &str) -> Result<String, String> {
-        let w = self.w.borrow();
-        if !w.reads(&self.me, id) {
+        if !self.w.reads(&self.me, id) {
             return Err(err("object.not_found", 404));
         }
-        w.objs[id]
+        self.w.objs[id]
             .texts
             .get(text_type)
             .cloned()
             .ok_or_else(|| err("text.not_found", 404))
     }
     fn may(&self, id: &str, art: &str) -> Result<bool, String> {
-        Ok(self.w.borrow().may(&self.me, id, art))
+        Ok(self.w.may(&self.me, id, art))
     }
     fn rooms(&self) -> Result<Value, String> {
-        Ok(json!({ "flotte": self.w.borrow().flotte }))
+        Ok(json!({ "flotte": self.w.flotte }))
     }
     fn now_ms(&self) -> Result<i64, String> {
-        Ok(self.w.borrow().clock)
+        Ok(self.w.clock)
+    }
+    fn create_agent_account(&self, _name: &str, _room: &str) -> Result<String, String> {
+        Err(err("module.read_only", 400))
+    }
+    fn issue_redeem_code(&self, _account: &str, _ttl: u32) -> Result<Value, String> {
+        Err(err("module.read_only", 400))
+    }
+    fn deactivate_account(&self, _account: &str) -> Result<(), String> {
+        Err(err("module.read_only", 400))
+    }
+    fn revoke_tokens(&self, _account: &str) -> Result<u32, String> {
+        Err(err("module.read_only", 400))
+    }
+    fn account_info(&self, account: &str) -> Result<Value, String> {
+        self.w.account_info(&self.me, account)
+    }
+}
+
+/// `query` of a handle, on the world as `me` reads it.
+fn query(w: &World, me: &str, t: &str, filter: &Value) -> Result<Value, String> {
+    let sub = |o: &Obj| {
+        o.types[0] == t || (t == "base:AgentAccount" && o.types[0] == "base:DroneAccount")
+    };
+    if let Some(eq) = filter.get("equals").and_then(Value::as_object) {
+        let items: Vec<Value> = w
+            .objs
+            .iter()
+            .filter(|(id, o)| sub(o) && (w.reads(me, id) || o.types[0] == "base:Profile"))
+            .filter(|(_, o)| eq.iter().all(|(k, v)| o.attrs.get(k) == Some(v)))
+            .map(|(id, o)| w.view(me, id).unwrap_or_else(|| json!({ "id": id, "parts": [{ "type": o.types[0], "attributes": o.attrs }] })))
+            .collect();
+        return Ok(json!(items));
+    }
+    let wh = filter.get("where").and_then(Value::as_str).unwrap_or("");
+    let wh = FILTERS
+        .iter()
+        .find(|(n, _, _)| wh == format!("@{n}"))
+        .map(|(_, _, w)| *w)
+        .unwrap_or(wh);
+    let after = filter
+        .get("after")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let limit = filter
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(100)
+        .clamp(1, 500) as usize;
+    let all: Vec<String> = w
+        .objs
+        .iter()
+        .filter(|(id, o)| sub(o) && w.reads(me, id))
+        .filter(|(id, _)| after.as_ref().is_none_or(|a| id.as_str() > a.as_str()))
+        .filter(|(_, o)| matches(o, wh))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let page: Vec<Value> = all
+        .iter()
+        .take(limit)
+        .filter_map(|id| w.view(me, id))
+        .collect();
+    let next = (all.len() > limit).then(|| all[limit - 1].clone());
+    Ok(json!({ "items": page, "next": next }))
+}
+
+/// A handle on the world as one account.
+pub struct Handle<'a> {
+    pub w: &'a RefCell<World>,
+    pub me: String,
+    /// a data source: every write is refused
+    pub read_only: bool,
+}
+
+impl Handle<'_> {
+    fn read<R>(&self, f: impl FnOnce(&View) -> R) -> R {
+        let w = self.w.borrow();
+        f(&View {
+            w: &w,
+            me: self.me.clone(),
+        })
+    }
+
+    fn writable(&self) -> Result<(), String> {
+        if self.read_only {
+            Err(err("module.read_only", 400))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Host for Handle<'_> {
+    fn me(&self) -> String {
+        self.me.clone()
+    }
+    fn get(&self, id: &str) -> Result<Value, String> {
+        self.read(|v| v.get(id))
+    }
+    fn query(&self, t: &str, filter: &Value) -> Result<Value, String> {
+        self.read(|v| v.query(t, filter))
+    }
+    fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String> {
+        self.read(|v| v.ends(id, end, offset, limit))
+    }
+    fn order(&self, ops: &Value) -> Result<Value, String> {
+        self.writable()?;
+        self.w.borrow_mut().apply(&self.me, ops)
+    }
+    fn text(&self, id: &str, text_type: &str) -> Result<String, String> {
+        self.read(|v| v.text(id, text_type))
+    }
+    fn may(&self, id: &str, art: &str) -> Result<bool, String> {
+        self.read(|v| v.may(id, art))
+    }
+    fn rooms(&self) -> Result<Value, String> {
+        self.read(|v| v.rooms())
+    }
+    fn now_ms(&self) -> Result<i64, String> {
+        self.read(|v| v.now_ms())
+    }
+    fn create_agent_account(&self, name: &str, room: &str) -> Result<String, String> {
+        self.writable()?;
+        self.w
+            .borrow_mut()
+            .create_agent_account(&self.me, name, room)
+    }
+    fn issue_redeem_code(&self, account: &str, ttl: u32) -> Result<Value, String> {
+        self.writable()?;
+        self.w.borrow_mut().issue_code(&self.me, account, ttl)
+    }
+    fn deactivate_account(&self, account: &str) -> Result<(), String> {
+        self.writable()?;
+        self.w.borrow_mut().deactivate_account(&self.me, account)
+    }
+    fn revoke_tokens(&self, account: &str) -> Result<u32, String> {
+        self.writable()?;
+        self.w.borrow_mut().revoke_tokens(&self.me, account)
+    }
+    fn account_info(&self, account: &str) -> Result<Value, String> {
+        self.read(|v| v.account_info(account))
     }
 }
 
@@ -822,8 +1277,23 @@ impl Kernel {
     }
 
     fn run(&self, caller: &str, def: &OpDef, params: &Value) -> Result<Value, String> {
+        self.run_as(caller, def, params, None)
+    }
+
+    fn run_as(
+        &self,
+        caller: &str,
+        def: &OpDef,
+        params: &Value,
+        request: Option<(String, bool)>,
+    ) -> Result<Value, String> {
         let saved = self.w.borrow().clone();
         let carrier = self.w.borrow().carrier.clone();
+        {
+            let mut w = self.w.borrow_mut();
+            w.request = request;
+            w.secret_op = def.secret_result;
+        }
         let c = Handle {
             w: &self.w,
             me: caller.to_string(),
@@ -844,11 +1314,27 @@ impl Kernel {
             Ok(_) => self.w.borrow_mut().commit(),
             Err(_) => *self.w.borrow_mut() = saved,
         }
+        let mut w = self.w.borrow_mut();
+        w.request = None;
+        w.secret_op = false;
         r
     }
 
-    /// Runs an operation as `caller`, with the kernel's checks of its flags.
+    /// Runs an operation as `caller`, with the kernel's checks of its flags; the caller asks with
+    /// a token of its own.
     pub fn call(&self, caller: &str, op: &str, params: Value, via: Via) -> Result<Value, String> {
+        self.call_as(caller, op, params, via, false)
+    }
+
+    /// As [`Kernel::call`]; `browser`: the caller's token was made in a browser session.
+    pub fn call_as(
+        &self,
+        caller: &str,
+        op: &str,
+        params: Value,
+        via: Via,
+        browser: bool,
+    ) -> Result<Value, String> {
         let def = op_def(op).ok_or_else(|| err("module.unknown_operation", 404))?;
         if def.hook_only {
             return Err(err("module.hook_only", 400));
@@ -863,7 +1349,8 @@ impl Kernel {
         if def.human_only && !self.is_person(caller) {
             return Err(err("operation.human_only", 409));
         }
-        self.run(caller, def, &params)
+        let request = (via != Via::Call).then(|| (caller.to_string(), browser));
+        self.run_as(caller, def, &params, request)
     }
 
     /// The minutely schedule, as the module's carrier.
@@ -876,12 +1363,80 @@ impl Kernel {
         )
     }
 
-    /// The session that names this agent account, as the kernel finds it (`pane.type`).
+    /// The session that names this agent account, as the kernel finds it (`pane.type`): only a
+    /// link the agent account wrote itself counts.
     fn pane_session(&self, account: &str) -> Option<String> {
         let w = self.w.borrow();
-        w.targets(account, "flotteSession")
-            .into_iter()
-            .find(|s| w.is(s, "flotte:Session"))
+        w.links
+            .iter()
+            .find(|l| {
+                l.reference == "flotte:Session.account"
+                    && l.to == account
+                    && l.by == account
+                    && w.is(&l.from, "flotte:Session")
+            })
+            .map(|l| l.from.clone())
+    }
+
+    /// `POST /v1/orders` of an account: the kernel's rights for each operation, then the
+    /// module's `before` hook for the module's types.
+    pub fn order(&self, caller: &str, ops: &Value) -> Result<Value, String> {
+        let saved = self.w.borrow().clone();
+        let list = ops
+            .get("ops")
+            .and_then(Value::as_array)
+            .cloned()
+            .or_else(|| ops.as_array().cloned())
+            .ok_or_else(|| err("order.bad", 400))?;
+        {
+            let w = self.w.borrow();
+            for op in &list {
+                let s = |k: &str| op.get(k).and_then(Value::as_str).unwrap_or_default();
+                let allowed = match s("op") {
+                    // write at the datum end; read at the lookup end, or the caller's own account
+                    "link" => {
+                        w.may(caller, s("from"), "write")
+                            && (s("to") == caller || w.reads(caller, s("to")))
+                    }
+                    "create" => op["types"].as_object().is_some_and(|t| {
+                        t.keys()
+                            .all(|t| w.right(caller, "create", t, &[s("room").to_string()]))
+                    }),
+                    _ => w.may(caller, s("id"), "write"),
+                };
+                if !allowed {
+                    return Err(err("rights.denied", 404));
+                }
+            }
+        }
+        let r = self.w.borrow_mut().apply(caller, &json!(list));
+        match &r {
+            Ok(_) => self.w.borrow_mut().commit(),
+            Err(_) => *self.w.borrow_mut() = saved,
+        }
+        r
+    }
+
+    /// `POST /v1/invitations/redeem`.
+    pub fn redeem(&self, secret: &str) -> Result<Value, String> {
+        self.w.borrow_mut().redeem(secret)
+    }
+
+    /// The account a bearer token names, while it is valid.
+    pub fn token_account(&self, token: &str) -> Option<String> {
+        self.w.borrow().token_account(token)
+    }
+
+    /// The tenant as a whole, for searching a marker: objects with their texts, every committed
+    /// version, the audit trail.
+    pub fn dump(&self) -> Value {
+        let w = self.w.borrow();
+        let objects: Vec<Value> = w
+            .objs
+            .iter()
+            .map(|(id, o)| json!({ "id": id, "types": o.types, "attributes": o.attrs, "texts": o.texts, "rooms": o.rooms }))
+            .collect();
+        json!({ "objects": objects, "versions": w.history, "audit": w.audit })
     }
 
     /// `GET /v1/agents/{account}/pane`.

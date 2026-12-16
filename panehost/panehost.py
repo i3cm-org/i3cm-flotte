@@ -5,7 +5,14 @@ The pane host listens on a Unix socket and speaks HTTP/1.0 with JSON, one
 request per connection. Its only client is the fleet's control program; access
 is the file mode of the socket (owner and one shared group). It never takes a
 command line, a path or an environment from its client, checks every argument
-itself, and opens no network connection.
+itself, and opens no network connection itself.
+
+Before an agent's program starts, the pane host lets the agent register its
+pane with the kernel: it runs ``register.py`` for the agent (in the agent's
+home, with the agent's environment), which links the agent's session to the
+agent's own account with the agent's own token. The client gives only the
+kernel's ids of the session and of the account; the pane host never reads the
+token and never gets it in an answer.
 
 Every call that touches a pane names the agent and the ``paneRef`` the caller
 last saw: ``<server-pid>:<session-id>:<created>:<pane-id>``. If the agent's
@@ -18,7 +25,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
+import subprocess
+import sys
 import socketserver
 import stat
 import threading
@@ -35,7 +45,13 @@ from .tmux import (AGENT_RE, ALLOWED_KEYS, AgentTmux, Pane, TmuxError, check_age
 
 MAX_BODY = 64 * 1024
 MAX_CONNECTIONS = 16
-MAX_AGENTS_LIMIT = 64
+MAX_AGENTS_LIMIT = 20          # a person sponsors at most 20 agent accounts of one module
+ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+SERVER_RE = re.compile(r"https?://[!-~]{1,200}")
+TENANT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+REGISTER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "register.py")
+REGISTER_TIMEOUT = 10.0
+REGISTER_REASONS = ("no_token", "unreachable", "refused")
 DEFAULT_MAX_AGENTS = 10
 REQUEST_TIMEOUT = 10
 MAX_PROFILES = 32
@@ -86,11 +102,18 @@ def load_profiles(path: str) -> dict[str, dict]:
 
 class PaneHost:
     def __init__(self, homes: str, profiles: dict[str, dict], tmux: str, max_agents: int = DEFAULT_MAX_AGENTS,
-                 log=None):
+                 log=None, kernel: str = "", tenant: str = ""):
         if not (1 <= max_agents <= MAX_AGENTS_LIMIT):
             raise ValueError(f"max agents must be 1 to {MAX_AGENTS_LIMIT}")
         if not os.path.isabs(homes):
             raise ValueError("homes must be an absolute path")
+        kernel = kernel.rstrip("/")
+        if kernel and not SERVER_RE.fullmatch(kernel):
+            raise ValueError("kernel must be an http(s) address")
+        if tenant and not TENANT_RE.fullmatch(tenant):
+            raise ValueError("tenant must be a plain name")
+        self.kernel = kernel
+        self.tenant = tenant
         self.homes = homes
         self.profiles = profiles
         self.tmux = tmux
@@ -154,8 +177,40 @@ class PaneHost:
         with self._lock:
             return self._agent_locks.setdefault(agent, threading.Lock())
 
+    def _kernel_env(self, home: str) -> dict[str, str]:
+        """What the agent's programs learn about the kernel: address, tenant, path of the token file."""
+        env = {"I3CM_TOKEN_FILE": os.path.join(home, ".config", "i3cm", "token")}
+        if self.kernel:
+            env["I3CM_SERVER"] = self.kernel
+        if self.tenant:
+            env["I3CM_TENANT"] = self.tenant
+        return env
+
+    def _register(self, tm: AgentTmux, session, account) -> tuple[bool, str | None]:
+        """Let the agent register its pane (see ``register.py``). Never raises; never sees the token."""
+        if session is None or account is None:
+            return False, "no_account"
+        if not self.kernel:
+            return False, "unreachable"
+        argv = [sys.executable, "-I", "-B", REGISTER, "--session", session, "--account", account]
+        try:
+            proc = tm.agent.run(argv, tm.env(), REGISTER_TIMEOUT)
+        except (subprocess.TimeoutExpired, OSError):
+            return False, "unreachable"
+        try:
+            answer = json.loads(proc.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            return False, "unreachable"
+        if not isinstance(answer, dict):
+            return False, "unreachable"
+        if answer.get("registered") is True:
+            return True, None
+        reason = answer.get("reason")
+        return False, reason if reason in REGISTER_REASONS else "refused"
+
     def _tmux(self, agent: str) -> AgentTmux:
-        return AgentTmux(self.tmux, self._home(agent), agent)
+        home = self._home(agent)
+        return AgentTmux(self.tmux, home, agent, extra_env=self._kernel_env(home))
 
     def _known(self, agent: str) -> None:
         with self._lock:
@@ -200,8 +255,13 @@ class PaneHost:
         with ThreadPoolExecutor(max_workers=min(8, len(agents))) as pool:
             return sorted(pool.map(lambda item: self._session(*item), agents), key=lambda r: r["agent"])
 
-    def create(self, agent: str, slot: int, profile: str) -> dict:
+    def create(self, agent: str, slot: int, profile: str, session=None, account=None) -> dict:
         check_agent(agent)
+        if (session is None) != (account is None):
+            raise Rejected(400, "invalid", "session and account come together")
+        for value in (session, account):
+            if value is not None and not (isinstance(value, str) and ID_RE.fullmatch(value)):
+                raise Rejected(400, "invalid", "session and account must be ids")
         if isinstance(slot, bool) or not isinstance(slot, int) or not (0 <= slot < MAX_AGENTS_LIMIT):
             raise Rejected(400, "invalid", f"slot must be an integer from 0 to {MAX_AGENTS_LIMIT - 1}")
         if slot >= self.max_agents:
@@ -227,11 +287,15 @@ class PaneHost:
             tm.kill_server()  # a leftover server without our session
             if tm.alive():
                 raise TmuxError("an old tmux server of the agent does not end")
+            registered, reason = self._register(tm, session, account)
             tm.start(list(self.profiles[profile]["argv"]))
             pane = tm.pane()
             if pane is None:
                 raise TmuxError("session did not start")
-            return {"agent": agent, "slot": slot, "paneRef": pane.ref}
+            answer = {"agent": agent, "slot": slot, "paneRef": pane.ref, "registered": registered}
+            if reason:
+                answer["reason"] = reason
+            return answer
 
     def _new_home(self, agent: str, slot: int) -> None:
         """Create the home and record the slot; call with the registry lock held. Undone on failure."""
@@ -452,8 +516,9 @@ class _Handler(BaseHTTPRequestHandler):
             if method == "GET":
                 return h.sessions()
             if method == "POST":
-                agent, slot, profile = self._only(self._body(), "agent", "slot", "profile")
-                return h.create(agent, slot, profile)
+                agent, slot, profile, session, account = self._only(
+                    self._body(), "agent", "slot", "profile", "session", "account")
+                return h.create(agent, slot, profile, session, account)
         if method == "DELETE" and len(parts) == 2 and parts[0] == "sessions":
             return h.stop(check_agent(parts[1]))
         if len(parts) == 3 and parts[0] == "panes":

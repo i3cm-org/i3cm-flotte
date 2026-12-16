@@ -5,7 +5,7 @@ import { fakeApi, installDom, settle } from "@i3cm/testing";
 
 installDom();
 const { runs, age } = await import("./screen.js");
-const { visible, signal, commands, FlotteMain } = await import("./flotte.js");
+const { visible, signal, commands, accountCommands, FlotteMain } = await import("./flotte.js");
 
 const ESC = "\u001b";
 const ACC = "00000000-0000-4000-8000-00000000acc1";
@@ -234,4 +234,17 @@ test("sessions shared outside the visible fleets come in a list of their own", a
   click(find(p, "data-agent", A1));
   await settle(); await settle();
   assert.match(p.querySelector("flotte-screen").textContent, /shared screen/);
+});
+
+test("account lines: create without an account, code and enrolment with one, never a token", () => {
+  const none = accountCommands(A1, "builder", null);
+  assert.deepEqual(Object.keys(none), ["create"]);
+  assert.match(none.create, /ops\/createAccount"$/);
+  assert.match(none.create, /curl -sS -K - /, "the token goes through standard input");
+  const some = accountCommands(A1, "builder", ACC);
+  assert.match(some.code, /ops\/issueCode"$/);
+  assert.equal(some.enroll, `docker exec -i <container> i3cm-flotte-enroll --agent builder --account ${ACC}`);
+  assert.equal(accountCommands(A1, "x; rm -rf ~", ACC), null);
+  assert.equal(accountCommands("$(id)", "builder", ACC), null);
+  assert.equal(accountCommands(A1, "builder", "$(id)"), null);
 });

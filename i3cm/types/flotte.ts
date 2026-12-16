@@ -10,7 +10,7 @@ export class Fleet {
   /** `requested` until the drone registers for the first time, `running` while it runs,
    * `retired` once taken out of service. */
   @indexed state!: Enum<"requested" | "running" | "stopped" | "retired">;
-  /** Slots, 1 to 64. */
+  /** Slots, 1 to 20: a person sponsors at most 20 agent accounts of one module. */
   maxAgents!: Int;
   /** Start profiles the fleet's pane host offers, as the drone reports them. */
   profiles!: string[];
@@ -20,6 +20,8 @@ export class Fleet {
   startedAt?: DateTime;
   /** The assignment of `flotte:drone` the module made for the bound drone. */
   droneAssignment?: string;
+  /** The room `_accounts` below the fleet's room, which holds the agent accounts the module makes. */
+  accountsRoom?: string;
   drone?: Ref<DroneAccount, "flotteFleet">;
 }
 
@@ -33,12 +35,16 @@ export class Agent {
   profile!: string;
   /** `removing` from `removeAgent` until the drone has wiped the agent's home. */
   @indexed state!: Enum<"active" | "removing">;
+  /** The assignment of `flotte:agent` the module made for the agent's account. */
+  accountAssignment?: string;
   fleet!: Ref<Fleet, "agents">;
+  /** The account meant for this agent: only it may register the agent's pane. */
   account?: Ref<AgentAccount, "flotteAgent">;
 }
 
 /** The one session of an agent, the same object across runs. Lies in the agent's room. The
- * kernel's pane routes find it by `account`. */
+ * kernel's pane routes find it by `account`, a link the agent's account makes itself with its own
+ * token (registering the pane); the module never makes it, it only ends it. */
 @ns("flotte") @noFreeze
 export class Session {
   @indexed state!: Enum<"stopped" | "starting" | "running" | "trust_prompt" | "auth_prompt" | "exited">;

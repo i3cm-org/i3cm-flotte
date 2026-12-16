@@ -9,6 +9,8 @@ export const module = { name: "flotte", requires: ["base"], version: "0.4.0" };
  * room per agent. `Fleet` and `Agent` lie in the fleet's room; `Session`, `Screen` and `Job` in
  * the agent's room. Rights act at these rooms: nothing of the module carries a condition. */
 export const rooms: string[] = ["flotte"];
+// Below each fleet's room lies the room `_accounts` with the agent accounts the module makes for
+// the fleet: the kernel never deletes an account, so they do not lie in an agent's room.
 
 /** Who a profile is meant for (not yet in a kernel release): `person` is assigned to people by
  * hand, `account` to drones and carriers, `data` arises from data (the module's code assigns it). */
@@ -31,7 +33,8 @@ export const profiles: (ProfileDef & { assign?: Assign })[] = [
     { sign: "+", art: ["create"], types: ["flotte:StartRight"], room: "flotte" },
   ] },
   /** At the room `flotte`: as viewer for every fleet; creates and retires fleets, binds drones,
-   * adds, links and removes agents. Assigned by a tenant administrator. */
+   * adds and removes agents, makes or links their accounts and issues their codes. Assigned by a
+   * tenant administrator. */
   { name: "fleetAdmin", assign: "person", rights: [
     { sign: "+", art: ["read"], types: ["flotte:Fleet", "flotte:Agent", "flotte:Session"], room: "flotte" },
     { sign: "+", art: ["create"], types: ["flotte:AdminRight"], room: "flotte" },
@@ -59,6 +62,12 @@ export const profiles: (ProfileDef & { assign?: Assign })[] = [
     { sign: "+", art: ["read"], types: ["flotte:Fleet", "flotte:Agent", "flotte:Session", "flotte:Screen", "flotte:Job"], room: "flotte" },
     { sign: "+", art: ["create"], types: ["flotte:DroneRight"], room: "flotte" },
   ] },
+  /** At an agent's room, assigned by the module to the agent's own account (`createAccount`,
+   * `linkAccount`): the agent registers its pane, linking `account` of its own session to itself
+   * with its own token. `guard` refuses every other write of the agent. */
+  { name: "agent", assign: "account", rights: [
+    { sign: "+", art: ["read", "write"], types: ["flotte:Session"], room: "flotte" },
+  ] },
   /** The module's own account: builds rooms, writes the module's objects, assigns and ends the
    * pane and drone profiles inside the operations, which check who asks. */
   { name: "system", assign: "account", selfService: "Only the module's own account holds it: it writes sessions, jobs and assignments inside the module's operations, which check who asks.", rights: [
@@ -72,9 +81,9 @@ export const profiles: (ProfileDef & { assign?: Assign })[] = [
 export const carriers: CarrierDef[] = [ { name: "system", profiles: ["system"] } ];
 
 /** `directOnly`: run only when an account called it itself, never through `call`, a hook or a
- * schedule. `humanOnly`: only person accounts (not yet in a kernel release). The two flags are
- * declared here ahead of the kernel's type definitions. */
-type Op = OperationDef & { directOnly?: boolean; humanOnly?: boolean };
+ * schedule. `humanOnly`: only person accounts. `secretResult`: the answer carries a secret (a
+ * redemption code) that the kernel never keeps. */
+type Op = OperationDef & { directOnly?: boolean; humanOnly?: boolean; secretResult?: boolean };
 
 export const operations: Op[] = [
   { name: "createFleet", impersonates: ["system"], directOnly: true, humanOnly: true },
@@ -82,6 +91,11 @@ export const operations: Op[] = [
   { name: "retireFleet", impersonates: ["system"], directOnly: true, humanOnly: true },
   { name: "registerDrone", impersonates: ["system"], directOnly: true },
   { name: "addAgent", impersonates: ["system"], directOnly: true, humanOnly: true },
+  /** Makes the agent's account (`create-agent-account`), the caller its sponsor. */
+  { name: "createAccount", impersonates: ["system"], directOnly: true, humanOnly: true },
+  /** A redemption code for the agent's account, for its sponsor (`issue-redeem-code`). */
+  { name: "issueCode", impersonates: ["system"], directOnly: true, humanOnly: true, secretResult: true },
+  /** Makes an account the module did not make the agent's account. */
   { name: "linkAccount", impersonates: ["system"], directOnly: true, humanOnly: true },
   { name: "removeAgent", impersonates: ["system"], directOnly: true, humanOnly: true },
   { name: "startSession", impersonates: ["system"], directOnly: true },
@@ -129,7 +143,8 @@ export const pages: PageDef[] = [
 
 /** Every write to the module's objects that its carrier does not make is refused (`guard`), also
  * one by a tenant administrator through the object API; no object of a marker type is ever
- * created. Placing, removing and moving run no hook. Written out as a plain literal: typecat reads
+ * created. One write passes: the agent account bound to an agent (`Agent.account`) links
+ * `account` of that agent's session to itself (registering its pane); unlinking it does not. Placing, removing and moving run no hook. Written out as a plain literal: typecat reads
  * `module.ts` statically and accepts no computed values. */
 export const hooks: HookDef[] = [
   // create, update and delete of the module's objects

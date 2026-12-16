@@ -18,6 +18,14 @@ fn ok(r: Result<Value, String>) -> Value {
     r.unwrap_or_else(|e| panic!("unexpected error {e}"))
 }
 
+/// The agent account links `account` of the session to itself, with its own token.
+fn register(k: &Kernel, account: &str, session: &str) -> Result<Value, String> {
+    k.order(
+        account,
+        &json!([{ "op": "link", "reference": "flotte:Session.account", "from": session, "to": account }]),
+    )
+}
+
 fn s(v: &Value, k: &str) -> String {
     v[k].as_str()
         .unwrap_or_else(|| panic!("no {k} in {v}"))
@@ -28,7 +36,7 @@ const REF1: &str = "4711:$0:1767268800:%0";
 const REF2: &str = "4712:$0:1767268900:%0";
 
 /// A tenant with one fleet `alpha` (drone bound and registered), one agent `builder` linked to an
-/// agent account, a fleet administrator and an operator.
+/// agent account that registered its pane, a fleet administrator and an operator.
 struct T {
     k: Kernel,
     admin: String,
@@ -81,6 +89,7 @@ impl T {
             json!({ "agent": agent, "account": account }),
             Via::Request,
         ));
+        ok(register(&k, &account, &session));
         let op = k.person("operator");
         k.assign("flotte:operator", &op, &fleet_room);
         T {
@@ -231,7 +240,7 @@ fn simulated_profiles_match_module_ts() {
         assert_eq!(&sim, rights, "{name}");
         checked += 1;
     }
-    assert_eq!(checked, 7);
+    assert_eq!(checked, 8);
 }
 
 /// The operations as `i3cm/module.ts` declares them match the table the code dispatches on, and
@@ -259,6 +268,7 @@ fn declarations_match_the_code() {
             flag("humanOnly"),
             flag("dataSource"),
             flag("hookOnly"),
+            flag("secretResult"),
         ));
     }
     let table: Vec<_> = OPERATIONS
@@ -271,6 +281,7 @@ fn declarations_match_the_code() {
                 o.human_only,
                 o.data_source,
                 o.hook_only,
+                o.secret_result,
             )
         })
         .collect();
@@ -436,7 +447,7 @@ fn slots() {
     ok(t.k.call(
         &d,
         "registerDrone",
-        json!({ "fleet": f, "profiles": ["shell"] }),
+        json!({ "fleet": f, "profiles": ["shell"], "droneVersion": "0.4.0" }),
         Via::Request,
     ));
     let a0 = ok(t.k.call(
@@ -1200,6 +1211,7 @@ fn agent_account_as_starter() {
         json!({ "agent": s(&r, "agent"), "account": acc2 }),
         Via::Request,
     ));
+    ok(register(&t.k, &acc2, &s(&r, "session")));
     ok(t.k.call(
         &t.op,
         "startSession",
@@ -1422,4 +1434,553 @@ fn retire_and_rebind() {
         json!({ "fleet": s(&r, "fleet"), "drone": d }),
         Via::Request,
     ));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Agent accounts and the registration of the pane
+
+/// A second agent `second` of the fleet with an account linked by the administrator (not yet
+/// registered): `(agent, session, account)`.
+fn second_agent(t: &T) -> (String, String, String) {
+    let r = ok(t.k.call(
+        &t.admin,
+        "addAgent",
+        json!({ "fleet": t.fleet, "name": "second", "profile": "shell" }),
+        Via::Request,
+    ));
+    let acc = t.k.agent_account("second-account");
+    ok(t.k.call(
+        &t.admin,
+        "linkAccount",
+        json!({ "agent": s(&r, "agent"), "account": acc }),
+        Via::Request,
+    ));
+    (s(&r, "agent"), s(&r, "session"), acc)
+}
+
+fn linked(t: &T, session: &str) -> Vec<String> {
+    t.k.w.borrow().targets(session, "account")
+}
+
+#[test]
+fn the_route_counts_only_a_registration_by_the_agent_itself() {
+    let t = T::new();
+    let (agent, session, acc) = second_agent(&t);
+    ok(t.k.call(
+        &t.op,
+        "startSession",
+        json!({ "agent": agent }),
+        Via::Request,
+    ));
+    t.drone_does("start", REF2, None);
+    // linked by the administrator, not by the agent: no pane
+    assert_eq!(eid(t.k.pane_show(&t.op, &acc)), "pane.no_provider");
+    assert!(
+        linked(&t, &session).is_empty(),
+        "linkAccount registers nothing"
+    );
+    // a link the carrier wrote is not counted by the kernel (made here as only a module could)
+    t.k.w
+        .borrow_mut()
+        .link("flotte:Session.account", &session, &acc);
+    assert_eq!(eid(t.k.pane_show(&t.op, &acc)), "pane.no_provider");
+    t.k.w
+        .borrow_mut()
+        .links
+        .retain(|l| l.from != session || l.reference != "flotte:Session.account");
+    // the agent registers itself: now the route finds the session
+    let before = t.version(&session);
+    ok(register(&t.k, &acc, &session));
+    assert!(
+        t.version(&session) > before,
+        "the link gives the session a version"
+    );
+    ok(t.k.pane_show(&t.op, &acc));
+    // a second registration is refused by the kernel, not by the module
+    assert_ne!(eid(register(&t.k, &acc, &session)), "flotte.managed");
+    let view = ok(t.k.call(&t.admin, "overview", json!({}), Via::Request));
+    let entry = view["fleets"][0]["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == json!(agent))
+        .cloned()
+        .unwrap();
+    assert_eq!(entry["registered"], json!(true));
+}
+
+/// What `guard` answers `who` for a hook event, as the kernel would call it.
+fn guard_says(t: &T, who: &str, params: Value) -> String {
+    let w = t.k.w.borrow();
+    let caller = crate::sim::View {
+        w: &w,
+        me: who.to_string(),
+    };
+    let sys = crate::sim::View {
+        w: &w,
+        me: w.carrier.clone(),
+    };
+    match crate::ops::guard(&caller, &sys, &params) {
+        Ok(_) => "ok".into(),
+        Err(e) => error_id(&e),
+    }
+}
+
+fn link_event(id: &str, end: &str, other: &str) -> Value {
+    json!({ "phase": "before", "on": "link", "type": "flotte:Session", "id": id, "end": end, "other": other, "reference": format!("flotte:Session.{end}") })
+}
+
+/// A link of `Session.account` through the kernel is refused (by rights or by the module).
+fn link_refused(t: &T, who: &str, session: &str, to: &str) {
+    let e = eid(t.k.order(
+        who,
+        &json!([{ "op": "link", "reference": "flotte:Session.account", "from": session, "to": to }]),
+    ));
+    assert!(e == "flotte.managed" || e == "rights.denied", "{who}: {e}");
+}
+
+#[test]
+fn guard_lets_exactly_the_registration_through() {
+    let t = T::new();
+    let (_, session2, acc2) = second_agent(&t);
+    // the builder's account unregisters first, so that a new link is the event under test
+    t.k.w
+        .borrow_mut()
+        .links
+        .retain(|l| l.reference != "flotte:Session.account");
+    let tenant_admin = t.k.person("tenant-admin");
+    t.k.assign("test:tenantAdmin", &tenant_admin, "root");
+    // the one write that passes
+    assert_eq!(
+        guard_says(
+            &t,
+            &t.account,
+            link_event(&t.session, "account", &t.account)
+        ),
+        "ok"
+    );
+    // the same link by anybody else
+    for who in [&t.admin, &tenant_admin, &t.drone, &acc2, &t.op] {
+        assert_eq!(
+            guard_says(&t, who, link_event(&t.session, "account", who)),
+            "flotte.managed",
+            "{who}"
+        );
+        assert_eq!(
+            guard_says(&t, who, link_event(&t.session, "account", &t.account)),
+            "flotte.managed",
+            "{who}"
+        );
+    }
+    // the agent: at a foreign session, to a foreign account, unlinking, other ends, attributes
+    assert_eq!(
+        guard_says(&t, &t.account, link_event(&session2, "account", &t.account)),
+        "flotte.managed"
+    );
+    assert_eq!(
+        guard_says(&t, &t.account, link_event(&t.session, "account", &acc2)),
+        "flotte.managed"
+    );
+    assert_eq!(
+        guard_says(&t, &t.account, link_event(&t.session, "agent", &t.agent)),
+        "flotte.managed"
+    );
+    assert_eq!(
+        guard_says(
+            &t,
+            &t.account,
+            link_event(&t.session, "startedBy", &t.account)
+        ),
+        "flotte.managed"
+    );
+    let screen = t.k.w.borrow().targets(&t.session, "screen")[0].clone();
+    for (ty, id, on, end, other) in [
+        (
+            "flotte:Session",
+            t.session.as_str(),
+            "unlink",
+            "account",
+            t.account.as_str(),
+        ),
+        (
+            "flotte:Session",
+            t.session.as_str(),
+            "unlink",
+            "agent",
+            t.agent.as_str(),
+        ),
+        (
+            "flotte:Screen",
+            screen.as_str(),
+            "link",
+            "session",
+            t.session.as_str(),
+        ),
+        (
+            "flotte:Screen",
+            screen.as_str(),
+            "unlink",
+            "session",
+            t.session.as_str(),
+        ),
+        ("flotte:Job", "", "link", "session", t.session.as_str()),
+        ("flotte:Job", "", "unlink", "session", t.session.as_str()),
+    ] {
+        let p = json!({ "phase": "before", "on": on, "type": ty, "id": id, "end": end, "other": other });
+        assert_eq!(
+            guard_says(&t, &t.account, p),
+            "flotte.managed",
+            "{ty} {on} {end}"
+        );
+    }
+    for on in ["create", "update", "delete", "text"] {
+        let p = json!({ "phase": "before", "on": on, "type": "flotte:Session", "id": t.session });
+        assert_eq!(guard_says(&t, &t.account, p), "flotte.managed", "{on}");
+    }
+    // the same through the kernel: rights first, then the hook; nothing gets linked
+    link_refused(&t, &tenant_admin, &t.session, &t.account);
+    link_refused(&t, &tenant_admin, &t.session, &tenant_admin);
+    link_refused(&t, &t.admin, &t.session, &t.account);
+    link_refused(&t, &t.drone, &t.session, &t.drone);
+    link_refused(&t, &acc2, &t.session, &acc2);
+    link_refused(&t, &t.account, &session2, &t.account);
+    link_refused(&t, &t.account, &t.session, &acc2);
+    assert_eq!(
+        eid(t.k.order(&tenant_admin, &json!([{ "op": "link", "reference": "flotte:Session.account", "from": t.session, "to": t.account }]))),
+        "flotte.managed",
+        "a tenant administrator with every right still cannot"
+    );
+    assert!(linked(&t, &t.session).is_empty() && linked(&t, &session2).is_empty());
+    // the agent registers, but never unregisters nor writes anything else
+    ok(register(&t.k, &t.account, &t.session));
+    assert_eq!(
+        eid(t.k.order(
+            &t.account,
+            &json!([{ "op": "unlink", "id": t.session, "end": "account" }])
+        )),
+        "flotte.managed"
+    );
+    assert_eq!(
+        eid(t.k.patch(
+            &t.account,
+            &t.session,
+            "flotte:Session",
+            json!({ "state": "running" })
+        )),
+        "flotte.managed"
+    );
+    assert_eq!(linked(&t, &t.session), vec![t.account.clone()]);
+}
+
+#[test]
+fn accounts_of_the_module() {
+    let t = T::new();
+    let r = ok(t.k.call(
+        &t.admin,
+        "addAgent",
+        json!({ "fleet": t.fleet, "name": "made", "profile": "shell" }),
+        Via::Request,
+    ));
+    let (agent, session) = (s(&r, "agent"), s(&r, "session"));
+    let module_accounts = || {
+        let w = t.k.w.borrow();
+        w.objs.keys().filter(|id| w.module_agent(id)).count()
+    };
+    // from a browser session the kernel refuses, and nothing is made
+    assert_eq!(
+        eid(t.k.call_as(
+            &t.admin,
+            "createAccount",
+            json!({ "agent": agent }),
+            Via::Request,
+            true
+        )),
+        "agent.token_required"
+    );
+    assert_eq!(module_accounts(), 0);
+    let robot = t.k.agent_account("robot");
+    t.k.assign("flotte:fleetAdmin", &robot, "flotte");
+    assert_eq!(
+        eid(t.k.call(
+            &robot,
+            "createAccount",
+            json!({ "agent": agent }),
+            Via::Request
+        )),
+        "operation.human_only"
+    );
+    let r = ok(t.k.call(
+        &t.admin,
+        "createAccount",
+        json!({ "agent": agent }),
+        Via::Request,
+    ));
+    let acc = s(&r, "account");
+    assert_eq!(r["name"], json!("alpha/made"));
+    {
+        let w = t.k.w.borrow();
+        let room = w.objs[&acc].rooms[0].clone();
+        assert_eq!(w.attr(&room, "name"), json!("_accounts"));
+        assert_eq!(
+            w.objs[&room].rooms[0], t.fleet_room,
+            "below the fleet's room"
+        );
+        assert_eq!(w.attr(&acc, "origin"), json!("module:flotte"));
+        assert_eq!(w.attr(&acc, "sponsor"), json!(t.admin));
+        assert_eq!(w.targets(&agent, "account"), vec![acc.clone()]);
+        assert_eq!(w.attr(&session, "accountId"), json!(acc));
+        let agent_room = w.objs[&session].rooms[0].clone();
+        assert!(w.holds_at(&acc, "flotte:agent", &agent_room));
+        assert!(
+            w.targets(&session, "account").is_empty(),
+            "the module does not register"
+        );
+    }
+    assert_eq!(
+        eid(t.k.call(
+            &t.admin,
+            "createAccount",
+            json!({ "agent": agent }),
+            Via::Request
+        )),
+        "flotte.account_exists"
+    );
+    // the code: for the sponsor only, with a token of their own, never kept
+    let admin2 = t.k.person("admin-2");
+    t.k.assign("flotte:fleetAdmin", &admin2, "flotte");
+    assert_eq!(
+        eid(t.k.call(
+            &admin2,
+            "issueCode",
+            json!({ "agent": agent }),
+            Via::Request
+        )),
+        "agent.not_sponsor"
+    );
+    assert_eq!(
+        eid(t.k.call_as(
+            &t.admin,
+            "issueCode",
+            json!({ "agent": agent }),
+            Via::Request,
+            true
+        )),
+        "agent.token_required"
+    );
+    assert_eq!(
+        eid(t.k.call(
+            &t.admin,
+            "issueCode",
+            json!({ "agent": t.agent }),
+            Via::Request
+        )),
+        "agent.not_found",
+        "an account the module did not make gets no code"
+    );
+    let c = ok(t.k.call(
+        &t.admin,
+        "issueCode",
+        json!({ "agent": agent }),
+        Via::Request,
+    ));
+    let code = s(&c, "code");
+    let expires = crate::time::parse(&s(&c, "expires")).unwrap();
+    assert_eq!(expires - t.k.now(), 60 * 60_000, "60 minutes");
+    let red = ok(t.k.redeem(&code));
+    assert_eq!(red["account"], json!(acc));
+    assert_eq!(eid(t.k.redeem(&code)), "invitation.used", "once");
+    let token = s(&red, "token");
+    let until = crate::time::parse(&s(&red, "expires")).unwrap();
+    assert_eq!(until - t.k.now(), 90 * 86_400_000, "a token of 90 days");
+    assert_eq!(t.k.token_account(&token), Some(acc.clone()));
+    // neither code nor token lies anywhere in the tenant
+    let dump = t.k.dump().to_string();
+    assert!(
+        !dump.contains(&code) && !dump.contains(&token),
+        "no secret in the tenant"
+    );
+    // the agent registers with its token, and the pane route finds it
+    ok(register(&t.k, &acc, &session));
+    ok(t.k.call(
+        &t.op,
+        "startSession",
+        json!({ "agent": agent }),
+        Via::Request,
+    ));
+    t.drone_does("start", REF2, None);
+    ok(t.k.pane_show(&t.op, &acc));
+    // the sponsor sees the token's end on the overview, and never a code or a token
+    let view = ok(t.k.call(&t.admin, "overview", json!({}), Via::Request));
+    let entry = view["fleets"][0]["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == json!(agent))
+        .cloned()
+        .unwrap();
+    assert_eq!(entry["accountInfo"]["tokens"], json!(1));
+    assert_eq!(
+        entry["accountInfo"]["tokenExpires"],
+        json!(crate::time::iso(until))
+    );
+    assert!(!view.to_string().contains(&token));
+    // linkAccount does not take an account the module made
+    let r = ok(t.k.call(
+        &t.admin,
+        "addAgent",
+        json!({ "fleet": t.fleet, "name": "other", "profile": "shell" }),
+        Via::Request,
+    ));
+    assert_eq!(
+        eid(t.k.call(
+            &t.admin,
+            "linkAccount",
+            json!({ "agent": s(&r, "agent"), "account": acc }),
+            Via::Request
+        )),
+        "flotte.bad_account"
+    );
+    // removing the agent switches the account off and ends its token; the account stays
+    ok(t.k.call(
+        &t.op,
+        "stopSession",
+        json!({ "agent": agent }),
+        Via::Request,
+    ));
+    t.drone_does("stop", "", None);
+    ok(t.k.call(
+        &t.admin,
+        "removeAgent",
+        json!({ "agent": agent }),
+        Via::Request,
+    ));
+    assert_eq!(t.k.token_account(&token), None);
+    assert!(t.k.w.borrow().deactivated(&acc));
+    t.drone_does("wipe", "", None);
+    ok(t.k.schedule());
+    let w = t.k.w.borrow();
+    assert!(
+        !w.objs.contains_key(&session),
+        "the agent's objects are gone"
+    );
+    assert!(
+        w.objs.contains_key(&acc),
+        "the account stays, switched off, in _accounts"
+    );
+}
+
+#[test]
+fn twenty_accounts_per_sponsor_and_twenty_slots() {
+    let t = T::new();
+    assert_eq!(
+        eid(t.k.call(
+            &t.admin,
+            "createFleet",
+            json!({ "name": "huge", "maxAgents": 21 }),
+            Via::Request
+        )),
+        "flotte.bad_parameters"
+    );
+    let mut made = 0;
+    for (fleet, n) in [("big", 20), ("more", 1)] {
+        let r = ok(t.k.call(
+            &t.admin,
+            "createFleet",
+            json!({ "name": fleet, "maxAgents": 20 }),
+            Via::Request,
+        ));
+        let f = s(&r, "fleet");
+        let d = t.k.drone_account(&format!("drone-{fleet}"));
+        ok(t.k.call(
+            &t.admin,
+            "bindDrone",
+            json!({ "fleet": f, "drone": d }),
+            Via::Request,
+        ));
+        ok(t.k.call(
+            &d,
+            "registerDrone",
+            json!({ "fleet": f, "profiles": ["shell"], "droneVersion": "0.4.0" }),
+            Via::Request,
+        ));
+        for i in 0..n {
+            let a = ok(t.k.call(
+                &t.admin,
+                "addAgent",
+                json!({ "fleet": f, "name": format!("a{i}"), "profile": "shell" }),
+                Via::Request,
+            ));
+            let r = t.k.call(
+                &t.admin,
+                "createAccount",
+                json!({ "agent": s(&a, "agent") }),
+                Via::Request,
+            );
+            if made < 20 {
+                ok(r);
+                made += 1;
+            } else {
+                assert_eq!(eid(r), "agent.module_limit");
+            }
+        }
+    }
+    assert_eq!(made, 20);
+}
+
+#[test]
+fn link_account_moves_the_registration() {
+    let t = T::new();
+    let room = t.agent_room();
+    assert!(t.k.w.borrow().holds_at(&t.account, "flotte:agent", &room));
+    let other = t.k.agent_account("replacement");
+    let r = ok(t.k.call(
+        &t.admin,
+        "linkAccount",
+        json!({ "agent": t.agent, "account": other }),
+        Via::Request,
+    ));
+    assert_eq!(r["account"], json!(other));
+    {
+        let w = t.k.w.borrow();
+        assert!(
+            !w.holds_at(&t.account, "flotte:agent", &room),
+            "the old assignment ends"
+        );
+        assert!(w.holds_at(&other, "flotte:agent", &room));
+        assert!(
+            w.targets(&t.session, "account").is_empty(),
+            "the old registration ends"
+        );
+        assert_eq!(w.attr(&t.session, "accountId"), json!(other));
+    }
+    assert_eq!(eid(t.k.pane_show(&t.op, &t.account)), "pane.no_provider");
+    assert!(register(&t.k, &t.account, &t.session).is_err());
+    assert!(
+        linked(&t, &t.session).is_empty(),
+        "the old account cannot register again"
+    );
+    ok(register(&t.k, &other, &t.session));
+    assert_eq!(
+        ok(t.k.call(
+            &t.admin,
+            "linkAccount",
+            json!({ "agent": t.agent, "account": other }),
+            Via::Request
+        ))["unchanged"],
+        json!(true)
+    );
+    // the drone learns the account with the job it claims
+    ok(t.k.call(
+        &t.op,
+        "startSession",
+        json!({ "agent": t.agent }),
+        Via::Request,
+    ));
+    let job = s(&t.open_jobs()[0], "id");
+    let c =
+        ok(t.k.call(&t.drone, "claimJob", json!({ "job": job }), Via::Request));
+    assert_eq!(
+        (c["account"].clone(), c["session"].clone()),
+        (json!(other), json!(t.session))
+    );
 }

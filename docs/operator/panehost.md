@@ -57,7 +57,9 @@ with placeholders only. Set `PANEHOST_IMAGE` in `.env` next to it; optional are
 |---|---|---|
 | `--socket PATH` | required | Absolute path of the Unix socket, at most 107 bytes. An old socket there is replaced; any other file there stops the start. |
 | `--homes DIR` | required | Existing directory with one home per agent (`DIR/<agent>`, mode 0700), at most 43 bytes long so that every agent's tmux socket fits into 107 bytes. |
-| `--max-agents N` | 10 | Number of slots, 1 to 64. Agents keep their slots across restarts while their homes exist. |
+| `--max-agents N` | 10 | Number of slots, 1 to 20. Agents keep their slots across restarts while their homes exist. |
+| `--kernel URL` | `I3CM_FLOTTE_KERNEL` | The kernel's address. The agents' programs get it as `I3CM_SERVER`; the registration of a pane uses it. |
+| `--tenant NAME` | `I3CM_FLOTTE_TENANT` | The tenant, given to the agents' programs as `I3CM_TENANT`. |
 | `--profiles FILE` | `profiles.json` of the package | Fixed start profiles (below). |
 | `--tmux PATH` | `tmux` from `PATH` at start | Absolute path of tmux. |
 | `--socket-mode MODE` | `0660` | File mode of the socket, octal; at most `0660`. |
@@ -128,3 +130,34 @@ nothing about the caller, which is always the fleet's control program.
 `PANEHOST` (default `i3cm-flotte-panehost`) with its own socket, homes and
 profiles in a temporary directory, and never import the pane host's code. They
 need `tmux`. They run in the build of the test image; see above.
+
+## Agent tokens and the registration of a pane
+
+Each agent has a token of its own in `~/.config/i3cm/token` in its home (directory 0700, file
+0600). The pane host never reads it. Before an agent's program starts, the pane host runs
+`i3cm-flotte-register` in the agent's home with the agent's environment; it links the agent's
+session to the agent's own account with that token. Then the kernel shows the pane. The result is
+in the answer to the start (`registered`, and `reason`: `no_account`, `no_token`, `unreachable`,
+`refused`), never the token. The agent's program gets `I3CM_SERVER`, `I3CM_TENANT` and
+`I3CM_TOKEN_FILE` (the path, not the token).
+
+To give an agent its token:
+
+1. Start the agent once (its home is made at the first start), then stop it.
+2. Ask the agent's sponsor for a code (`issueCode`, valid 60 minutes, once).
+3. Enter it where the fleet runs:
+
+   ```sh
+   docker exec -i <container> i3cm-flotte-enroll --agent <name> --account <account-id>
+   ```
+
+   The tool asks for the code without echo, or reads it from standard input; it never takes it
+   from the command line. It writes only the token file; there is no configuration file.
+4. Start the agent again.
+
+Exit codes of `i3cm-flotte-enroll`: 0 enrolled, 2 wrong call (also a code given as an argument),
+3 code refused (used, expired, revoked or unknown: ask for a new one), 4 kernel not reachable,
+5 the code belongs to another account (nothing is written), 6 no home for the agent.
+
+The token lives 90 days. Renew it the same way, with a new code while the agent is stopped; a new
+code ends the open one. Removing the agent switches off an account the module made.

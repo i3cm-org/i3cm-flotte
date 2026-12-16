@@ -17,15 +17,17 @@ sessions, who sees a pane and types into it.
 
 | Profile | Assigned | At | Gives |
 |---|---|---|---|
-| `flotte:fleetAdmin` | by a tenant administrator, to people | the room `flotte` | sees every fleet; creates and retires fleets, binds drones, adds, links and removes agents |
+| `flotte:fleetAdmin` | by a tenant administrator, to people | the room `flotte` | sees every fleet; creates and retires fleets, binds drones, adds and removes agents, makes or links their accounts and issues codes for the accounts it sponsors |
 | `flotte:viewer` | to people (page "Profiles of flotte") | a fleet's room | sees the fleet, its agents and their sessions' states, not the panes |
 | `flotte:operator` | to people | a fleet's room | as viewer; starts and stops sessions |
 | `flotte:paneOwner` | by the module, to whoever started a session | the agent's room, for that run | reads the snapshot and the inputs, types, stops, passes the pane on |
 | `flotte:paneWriter`, `flotte:paneViewer` | by the module, through "Share" | the agent's room | reads the snapshot (and the inputs), types (writer only) |
 | `flotte:drone` | by the module, to the bound drone account | the fleet's room | the drone's operations |
+| `flotte:agent` | by the module, to the agent's own account (`createAccount`, `linkAccount`) | the agent's room | reads its session and registers its pane; every other write is refused |
 
 No profile of the module lets anyone grant, delete or freeze its objects, and no one but the
-module writes them.
+module writes them, with one exception: the agent's own account links its own session to itself
+(registering its pane). Not even a tenant administrator can make that link for it.
 
 `fleetAdmin` alone is not enough to name accounts: the module checks that the fleet administrator
 can see the account named, with the kernel's rights.
@@ -59,8 +61,9 @@ both operations answer `flotte.bad_drone` or `flotte.bad_account`, which never s
   read or to write (mode `read` or `write`), and ends the sharing again. Agent accounts cannot
   receive a share. Someone who holds only a pane profile sees the shared session on the page
   "Fleets" in a list of its own, without the fleet.
-- **The pane needs a linked agent account:** the kernel's pane routes find a session by its
-  agent account. Without one the detail says so and shows no pane.
+- **The pane needs a registered agent account:** the kernel's pane routes find a session by its
+  agent account, and only when the agent made that link itself. Without an account the detail
+  says so; without a registration it says "not registered" and shows no pane.
 
 Every input is kept word for word in the kernel's audit and in the job that carried it (7 days),
 and with them in the backup. Tell users never to type secrets into a pane.
@@ -74,3 +77,22 @@ and with them in the backup. Tell users never to type secrets into a pane.
 
 Who holds `viewer` and `operator` per fleet is managed on the kernel's generic page "Profiles of
 flotte".
+
+## Agent accounts
+
+Each agent gets an account of its own, so that its pane can be found and that it acts with its
+own rights.
+
+- **Making one:** `createAccount` makes the account in the fleet's room `_accounts`, named
+  `<fleet>/<agent>`; whoever calls it becomes its sponsor. It needs a token of the caller's own
+  (the command line, not the browser): the page "Manage fleets" shows the line to copy. One person
+  sponsors at most 20 agent accounts of the module, which is why a fleet has at most 20 slots.
+- **A code for the agent:** the sponsor calls `issueCode` (again with a token of their own) and
+  gets a code, valid for 60 minutes and once. Whoever runs the fleet enters it with
+  `i3cm-flotte-enroll` while the agent is stopped; the agent's next start registers its pane.
+  The page shows when the token ends (90 days); renew it the same way, with a new code while the
+  agent rests.
+- **An existing account:** `linkAccount` takes an agent account a tenant administrator made; the
+  agent still needs a token in its home to register.
+- **Removing an agent** switches off an account the module made and ends its tokens; the account
+  stays in `_accounts` (the kernel deletes no account).

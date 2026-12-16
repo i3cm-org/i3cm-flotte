@@ -31,6 +31,22 @@ pub trait Host {
     fn rooms(&self) -> Result<Value, String>;
     /// Milliseconds since 1970-01-01 UTC by the kernel's clock.
     fn now_ms(&self) -> Result<i64, String>;
+
+    // Agent accounts of the module (kernel 0.12.6). The writing functions need the carrier's
+    // handle and the request of a person with a token of their own; a failure aborts the order.
+
+    /// A new agent account for the person who asks, in a room of the module; its id.
+    fn create_agent_account(&self, name: &str, room: &str) -> Result<String, String>;
+    /// A redemption code for an agent account of the module, for its sponsor only:
+    /// `{"invitation", "secret", "expires"}`. Only in an operation marked `secretResult`.
+    fn issue_redeem_code(&self, account: &str, ttl_minutes: u32) -> Result<Value, String>;
+    /// Switches an agent account of the module off.
+    fn deactivate_account(&self, account: &str) -> Result<(), String>;
+    /// Ends the valid tokens and the open code of an agent account of the module.
+    fn revoke_tokens(&self, account: &str) -> Result<u32, String>;
+    /// The state of an agent account of the module: `{"account", "active", "sponsor",
+    /// "redeemedAt", "attemptsAfterUse", "tokens", "tokenExpires", "lastUsed"}`. Never aborts.
+    fn account_info(&self, account: &str) -> Result<Value, String>;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -65,6 +81,15 @@ pub const PANE_VIEWER: &str = "flotte:paneViewer";
 pub const PANE_WRITER: &str = "flotte:paneWriter";
 pub const PANE_OWNER: &str = "flotte:paneOwner";
 pub const DRONE: &str = "flotte:drone";
+/// The profile of an agent's own account at its agent's room: registers the pane.
+pub const AGENT_PROFILE: &str = "flotte:agent";
+
+/// The room below each fleet's room that holds the agent accounts the module makes.
+pub const ACCOUNTS_ROOM: &str = "_accounts";
+/// `origin` of an agent account the module made.
+pub const ORIGIN: &str = "module:flotte";
+/// Minutes a redemption code of `issueCode` lives.
+pub const CODE_MINUTES: u32 = 60;
 
 /// Flags of an operation, as `i3cm/module.ts` declares them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +103,8 @@ pub struct OpDef {
     pub human_only: bool,
     pub data_source: bool,
     pub hook_only: bool,
+    /// the answer carries a secret: the kernel never keeps it
+    pub secret_result: bool,
 }
 
 const fn op(name: &'static str, impersonates: bool, direct_only: bool, human_only: bool) -> OpDef {
@@ -88,6 +115,7 @@ const fn op(name: &'static str, impersonates: bool, direct_only: bool, human_onl
         human_only,
         data_source: false,
         hook_only: false,
+        secret_result: false,
     }
 }
 
@@ -98,6 +126,11 @@ pub const OPERATIONS: &[OpDef] = &[
     op("retireFleet", true, true, true),
     op("registerDrone", true, true, false),
     op("addAgent", true, true, true),
+    op("createAccount", true, true, true),
+    OpDef {
+        secret_result: true,
+        ..op("issueCode", true, true, true)
+    },
     op("linkAccount", true, true, true),
     op("removeAgent", true, true, true),
     op("startSession", true, true, false),
@@ -116,6 +149,7 @@ pub const OPERATIONS: &[OpDef] = &[
         human_only: false,
         data_source: true,
         hook_only: false,
+        secret_result: false,
     },
     OpDef {
         name: "jobs",
@@ -124,6 +158,7 @@ pub const OPERATIONS: &[OpDef] = &[
         human_only: false,
         data_source: true,
         hook_only: false,
+        secret_result: false,
     },
     OpDef {
         name: "guard",
@@ -132,6 +167,7 @@ pub const OPERATIONS: &[OpDef] = &[
         human_only: false,
         data_source: false,
         hook_only: true,
+        secret_result: false,
     },
     op("tick", false, false, false),
 ];
@@ -168,6 +204,8 @@ pub fn dispatch(
         "retireFleet" => ops::retire_fleet(caller, need()?, p),
         "registerDrone" => ops::register_drone(caller, need()?, p),
         "addAgent" => ops::add_agent(caller, need()?, p),
+        "createAccount" => ops::create_account(caller, need()?, p),
+        "issueCode" => ops::issue_code(caller, need()?, p),
         "linkAccount" => ops::link_account(caller, need()?, p),
         "removeAgent" => ops::remove_agent(caller, need()?, p),
         "startSession" => ops::start_session(caller, need()?, p),

@@ -27,6 +27,8 @@ RUN apt-get update \
 ENV LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1
 COPY panehost /opt/i3cm-flotte/panehost
 COPY --chmod=0755 image/i3cm-flotte-panehost /usr/local/bin/i3cm-flotte-panehost
+COPY --chmod=0755 image/i3cm-flotte-enroll /usr/local/bin/i3cm-flotte-enroll
+COPY --chmod=0755 image/i3cm-flotte-register /usr/local/bin/i3cm-flotte-register
 COPY --from=build /src/drone/target/release/i3cm-flotte-drone /usr/local/bin/i3cm-flotte-drone
 COPY --from=build /src/tests/mock-kernel/target/release/flotte-mock-kernel /usr/local/bin/flotte-mock-kernel
 COPY tests/e2e /opt/i3cm-flotte-tests/e2e

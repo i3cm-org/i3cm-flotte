@@ -10,6 +10,8 @@ RUN apt-get update \
 ENV LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1
 COPY panehost /opt/i3cm-flotte/panehost
 COPY --chmod=0755 image/i3cm-flotte-panehost /usr/local/bin/i3cm-flotte-panehost
+COPY --chmod=0755 image/i3cm-flotte-enroll /usr/local/bin/i3cm-flotte-enroll
+COPY --chmod=0755 image/i3cm-flotte-register /usr/local/bin/i3cm-flotte-register
 COPY LICENSE /opt/i3cm-flotte/LICENSE
 
 FROM base AS test

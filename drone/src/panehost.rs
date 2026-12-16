@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 
 /// Deadline of one call.
 pub const DEADLINE: Duration = Duration::from_secs(12);
+/// Deadline of a start: the pane host runs the agent's registration (at most 10 s) first.
+pub const START_DEADLINE: Duration = Duration::from_secs(25);
 /// Largest answer of a listing (and of everything but a capture).
 pub const MAX_ANSWER: usize = 64 * 1024;
 /// Most records in a listing.
@@ -66,6 +68,15 @@ pub struct Record {
     pub pane_ref: String,
     pub state: String,
     pub dead: bool,
+}
+
+/// What a start gave: the pane, and whether the agent registered it with the kernel (else why
+/// not: `no_account`, `no_token`, `unreachable`, `refused`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Started {
+    pub pane_ref: String,
+    pub registered: bool,
+    pub reason: String,
 }
 
 /// One capture.
@@ -189,11 +200,12 @@ impl PaneHost {
         path: &str,
         body: Option<&Value>,
         limit: usize,
+        deadline: Duration,
     ) -> Result<(u16, Value), HostError> {
         let mut s = UnixStream::connect(&self.socket)
             .map_err(|e| HostError::Down(format!("connect: {}", e.kind())))?;
-        let _ = s.set_read_timeout(Some(DEADLINE));
-        let _ = s.set_write_timeout(Some(DEADLINE));
+        let _ = s.set_read_timeout(Some(deadline));
+        let _ = s.set_write_timeout(Some(deadline));
         let payload = body.map(|b| b.to_string()).unwrap_or_default();
         let mut req = format!("{method} {path} HTTP/1.0\r\nHost: panehost\r\n");
         if body.is_some() {
@@ -210,7 +222,7 @@ impl PaneHost {
         let mut raw = Vec::new();
         let mut buf = [0u8; 8192];
         loop {
-            if started.elapsed() > DEADLINE {
+            if started.elapsed() > deadline {
                 return Err(HostError::Down("deadline".into()));
             }
             match s.read(&mut buf) {
@@ -235,6 +247,18 @@ impl PaneHost {
         body: Option<&Value>,
         limit: usize,
     ) -> Result<Value, HostError> {
+        self.call_within(method, path, body, limit, DEADLINE)
+    }
+
+    /// As [`PaneHost::call`], with a deadline of its own.
+    pub fn call_within(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        limit: usize,
+        deadline: Duration,
+    ) -> Result<Value, HostError> {
         if self.cooling() {
             return Err(HostError::Down("cooling down after a failure".into()));
         }
@@ -245,7 +269,7 @@ impl PaneHost {
             }
             *n += 1;
         }
-        let r = self.exchange(method, path, body, limit);
+        let r = self.exchange(method, path, body, limit, deadline);
         {
             let mut n = self.calls.lock().unwrap_or_else(|p| p.into_inner());
             *n -= 1;
@@ -297,16 +321,44 @@ impl PaneHost {
         Ok(list.iter().filter_map(record).collect())
     }
 
-    pub fn create(&self, agent: &str, slot: i64, profile: &str) -> Result<String, HostError> {
-        let v = self.call(
+    /// Starts the agent's session. `session` and `account` are the kernel's ids of the session
+    /// and of the agent's account (no secrets): the pane host lets the agent register its pane
+    /// with them before the program starts. Empty ids are left out.
+    pub fn create(
+        &self,
+        agent: &str,
+        slot: i64,
+        profile: &str,
+        session: &str,
+        account: &str,
+    ) -> Result<Started, HostError> {
+        let mut body = json!({ "agent": agent, "slot": slot, "profile": profile });
+        if !session.is_empty() && !account.is_empty() {
+            body["session"] = json!(session);
+            body["account"] = json!(account);
+        }
+        let v = self.call_within(
             "POST",
             "/v1/sessions",
-            Some(&json!({ "agent": agent, "slot": slot, "profile": profile })),
+            Some(&body),
             MAX_ANSWER,
+            START_DEADLINE,
         )?;
-        word(&v, "paneRef")
+        let pane_ref = word(&v, "paneRef")
             .filter(|r| rules::pane_ref_ok(r))
-            .ok_or_else(|| HostError::Down("create: no paneRef".into()))
+            .ok_or_else(|| HostError::Down("create: no paneRef".into()))?;
+        let registered = v
+            .get("registered")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let reason = word(&v, "reason")
+            .filter(|r| r.bytes().all(|c| c.is_ascii_lowercase() || c == b'_'))
+            .unwrap_or_default();
+        Ok(Started {
+            pane_ref,
+            registered,
+            reason,
+        })
     }
 
     pub fn stop(&self, agent: &str) -> Result<(), HostError> {

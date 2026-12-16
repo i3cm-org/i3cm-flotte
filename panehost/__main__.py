@@ -50,6 +50,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--profiles", default=DEFAULT_PROFILES, help="JSON file with the fixed start profiles")
     p.add_argument("--tmux", default=None, help="absolute path of tmux (default: found on PATH at start)")
     p.add_argument("--socket-mode", type=_mode, default=0o660, help="file mode of the socket (default 0660)")
+    p.add_argument("--kernel", default=os.environ.get("I3CM_FLOTTE_KERNEL", ""),
+                   help="the kernel's address, for the agents' registration (default: I3CM_FLOTTE_KERNEL)")
+    p.add_argument("--tenant", default=os.environ.get("I3CM_FLOTTE_TENANT", ""),
+                   help="the tenant, given to the agents' programs (default: I3CM_FLOTTE_TENANT)")
     p.add_argument("--version", action="version", version=__version__)
     args = p.parse_args(argv)
 
@@ -71,9 +75,10 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError) as exc:
         p.error(f"profiles: {exc}")
     try:
-        host = PaneHost(args.homes.rstrip("/") or "/", profiles, tmux, max_agents=args.max_agents)
+        host = PaneHost(args.homes.rstrip("/") or "/", profiles, tmux, max_agents=args.max_agents,
+                        kernel=args.kernel, tenant=args.tenant)
     except (OSError, ValueError) as exc:
-        p.error(f"homes: {exc}")
+        p.error(f"settings: {exc}")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     print(f"i3cm-flotte-panehost {__version__} on {args.socket}, at most {args.max_agents} agents", flush=True)
     serve(args.socket, host, mode=args.socket_mode)

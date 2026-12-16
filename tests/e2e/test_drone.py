@@ -4,7 +4,9 @@
 Each test starts the kernel mock (``MOCK_KERNEL``, default ``flotte-mock-kernel``), a pane host
 (``PANEHOST``, default ``i3cm-flotte-panehost``) with real tmux, and the drone (``DRONE``, default
 ``i3cm-flotte-drone``), each as its own program in a temporary directory. The tests act as the
-people of the tenant through the mock's HTTP API only.
+people of the tenant through the mock's HTTP API only. The agent registers its pane with its own
+token (``POST /v1/orders``), as the pane host's helper does before the program starts; the
+enrolment tool (``ENROLL``, default ``i3cm-flotte-enroll``) leaves that token in the agent's home.
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ import shlex
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -24,6 +27,7 @@ import urllib.request
 MOCK = shlex.split(os.environ.get("MOCK_KERNEL", "flotte-mock-kernel"))
 PANEHOST = shlex.split(os.environ.get("PANEHOST", "i3cm-flotte-panehost"))
 DRONE = shlex.split(os.environ.get("DRONE", "i3cm-flotte-drone"))
+ENROLL = shlex.split(os.environ.get("ENROLL", "i3cm-flotte-enroll"))
 
 PROFILES = {
     "shell": {"argv": ["/bin/sh", "-c", "exec cat"], "description": "echoes what is typed"},
@@ -84,12 +88,13 @@ class World(unittest.TestCase):
         self.start(MOCK + ["--listen", f"127.0.0.1:{port}"], "mock.log")
         self.assertTrue(wait_for(self._mock_up), "the kernel mock did not come up")
         self.socket = os.path.join(self.tmp, "ph.sock")
-        homes = os.path.join(self.tmp, "homes")
+        homes = self.homes = os.path.join(self.tmp, "homes")
         os.mkdir(homes, 0o700)
         profiles = os.path.join(self.tmp, "profiles.json")
         with open(profiles, "w", encoding="utf-8") as fh:
             json.dump(PROFILES, fh)
-        self.start(PANEHOST + ["--socket", self.socket, "--homes", homes, "--profiles", profiles], "panehost.log")
+        self.panehost = self.start(PANEHOST + ["--socket", self.socket, "--homes", homes, "--profiles", profiles,
+                                               "--kernel", self.http.base, "--tenant", "test"], "panehost.log")
         self.assertTrue(wait_for(lambda: os.path.exists(self.socket)), "the pane host did not come up")
         # people and accounts
         self.admin = self.account("person", "admin")
@@ -175,10 +180,36 @@ class World(unittest.TestCase):
                     return a
         return None
 
-    def add_agent(self, name, profile):
+    def add_agent(self, name, profile, register=True):
         r = self.ok(self.admin, "addAgent", {"fleet": self.fleet, "name": name, "profile": profile})
         self.ok(self.admin, "linkAccount", {"agent": r["agent"], "account": self.agent_account["id"]})
+        if register:
+            self.register(self.agent_account, r["session"])
         return r
+
+    def register(self, account, session):
+        """The agent links its session to itself, with its own token."""
+        status, v = self.http.call("POST", "/v1/orders", {"ops": [{"op": "link", "reference": "flotte:Session.account",
+                                                                   "from": session, "to": account["id"]}]},
+                                   token=account["token"])
+        self.assertEqual(status, 200, v)
+
+    def write_token(self, agent, token):
+        d = os.path.join(self.homes, agent, ".config", "i3cm")
+        os.makedirs(d, 0o700, exist_ok=True)
+        fd = os.open(os.path.join(d, "token"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.write(fd, token.encode())
+        os.close(fd)
+
+    def entry(self, agent_id):
+        for f in self.fleet_state()["fleets"]:
+            for a in f.get("agents", []):
+                if a.get("id") == agent_id:
+                    return a
+        return None
+
+    def pane(self, account_id, who=None):
+        return self.http.call("GET", f"/v1/agents/{account_id}/pane", token=(who or self.op)["token"])
 
     def session_state(self, who, session):
         status, v = self.http.call("GET", f"/v1/objects/{session}", token=who["token"])
@@ -315,6 +346,106 @@ class DroneTests(World):
         os.chmod(loose, 0o644)
         p = self.start_drone(loose)
         self.assertEqual(p.wait(60), 4, self.output(p))
+
+
+
+class Cmdlines:
+    """Samples the command lines of all processes while running, for a marker."""
+
+    def __init__(self):
+        self.seen: list[str] = []
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        while not self.done.is_set():
+            for pid in os.listdir("/proc"):
+                if pid.isdigit():
+                    try:
+                        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                            self.seen.append(fh.read().replace(b"\0", b" ").decode("utf-8", "replace"))
+                    except OSError:
+                        pass
+            time.sleep(0.05)
+
+    def stop(self) -> str:
+        self.done.set()
+        self.thread.join(5)
+        return "\n".join(self.seen)
+
+
+class RegistrationTests(World):
+
+    def test_the_pane_counts_only_after_the_agent_registered_itself(self):
+        self.running_drone()
+        r = self.add_agent("zeta", "shell", register=False)
+        acct = self.agent_account["id"]
+        self.ok(self.op, "startSession", {"agent": r["agent"]})
+        self.wait_state(self.op, r["session"], "running")
+        # linked by the administrator, started by the drone: not registered, no pane
+        self.assertEqual(self.pane(acct)[1]["error_id"], "pane.no_provider")
+        self.assertIs(self.entry(r["agent"])["registered"], False)
+        self.assertIn("not registered (no_token)", self.output(self.procs[-1]))
+        # a third party cannot register it, nor can the agent register a foreign session
+        for who, to in ((self.admin, self.agent_account), (self.op, self.op), (self.drone, self.agent_account)):
+            status, v = self.http.call("POST", "/v1/orders", {"ops": [{"op": "link", "reference": "flotte:Session.account",
+                                                                       "from": r["session"], "to": to["id"]}]},
+                                       token=who["token"])
+            self.assertIn(v["error_id"], ("flotte.managed", "rights.denied"), (who["id"], status))
+        # the agent's token in its home: the next start registers the pane
+        self.ok(self.op, "stopSession", {"agent": r["agent"]})
+        self.wait_state(self.op, r["session"], "stopped")
+        self.write_token("zeta", self.agent_account["token"])
+        self.ok(self.op, "startSession", {"agent": r["agent"]})
+        self.wait_state(self.op, r["session"], "running")
+        self.assertTrue(wait_for(lambda: self.pane(acct)[0] == 200), self.pane(acct))
+        self.assertIs(self.entry(r["agent"])["registered"], True)
+        for p in self.procs:
+            self.assertNotIn(self.agent_account["token"], self.output(p))
+
+    def test_account_code_enrolment_and_no_secret_anywhere(self):
+        """createAccount, issueCode, enrolment; neither code nor token in objects, versions, logs or argv."""
+        self.running_drone()
+        r = self.ok(self.admin, "addAgent", {"fleet": self.fleet, "name": "eta", "profile": "shell"})
+        a = self.ok(self.admin, "createAccount", {"agent": r["agent"]})
+        acct = a["account"]
+        argv = Cmdlines()
+        try:
+            # the first start makes the home; without a token the pane is not registered
+            self.ok(self.op, "startSession", {"agent": r["agent"]})
+            self.wait_state(self.op, r["session"], "running")
+            self.assertEqual(self.pane(acct)[1]["error_id"], "pane.no_provider")
+            self.ok(self.op, "stopSession", {"agent": r["agent"]})
+            self.wait_state(self.op, r["session"], "stopped")
+            c = self.ok(self.admin, "issueCode", {"agent": r["agent"]})
+            code = c["code"]
+            enroll = subprocess.run([*ENROLL, "--agent", "eta", "--account", acct, "--kernel", self.http.base,
+                                     "--homes", self.homes], input=code + "\n", capture_output=True, text=True,
+                                    timeout=30, env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")})
+            self.assertEqual(enroll.returncode, 0, enroll.stderr)
+            with open(os.path.join(self.homes, "eta", ".config", "i3cm", "token"), encoding="ascii") as fh:
+                token = fh.read()
+            # a code works once
+            again = subprocess.run([*ENROLL, "--agent", "eta", "--account", acct, "--kernel", self.http.base,
+                                    "--homes", self.homes], input=code + "\n", capture_output=True, text=True,
+                                   timeout=30, env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")})
+            self.assertEqual(again.returncode, 3, again.stderr)
+            self.ok(self.op, "startSession", {"agent": r["agent"]})
+            self.wait_state(self.op, r["session"], "running")
+            self.assertTrue(wait_for(lambda: self.pane(acct)[0] == 200), self.pane(acct))
+            info = self.entry(r["agent"]).get("accountInfo") or {}
+            self.assertEqual(info.get("tokens"), 1, self.entry(r["agent"]))
+        finally:
+            seen = argv.stop()
+        status, dump = self.http.call("GET", "/mock/dump")
+        self.assertEqual(status, 200)
+        places = {"objects and versions": json.dumps(dump), "process arguments": seen,
+                  "enrolment output": enroll.stdout + enroll.stderr + again.stdout + again.stderr}
+        places.update({f"log {i}": self.output(p) for i, p in enumerate(self.procs)})
+        for where, text in places.items():
+            self.assertNotIn(token, text, f"the token in {where}")
+            self.assertNotIn(code, text, f"the code in {where}")
 
 
 if __name__ == "__main__":
