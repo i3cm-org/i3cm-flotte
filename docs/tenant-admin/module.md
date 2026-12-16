@@ -45,9 +45,13 @@ both operations answer `flotte.bad_drone` or `flotte.bad_account`, which never s
 - **Seeing the state** of a session needs `viewer`, `operator` or `fleetAdmin` at the fleet.
 - **Seeing the pane** (the snapshot) needs a pane profile at the agent's room. A fleet
   administrator or an operator without one sees "no snapshot" in the detail.
-- **Typing** needs `paneOwner` or `paneWriter`. The kernel's pane route accepts at most 1,024
-  characters and no control characters; the drone types the input only within 30 s of the
-  request.
+- **Typing** needs `paneOwner` or `paneWriter`, and a token of the caller's own: typing goes only
+  through the command line, `i3cm sendkeys <account-id> [--enter] [--] <input>|-` (with `-` the
+  input comes from standard input and stays out of the shell history). The kernel refuses input
+  with the browser's session (`pane.token_required`). The page "Fleets" shows the snapshot only;
+  to whoever may type it shows the command lines to copy, with the agent account's id and never a
+  token. The kernel accepts at most 1,024 characters, the module no control characters; the drone
+  types the input only within 30 s of the request.
 - **Whoever starts a session** holds `paneOwner` for that run. When the session is stopped, every
   pane profile of the run ends; when the program merely exits, they stay until the next stop or
   start.

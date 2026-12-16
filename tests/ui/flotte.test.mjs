@@ -5,7 +5,7 @@ import { fakeApi, installDom, settle } from "@i3cm/testing";
 
 installDom();
 const { runs, age } = await import("./screen.js");
-const { visible, signal, FlotteMain } = await import("./flotte.js");
+const { visible, signal, commands, FlotteMain } = await import("./flotte.js");
 
 const ESC = "\u001b";
 const ACC = "00000000-0000-4000-8000-00000000acc1";
@@ -99,28 +99,67 @@ test("without a pane profile the detail says so and offers only start and stop",
   assert.ok(api.calls.some((c) => c.path === "/v1/modules/flotte/ops/stopSession" && c.body.agent === A1 && c.headers["Idempotency-Key"]));
 });
 
-test("an input is shown with visible characters first and sent through the pane route only on Send", async () => {
+const TOKENISH = /token|bearer|authorization|mock-/i;
+
+test("the page does not type: whoever may write gets the command lines with the account id", async () => {
   const { p, api } = page({
     "POST /v1/modules/flotte/ops/overview": { body: overview(agent({ canScreen: true, canWrite: true })) },
-    [`GET /v1/agents/${ACC}/pane`]: { body: { screen: "hello", ageSeconds: 3 } },
-    [`POST /v1/agents/${ACC}/pane/keys`]: { body: { job: "j1" } },
+    [`GET /v1/agents/${ACC}/pane`]: { body: { text: "hello", ageSeconds: 3 } },
     "POST /v1/modules/flotte/ops/jobs": { body: { jobs: [] } },
   });
   await settle(); await settle();
   click(find(p, "data-agent", A1));
   await settle(); await settle();
   assert.match(p.querySelector("flotte-screen").textContent, /hello/);
-  const field = p.querySelector("textarea");
-  field.value = "ls -la";
-  field.dispatchEvent({ type: "input" });
-  click(find(p, "data-do", "preview"));
-  await settle();
-  assert.match(p.textContent, /ls·-la/);
-  assert.ok(!api.calls.some((c) => c.path.endsWith("/pane/keys")));
-  click(find(p, "data-do", "send"));
+  assert.equal(p.querySelector("textarea"), null, "no input field");
+  assert.equal(p.querySelector("input"), null, "no input field");
+  assert.equal(find(p, "data-do", "send"), null);
+  assert.equal(find(p, "data-do", "preview"), null);
+  const line = (name) => find(p, "data-command", name).querySelector("code").textContent;
+  assert.equal(line("input"), `i3cm sendkeys ${ACC} --enter -`);
+  assert.equal(line("wake"), `i3cm sendkeys ${ACC} --enter -- "Check your a2a inbox."`);
+  assert.equal(line("show"), `i3cm showpane ${ACC}`);
+  assert.doesNotMatch(find(p, "data-command", "input").parentNode.textContent, TOKENISH);
+  assert.match(p.textContent, /flotte-ui-input-warning/);
+  assert.match(p.textContent, /flotte-ui-input-limit/);
+  click(find(p, "data-copy", "input"));
+  click(find(p, "data-do", "show"));
   await settle(); await settle();
-  const sent = api.calls.find((c) => c.path === `/v1/agents/${ACC}/pane/keys`);
-  assert.deepEqual(sent.body, { keys: "ls -la", enter: true });
+  assert.ok(!api.calls.some((c) => c.path.endsWith("/pane/keys")), "the page never sends input");
+  assert.ok(api.calls.every((c) => c.method === "GET" || c.path.startsWith("/v1/modules/flotte/ops/")));
+});
+
+test("without write there are no command lines", async () => {
+  const { p } = page({
+    "POST /v1/modules/flotte/ops/overview": { body: overview(agent({ canScreen: true, canWrite: false })) },
+    [`GET /v1/agents/${ACC}/pane`]: { body: { text: "hello", ageSeconds: 3 } },
+    "POST /v1/modules/flotte/ops/jobs": { body: { jobs: [] } },
+  });
+  await settle(); await settle();
+  click(find(p, "data-agent", A1));
+  await settle(); await settle();
+  assert.match(p.querySelector("flotte-screen").textContent, /hello/);
+  assert.equal(find(p, "data-command", "input"), null);
+  assert.doesNotMatch(p.textContent, /i3cm sendkeys/);
+});
+
+test("command lines only for account ids", () => {
+  assert.equal(commands(ACC).show, `i3cm showpane ${ACC}`);
+  assert.equal(commands("x; rm -rf ~"), null);
+  assert.equal(commands("$(id)"), null);
+  assert.equal(commands(""), null);
+});
+
+test("errors of the pane route are told in the page's words", async () => {
+  const { p } = page({
+    "POST /v1/modules/flotte/ops/overview": { body: overview(agent({ canScreen: true })) },
+    [`GET /v1/agents/${ACC}/pane`]: { status: 404, body: { error_id: "pane.no_provider", description: "no pane" } },
+    "POST /v1/modules/flotte/ops/jobs": { body: { jobs: [] } },
+  });
+  await settle(); await settle();
+  click(find(p, "data-agent", A1));
+  await settle(); await settle();
+  assert.match(p.querySelector(".flotte-note").textContent, /flotte-ui-error-pane-no_provider/);
 });
 
 const wait = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -129,17 +168,17 @@ const paneCalls = (api) => api.calls.filter((c) => c.path === `/v1/agents/${ACC}
 test("rendering again does not fetch the pane again", async () => {
   const { p, api } = page({
     "POST /v1/modules/flotte/ops/overview": { body: overview(agent({ canScreen: true, canWrite: true })) },
-    [`GET /v1/agents/${ACC}/pane`]: { body: { screen: "hello", ageSeconds: 3 } },
+    [`GET /v1/agents/${ACC}/pane`]: { body: { text: "hello", ageSeconds: 3 } },
     "POST /v1/modules/flotte/ops/jobs": { body: { jobs: [] } },
   });
   await settle(); await settle();
   click(find(p, "data-agent", A1));
   await settle(); await settle();
   assert.equal(paneCalls(api), 1);
-  const field = p.querySelector("textarea");
-  field.value = "x";
-  field.dispatchEvent({ type: "input" });
-  click(find(p, "data-do", "preview"));
+  await p.reload();
+  await settle(); await settle();
+  assert.equal(paneCalls(api), 1, "the regular reading renders without fetching the pane");
+  click(find(p, "data-do", "show"));
   await settle(); await settle();
   assert.equal(paneCalls(api), 2);
   click(find(p, "data-agent", A1));
@@ -164,14 +203,12 @@ test("without a linked account the detail says so and calls nothing for the pane
   assert.equal(find(p, "value", "view"), null);
 });
 
-test("a snapshot on its way and a sent input are followed to their end", async () => {
+test("a snapshot on its way is followed to its end", async () => {
   let shown = 0;
-  let asked = 0;
   const { p, api } = page({
     "POST /v1/modules/flotte/ops/overview": { body: overview(agent({ canScreen: true, canWrite: true })) },
-    [`GET /v1/agents/${ACC}/pane`]: () => (++shown === 1 ? { body: { screen: "old", ageSeconds: 30, job: "s1" } } : { body: { screen: `new${shown}`, ageSeconds: 0 } }),
-    [`POST /v1/agents/${ACC}/pane/keys`]: { body: { job: "k1" } },
-    "POST /v1/modules/flotte/ops/jobs": () => ({ body: { jobs: [{ id: "k1", kind: "keys", state: ++asked > 2 ? "done" : "open", error: null, payload: "ls", requestedAt: "2026-12-07T10:00:00.000Z" }] } }),
+    [`GET /v1/agents/${ACC}/pane`]: () => (++shown === 1 ? { body: { text: "old", ageSeconds: 30, job: "s1" } } : { body: { text: `new${shown}`, ageSeconds: 0 } }),
+    "POST /v1/modules/flotte/ops/jobs": { body: { jobs: [{ id: "k1", kind: "keys", state: "done", error: null, payload: "ls", requestedAt: "2026-12-07T10:00:00.000Z" }] } },
   });
   await settle(); await settle();
   click(find(p, "data-agent", A1));
@@ -180,24 +217,15 @@ test("a snapshot on its way and a sent input are followed to their end", async (
   await wait(2200);
   await settle(); await settle();
   assert.match(p.querySelector("flotte-screen").textContent, /new2/);
-  const field = p.querySelector("textarea");
-  field.value = "ls";
-  field.dispatchEvent({ type: "input" });
-  click(find(p, "data-do", "preview"));
-  await settle(); await settle();
-  click(find(p, "data-do", "send"));
-  await settle(); await settle();
-  const before = asked;
-  await wait(2200);
-  await settle(); await settle();
-  assert.ok(asked > before, "the job is read again");
-  assert.ok(api.calls.findLastIndex((c) => c.path === `/v1/agents/${ACC}/pane`) > api.calls.findIndex((c) => c.path.endsWith("/pane/keys")));
+  assert.equal(paneCalls(api), 2, "no more fetching once the snapshot is fresh");
+  // inputs made on the command line are listed with their outcome
+  assert.match(p.querySelector(".flotte-jobs").textContent, /ls → flotte-Job-state-done/);
 });
 
 test("sessions shared outside the visible fleets come in a list of their own", async () => {
   const { p } = page({
     "POST /v1/modules/flotte/ops/overview": { body: { fleets: [], shared: [agent({ canStart: false, canScreen: true })], canAdmin: false, now: "2026-12-07T10:00:00.000Z" } },
-    [`GET /v1/agents/${ACC}/pane`]: { body: { screen: "shared screen", ageSeconds: 1 } },
+    [`GET /v1/agents/${ACC}/pane`]: { body: { text: "shared screen", ageSeconds: 1 } },
     "POST /v1/modules/flotte/ops/jobs": { body: { jobs: [] } },
   });
   await settle(); await settle();

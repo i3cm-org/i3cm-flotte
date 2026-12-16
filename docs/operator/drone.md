@@ -59,7 +59,8 @@ After exit 3 or 4 it is restarted a few times only: both need a person.
    or a retired fleet are tried again.
 3. Waits for open jobs on the filter `flotte:jobs` (long poll, 30 s), reads them with
    `POST /v1/objects/batch`, claims each job and carries it to the pane host: start, stop, input
-   (only within 30 s of the request), snapshot, wiping an agent's home. Then it reports the
+   (only within 30 s of the request), snapshot, wiping an agent's home. Inputs reach it only from
+   `i3cm sendkeys` with a token of the caller's own; the page shows the snapshot only. Then it reports the
    outcome; after an input it reads the screen a second later and reports it with the job. When
    its cursor is too old (`events.gone`), it reads all open jobs again. When the kernel has no
    event stream to spare (`events.too_many`), it reads the open jobs every 5 s until it gets one.

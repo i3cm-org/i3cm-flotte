@@ -227,8 +227,11 @@ wake path ([decisions/0015](decisions/0015-waking-an-agent.md)).
   agent, what. Snapshot requests are audited too, without the screen content.
 - The kernel runs both only on a direct request of an account, not from other
   module code, hooks or schedules.
-- **Preview and confirm** before sending is a step of the module's UI only;
-  the command line and agents send directly.
+- **Typing takes a token of the caller's own.** The kernel refuses input made
+  with the browser's session, so the module's page does not type: it shows the
+  snapshot and, to whoever may type, the `i3cm sendkeys` command line to copy
+  (with the agent account's id, never a token). People, agents and drones type
+  through the command line.
 - **Open question:** keys other than Enter (Escape, Tab, arrows, Ctrl-C),
   which some trust questions need, are not available through `sendkeys` yet.
 

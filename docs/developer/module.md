@@ -52,8 +52,8 @@ through `call`, a hook or a schedule. Those marked *person* are also `humanOnly`
 | `linkAccount` | fleet administrator, person | `agent`, `account` | the agent account its pane is found by |
 | `removeAgent` | fleet administrator, person | `agent` | a `wipe` job; the slot is free once the drone has wiped the home |
 | `startSession`, `stopSession` | operator of the fleet | `agent` | a `start` or `stop` job; the starter holds `paneOwner` at the agent's room for the run |
-| `showPane` | reader of the session | `session` | the last snapshot with its age; asks the drone for a new one when it is older than 10 s (within a daily budget, counted over the session's own jobs) |
-| `sendKeys` | writer of the session | `session`, `keys` (at most 1,024 characters, no control characters), `enter` | a `keys` job; the drone types it only within 30 s |
+| `showPane` | reader of the session; only through `GET /v1/agents/{account}/pane` | `agent`, `object` (from the kernel) | the last snapshot in `text` with its age; asks the drone for a new one when it is older than 10 s (within a daily budget, counted over the session's own jobs); without a pane profile no `text`, but `reason: "no_screen_right"` |
+| `sendKeys` | writer of the session; only through `POST /v1/agents/{account}/pane/keys` | `agent`, `object` (from the kernel), `keys` (at most 1,024 characters, no control characters), `enter` | a `keys` job; the drone types it only within 30 s |
 | `sharePane`, `unsharePane` | holder of `paneOwner`, person | `agent`, `to` (a person), `mode` (`read`, `write`) | assigns or ends `paneViewer` or `paneWriter` |
 | `registerDrone` | the bound drone | `fleet`, `profiles`, `droneVersion` | the fleet runs; sessions that ran count as `exited` |
 | `claimJob`, `reportJob` | the bound drone | `job`; `outcome`, `error`, `state`, `paneRef`, `screen` | claims a job, closes it with its outcome; for an input the drone reports the screen a second after typing |
@@ -63,7 +63,33 @@ through `call`, a hook or a schedule. Those marked *person* are also `humanOnly`
 
 The kernel routes `GET /v1/agents/{account}/pane` and `POST /v1/agents/{account}/pane/keys`
 find the session by its agent account and call `showPane` and `sendKeys` (declared as `pane` in
-`module.ts`).
+`module.ts`). They pass exactly `{agent, object}` (and `keys`, `enter` for input): `agent` is the
+agent account, `object` the session. Both operations refuse any other parameter, and an `agent`
+that is not the session's account (`accountId`), with `flotte.bad_parameters`. Called any other way
+(`POST /v1/modules/flotte/ops/…`, a function at a node) they answer `409 operation.pane_only`,
+from module code `409 operation.direct_only`. The audit lines (`pane.show`, `pane.keys` with the
+input word for word) and the limit of 1,024 characters are the kernel's; `sendKeys` checks the
+length again.
+
+**Typing only with a token of one's own.** The kernel takes input only with a token of the
+caller's own, never with the device cookie or a token made in a browser session
+(`403 pane.token_required`). People, agents and drones type with `i3cm sendkeys <account-id>
+[--enter] [--] <input>|-` (`-` reads standard input) and read with `i3cm showpane <account-id>`,
+which prints the answer's `text`. The page `main` shows the snapshot only: it never calls
+`…/pane/keys` and has no input field; to whoever may type it shows these command lines to copy,
+with the account id and never a token.
+
+Errors of the pane routes (the kernel's):
+
+| `error_id` | Status | When | The page says |
+|---|---|---|---|
+| `pane.no_provider` | 404 | no pane offered, none registered, or the caller reads none (one answer for all three) | no pane: not registered, or no right |
+| `pane.ambiguous` | 409 | the caller reads more than one pane object of the agent | more than one pane registered |
+| `pane.token_required` | 403 | input with the device cookie or a browser-session token | does not occur: the page does not type |
+| `pane.keys_too_long` | 400 | more than 1,024 characters | the limit, next to the command lines |
+| `rights.denied` | 404 | input without `write` | no right to type |
+| `operation.pane_only` | 409 | `showPane` or `sendKeys` called past the pane routes | a build error |
+| `operation.human_only` | 409 | an agent, drone or carrier calls an operation for people only | only for people |
 
 **Snapshots** are plain text with SGR sequences only: at most 50 lines of 1,000 visible
 characters and 64 KiB; no other escape sequence, no control characters but newline and tab, no
