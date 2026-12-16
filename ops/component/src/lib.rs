@@ -42,7 +42,7 @@ impl Host for Kernel<'_> {
         self.0.text(id, text_type)
     }
     fn may(&self, id: &str, art: &str) -> Result<bool, String> {
-        self.0.may(id, art)
+        self.0.may(id, art, None)
     }
     fn rooms(&self) -> Result<Value, String> {
         parse(self.0.rooms())
