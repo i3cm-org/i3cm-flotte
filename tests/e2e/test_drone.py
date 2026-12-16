@@ -225,14 +225,14 @@ class DroneTests(World):
         # the outcome of typing carries the screen a moment later: no new snapshot needed
         def echoed():
             s, v = self.http.call("GET", f"/v1/agents/{acct}/pane", token=self.op["token"])
-            return s == 200 and "hello-fleet" in (v.get("screen") or "")
+            return s == 200 and "hello-fleet" in (v.get("text") or "")
         self.assertTrue(wait_for(echoed, timeout=5), self.output(self.procs[-1]))
 
         # a fresh snapshot shows what was typed
         def shown():
             self.ctl("advance", {"ms": 11_000})
             s, v = self.http.call("GET", f"/v1/agents/{acct}/pane", token=self.op["token"])
-            return s == 200 and "hello-fleet" in (v.get("screen") or "")
+            return s == 200 and "hello-fleet" in (v.get("text") or "")
         self.assertTrue(wait_for(shown, step=1.0), self.output(self.procs[-1]))
         # the friend without a pane profile gets nothing
         status, v = self.http.call("GET", f"/v1/agents/{acct}/pane", token=self.friend["token"])
@@ -241,6 +241,17 @@ class DroneTests(World):
         status, v = self.http.call("POST", f"/v1/agents/{acct}/pane/keys", {"keys": "x" * 1025},
                                    token=self.op["token"])
         self.assertEqual((status, v["error_id"]), (400, "pane.keys_too_long"))
+        # a token made in a browser session reads the snapshot, but does not type
+        browser = self.ctl("browser-token", {"account": self.op["id"]})["token"]
+        status, v = self.http.call("GET", f"/v1/agents/{acct}/pane", token=browser)
+        self.assertEqual(status, 200, v)
+        status, v = self.http.call("POST", f"/v1/agents/{acct}/pane/keys", {"keys": "x"}, token=browser)
+        self.assertEqual((status, v["error_id"]), (403, "pane.token_required"))
+        # the two operations run only from the pane routes
+        for op, params in (("showPane", {"agent": acct, "object": session}),
+                           ("sendKeys", {"agent": acct, "object": session, "keys": "x"})):
+            status, v = self.call(self.op, op, params)
+            self.assertEqual((status, v["error_id"]), (409, "operation.pane_only"))
         self.ok(self.op, "stopSession", {"agent": r["agent"]})
         self.wait_state(self.op, session, "stopped")
 
@@ -252,7 +263,7 @@ class DroneTests(World):
         self.wait_state(self.op, session, "trust_prompt")
         status, v = self.http.call("GET", f"/v1/agents/{self.agent_account['id']}/pane", token=self.op["token"])
         self.assertEqual(status, 200, v)
-        self.assertIn("trust", v.get("screen") or "")
+        self.assertIn("trust", v.get("text") or "")
         # answering moves it on
         self.http.call("POST", f"/v1/agents/{self.agent_account['id']}/pane/keys", {"keys": "y", "enter": True},
                        token=self.op["token"])

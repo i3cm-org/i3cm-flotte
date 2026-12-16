@@ -102,7 +102,10 @@ export const operations: Op[] = [
 ];
 
 /** The kernel finds the session of an agent account by `Session.account` and calls these two
- * operations for `GET /v1/agents/{account}/pane` and `POST /v1/agents/{account}/pane/keys`. */
+ * operations for `GET /v1/agents/{account}/pane` and `POST /v1/agents/{account}/pane/keys`, with
+ * `{agent, object}` (and `keys`, `enter`): `agent` the account, `object` the session. They run
+ * only from these routes; input takes a token of the caller's own, so the module's page does not
+ * type. */
 export const pane = { type: "flotte:Session", show: "showPane", keys: "sendKeys" };
 
 /** `jobs`: what the drone works on. `attention`: sessions that wait for a person. */

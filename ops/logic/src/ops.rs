@@ -914,10 +914,39 @@ fn screen_jobs_today(sys: &dyn Host, ctx: &Ctx, now: i64) -> Result<(usize, usiz
     Ok((mine, fleet, open))
 }
 
-pub fn show_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
-    let session_id = param(p, "session")?;
+/// The session the kernel resolved for a pane route: `object` is the session, `agent` the agent
+/// account the route names, which must be the session's account. Nothing else reaches the
+/// operation; any other parameter is refused.
+fn pane_target(
+    caller: &dyn Host,
+    sys: &dyn Host,
+    p: &Value,
+    allowed: &[&str],
+) -> Result<Ctx, String> {
+    if let Some(m) = p.as_object()
+        && let Some(k) = m.keys().find(|k| !allowed.contains(&k.as_str()))
+    {
+        return Err(bad_parameters(
+            k,
+            "The kernel passes only `agent` and `object` (and `keys`, `enter` for input).",
+        ));
+    }
+    let agent = param(p, "agent")?;
+    let session_id = param(p, "object")?;
     readable(caller, session_id, SESSION)?;
     let ctx = ctx_of_session(sys, session_id)?;
+    if attr_str(&ctx.session, SESSION, "accountId") != agent {
+        return Err(bad_parameters(
+            "agent",
+            "`agent` must be the account of the session named by `object`.",
+        ));
+    }
+    Ok(ctx)
+}
+
+pub fn show_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
+    let ctx = pane_target(caller, sys, p, &["agent", "object"])?;
+    let session_id = ctx.session_id.as_str();
     let state = ctx.session_state();
     let since = attr_str(&ctx.session, SESSION, "stateSince");
     let screen_id = ctx
@@ -926,7 +955,7 @@ pub fn show_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, 
         .ok_or_else(|| inconsistent("session without screen", session_id, &[]))?;
     if readable(caller, &screen_id, SCREEN).is_err() {
         return Ok(
-            json!({ "session": session_id, "state": state, "stateSince": since, "screen": null, "reason": "no_screen_right" }),
+            json!({ "session": session_id, "state": state, "stateSince": since, "reason": "no_screen_right" }),
         );
     }
     let shot = object(sys, &screen_id, SCREEN)?;
@@ -940,7 +969,7 @@ pub fn show_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, 
     let (mine, fleet, open) = screen_jobs_today(sys, &ctx, t)?;
     let mut out = json!({
         "session": session_id, "state": state, "stateSince": since,
-        "screen": text, "at": at.map(time::iso), "ageSeconds": at.map(|a| (t - a) / 1000),
+        "text": text, "at": at.map(time::iso), "ageSeconds": at.map(|a| (t - a) / 1000),
         "paneRef": attr_str(&shot, SCREEN, "paneRef"),
     });
     match rules::fetch(&state, at, open, mine, fleet, t) {
@@ -962,7 +991,8 @@ pub fn show_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, 
 }
 
 pub fn send_keys(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
-    let session_id = param(p, "session")?;
+    let ctx = pane_target(caller, sys, p, &["agent", "object", "keys", "enter"])?;
+    let session_id = ctx.session_id.as_str();
     let keys = p
         .get("keys")
         .and_then(Value::as_str)
@@ -972,7 +1002,6 @@ pub fn send_keys(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, 
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(bad_parameters("enter", "Give true or false.")),
     };
-    readable(caller, session_id, SESSION)?;
     if !caller.may(session_id, "write")? {
         return Err(denied("write on the session"));
     }
@@ -999,7 +1028,6 @@ pub fn send_keys(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, 
     if keys.is_empty() && !enter {
         return Err(bad_parameters("keys", "Give some input, or `enter: true`."));
     }
-    let ctx = ctx_of_session(sys, session_id)?;
     let state = ctx.session_state();
     if !rules::TYPABLE.contains(&state.as_str()) {
         return Err(error(

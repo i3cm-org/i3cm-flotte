@@ -2,7 +2,8 @@
 //! integration tests: objects in rooms with versions and texts, links, profiles assigned at
 //! rooms, the module's carrier, filter events, an audit trail, a clock that tests can move, and
 //! the kernel's side of the pane routes (`GET /v1/agents/{account}/pane`,
-//! `POST /v1/agents/{account}/pane/keys`) with `directOnly` and `humanOnly`.
+//! `POST /v1/agents/{account}/pane/keys`) with `directOnly`, `humanOnly` and the rule that the
+//! pane operations run only from those routes (`operation.pane_only`).
 //!
 //! It knows only what the module uses, and decides rights the way the kernel's rules describe
 //! them: a right of a profile assigned at room R covers what lies in R or below; `write`
@@ -758,8 +759,10 @@ pub struct Kernel {
 /// How an operation is reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Via {
-    /// a request of the account itself (`POST /v1/modules/flotte/ops/{op}`, the pane routes)
+    /// a request of the account itself (`POST /v1/modules/flotte/ops/{op}`)
     Request,
+    /// the kernel's pane routes (`GET /v1/agents/{account}/pane`, `POST …/pane/keys`)
+    Pane,
     /// `call` from module code, a hook or a schedule
     Call,
 }
@@ -850,8 +853,12 @@ impl Kernel {
         if def.hook_only {
             return Err(err("module.hook_only", 400));
         }
-        if def.direct_only && via != Via::Request {
+        if def.direct_only && via == Via::Call {
             return Err(err("operation.direct_only", 409));
+        }
+        // the pane operations run only from the pane routes, and only they run from there
+        if crate::PANE_OPS.contains(&op) != (via == Via::Pane) {
+            return Err(err("operation.pane_only", 409));
         }
         if def.human_only && !self.is_person(caller) {
             return Err(err("operation.human_only", 409));
@@ -899,8 +906,8 @@ impl Kernel {
         self.call(
             caller,
             "showPane",
-            json!({ "session": session }),
-            Via::Request,
+            json!({ "agent": account, "object": session }),
+            Via::Pane,
         )
     }
 
@@ -914,24 +921,25 @@ impl Kernel {
             .get("keys")
             .and_then(Value::as_str)
             .ok_or_else(|| err("pane.bad_request", 400))?;
-        if keys.chars().count() > PANE_KEYS_LIMIT {
-            return Err(err("pane.keys_too_long", 400));
+        let length = keys.chars().count();
+        if length > PANE_KEYS_LIMIT {
+            return Err(json!({ "error_id": "pane.keys_too_long", "description": "pane.keys_too_long", "status": 400, "params": { "max": PANE_KEYS_LIMIT, "length": length } }).to_string());
         }
         if !self.w.borrow().may(caller, &session, "write") {
             return Err(err("rights.denied", 404));
         }
         let enter = body.get("enter").and_then(Value::as_bool).unwrap_or(false);
-        {
-            let mut w = self.w.borrow_mut();
-            let line = json!({ "at": crate::time::iso(w.clock), "action": "pane.keys", "account": caller, "agent": account, "keys": keys, "enter": enter });
-            w.audit.push(line);
-        }
-        self.call(
+        let r = self.call(
             caller,
             "sendKeys",
-            json!({ "session": session, "keys": keys, "enter": enter }),
-            Via::Request,
-        )
+            json!({ "agent": account, "object": session, "keys": keys, "enter": enter }),
+            Via::Pane,
+        )?;
+        // in the operation's own order: an input that fails leaves no line
+        let mut w = self.w.borrow_mut();
+        let line = json!({ "at": crate::time::iso(w.clock), "action": "pane.keys", "account": caller, "agent": account, "keys": keys, "enter": enter });
+        w.audit.push(line);
+        Ok(r)
     }
 
     /// A direct write through the object API (`PATCH /v1/objects/{id}`): the kernel's rights,

@@ -1,18 +1,20 @@
 //! A kernel mock for the integration tests of the fleet module.
 //!
-//! Answers in the kernel's forms where the kernel has them; the pane routes, which no kernel
-//! release has yet, follow their specification. It is test code: it runs in CI and
-//! in test images only, never in front of real users, and it has no real authentication (a token
-//! names an account).
+//! Answers in the kernel's forms. It is test code: it runs in CI and in test images only, never in
+//! front of real users, and it has no real authentication (a token names an account; a token
+//! marked as made in a browser session stands for the device cookie and such tokens).
 //!
 //! What it serves:
 //! - `POST /v1/modules/flotte/ops/{op}`: the module's operations (data sources included), with
 //!   `Idempotency-Key` replay, run through the module's own logic on an in-memory tenant.
 //! - `GET /v1/filters/{ns:name}/events?after=&wait=`: filter events with long-poll; an old cursor
 //!   gets `410 events.gone`; without `after` only the head.
-//! - `GET /v1/agents/{account}/pane` and `POST /v1/agents/{account}/pane/keys`: the pane routes,
-//!   with the rights check of the table below, the limit of 1,024 characters and the error ids
-//!   `pane.no_provider`, `pane.keys_too_long`, `pane.bad_request`, `rights.denied`.
+//! - `GET /v1/agents/{account}/pane` and `POST /v1/agents/{account}/pane/keys`: the pane routes.
+//!   They call `showPane` with `{agent, object}` and `sendKeys` with `{agent, object, keys,
+//!   enter}` (`agent` the account, `object` the session), with the rights check of the table
+//!   below and the error ids `pane.no_provider`, `pane.token_required`, `pane.keys_too_long`,
+//!   `pane.bad_request`, `rights.denied`. Called through `POST /v1/modules/flotte/ops/{op}`, the
+//!   two operations answer `409 operation.pane_only`.
 //! - `GET /v1/drones/me`, `GET /v1/objects/{id}`, `POST /v1/objects/batch`,
 //!   `GET /v1/types/{t}/objects?where=&after=&limit=`, `PATCH /v1/objects/{id}` (a direct write,
 //!   refused for the module's types), in the answer forms of the kernel: object reads without
@@ -25,6 +27,7 @@
 //! | route | needs | otherwise |
 //! |---|---|---|
 //! | show | `read` on the session (a pane profile) | `404 pane.no_provider` |
+//! | keys | a token of the caller's own, not one made in a browser session | `403 pane.token_required` |
 //! | keys | `read` on the session | `404 pane.no_provider` |
 //! | keys | `write` on the session (`paneWriter`, `paneOwner`) | `404 rights.denied` |
 //! | keys | at most 1,024 characters | `400 pane.keys_too_long` |
@@ -32,7 +35,7 @@
 //! The clock runs with real time; `POST /mock/advance` moves it forward on top. The minutely
 //! schedule runs on its own every 60 s of mock time, and on `POST /mock/schedule`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -48,6 +51,8 @@ struct State {
     k: Kernel,
     /// token → account
     tokens: BTreeMap<String, String>,
+    /// tokens made in a browser session (they read the pane, but do not type)
+    browser: BTreeSet<String>,
     /// (account, key) → (status, body)
     replay: BTreeMap<(String, String), (u16, Value)>,
     /// mock time at the start, real time at the start, extra offset
@@ -192,6 +197,7 @@ fn write_response(stream: &mut TcpStream, r: &Response) {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
         410 => "Gone",
@@ -214,13 +220,17 @@ fn write_response(stream: &mut TcpStream, r: &Response) {
     let _ = stream.flush();
 }
 
+fn token(req: &Request) -> Option<&str> {
+    Some(
+        req.headers
+            .get("authorization")?
+            .strip_prefix("Bearer ")?
+            .trim(),
+    )
+}
+
 fn caller(s: &State, req: &Request) -> Option<String> {
-    let token = req
-        .headers
-        .get("authorization")?
-        .strip_prefix("Bearer ")?
-        .trim();
-    s.tokens.get(token).cloned()
+    s.tokens.get(token(req)?).cloned()
 }
 
 fn split(path: &str) -> Vec<&str> {
@@ -267,6 +277,17 @@ fn control(s: &mut State, req: &Request, p: &[&str]) -> Response {
             let token = format!("mock-{login}-{id}");
             s.tokens.insert(token.clone(), id.clone());
             ok(json!({ "id": id, "token": token }))
+        }
+        // a token for an existing account, as made in a browser session
+        ("POST", "browser-token") => {
+            let id = str_of("account");
+            if !s.tokens.values().any(|a| *a == id) {
+                return refuse(404, "mock.unknown_account", "no such account");
+            }
+            let token = format!("mock-browser-{id}-{}", s.browser.len());
+            s.tokens.insert(token.clone(), id);
+            s.browser.insert(token.clone());
+            ok(json!({ "token": token }))
         }
         ("POST", "assign") => {
             let id =
@@ -350,6 +371,13 @@ fn handle(s: &mut State, req: &Request) -> Response {
             Err(e) => fail(&e),
         },
         ("POST", ["v1", "agents", account, "pane", "keys"]) => {
+            if token(req).is_some_and(|t| s.browser.contains(t)) {
+                return refuse(
+                    403,
+                    "pane.token_required",
+                    "typing into a pane takes a token of the caller's own",
+                );
+            }
             if !req.body.is_object() {
                 return refuse(400, "pane.bad_request", "JSON object expected");
             }
@@ -551,6 +579,7 @@ fn main() {
     let shared: Shared = Arc::new(Mutex::new(State {
         k,
         tokens: BTreeMap::new(),
+        browser: BTreeSet::new(),
         replay: BTreeMap::new(),
         start_clock,
         started: Instant::now(),

@@ -279,7 +279,8 @@ fn declarations_match_the_code() {
     assert!(ts[pane..].starts_with(
         "export const pane = { type: \"flotte:Session\", show: \"showPane\", keys: \"sendKeys\" }"
     ));
-    for o in ["showPane", "sendKeys"] {
+    assert_eq!(crate::PANE_OPS, &["showPane", "sendKeys"]);
+    for o in crate::PANE_OPS {
         assert!(crate::op_def(o).unwrap().direct_only, "{o} is directOnly");
     }
     let expected: Vec<String> = include_str!("../../../tests/typecat/expected-warnings.txt")
@@ -581,7 +582,7 @@ fn showpane() {
     assert!(r["job"].is_string(), "no snapshot yet: a job asks for one");
     t.drone_does("screen", REF1, Some("$ hello"));
     let r = ok(t.k.pane_show(&t.op, &t.account));
-    assert_eq!(r["screen"], json!("$ hello"));
+    assert_eq!(r["text"], json!("$ hello"));
     assert_eq!(r["ageSeconds"], json!(0));
     assert!(r.get("job").is_none(), "fresh: no new job");
     t.k.advance(5_000);
@@ -607,7 +608,10 @@ fn showpane() {
     let jobs_before = t.k.w.borrow().of_type("flotte:Job").len();
     t.k.advance(20_000);
     let r = ok(t.k.pane_show(&viewer, &t.account));
-    assert_eq!(r["screen"], Value::Null);
+    assert!(
+        r.get("text").is_none(),
+        "no snapshot without a pane profile"
+    );
     assert_eq!(r["reason"], json!("no_screen_right"));
     assert_eq!(
         t.k.w.borrow().of_type("flotte:Job").len(),
@@ -621,7 +625,7 @@ fn showpane() {
         Via::Request,
     ));
     let r = ok(t.k.pane_show(&viewer, &t.account));
-    assert_eq!(r["screen"], json!("$ hello"));
+    assert_eq!(r["text"], json!("$ hello"));
     assert_eq!(eid(t.keys(&viewer, "ls")), "rights.denied");
 }
 
@@ -661,7 +665,7 @@ fn keys_by_the_starter() {
     t.drone_does("keys", REF1, Some("$ echo hi\nhi"));
     assert_eq!(t.job_attr(&job, "state"), json!("done"));
     let r = ok(t.k.pane_show(&t.op, &t.account));
-    assert_eq!(r["screen"], json!("$ echo hi\nhi"));
+    assert_eq!(r["text"], json!("$ echo hi\nhi"));
     let jobs =
         ok(t.k.call(&t.op, "jobs", json!({ "session": t.session }), Via::Request));
     assert!(
@@ -783,16 +787,71 @@ fn input_limits() {
     assert_eq!(eid(t.keys(&t.op, "a\nb")), "flotte.bad_text");
     ok(t.keys(&t.op, &"x".repeat(1024)));
     assert_eq!(eid(t.keys(&t.op, "second")), "flotte.input_pending");
-    // the operation checks the length itself when called directly
+    // the operation checks the length itself, behind the kernel's limit
     assert_eq!(
         eid(t.k.call(
             &t.op,
             "sendKeys",
-            json!({ "session": t.session, "keys": "y".repeat(1025) }),
-            Via::Request
+            json!({ "agent": t.account, "object": t.session, "keys": "y".repeat(1025) }),
+            Via::Pane
         )),
         "flotte.bad_text"
     );
+    // an input that fails leaves no audit line
+    let lines = |t: &T| {
+        t.k.w
+            .borrow()
+            .audit
+            .iter()
+            .filter(|l| l["action"] == "pane.keys")
+            .count()
+    };
+    let before = lines(&t);
+    assert_eq!(eid(t.keys(&t.op, "third")), "flotte.input_pending");
+    assert_eq!(lines(&t), before);
+}
+
+#[test]
+fn pane_parameters() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let call = |op: &str, p: Value| t.k.call(&t.op, op, p, Via::Pane);
+    // `agent` must be the session's account
+    let other = t.k.agent_account("someone-else");
+    for (op, p) in [
+        ("showPane", json!({ "agent": other, "object": t.session })),
+        (
+            "sendKeys",
+            json!({ "agent": other, "object": t.session, "keys": "x" }),
+        ),
+        ("showPane", json!({ "object": t.session })),
+        ("sendKeys", json!({ "agent": t.account, "keys": "x" })),
+        // nothing but the four parameters
+        (
+            "showPane",
+            json!({ "agent": t.account, "object": t.session, "session": t.session }),
+        ),
+        (
+            "sendKeys",
+            json!({ "agent": t.account, "object": t.session, "keys": "x", "job": "j" }),
+        ),
+    ] {
+        assert_eq!(
+            eid(call(op, p.clone())),
+            "flotte.bad_parameters",
+            "{op} {p}"
+        );
+    }
+    let r = ok(call(
+        "showPane",
+        json!({ "agent": t.account, "object": t.session }),
+    ));
+    assert_eq!(r["state"], json!("running"));
+    let r = ok(call(
+        "sendKeys",
+        json!({ "agent": t.account, "object": t.session, "keys": "x", "enter": true }),
+    ));
+    assert_eq!(r["state"], json!("open"));
 }
 
 #[test]
@@ -800,14 +859,32 @@ fn direct_only() {
     let t = T::new();
     t.start(&t.op, REF1);
     for (op, p) in [
-        ("sendKeys", json!({ "session": t.session, "keys": "x" })),
-        ("showPane", json!({ "session": t.session })),
+        (
+            "sendKeys",
+            json!({ "agent": t.account, "object": t.session, "keys": "x" }),
+        ),
+        (
+            "showPane",
+            json!({ "agent": t.account, "object": t.session }),
+        ),
     ] {
         assert_eq!(
-            eid(t.k.call(&t.op, op, p, Via::Call)),
+            eid(t.k.call(&t.op, op, p.clone(), Via::Call)),
             "operation.direct_only"
         );
+        // past the pane routes, as `POST /v1/modules/flotte/ops/{op}`
+        assert_eq!(
+            eid(t.k.call(&t.op, op, p, Via::Request)),
+            "operation.pane_only"
+        );
     }
+    // and only the pane operations run from the pane routes
+    assert_eq!(
+        eid(t
+            .k
+            .call(&t.op, "stopSession", json!({ "agent": t.agent }), Via::Pane)),
+        "operation.pane_only"
+    );
     assert_eq!(
         eid(t.k.call(&t.op, "guard", json!({}), Via::Request)),
         "module.hook_only"
@@ -1053,7 +1130,7 @@ fn attention_with_snapshot() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["kind"], json!("enter"));
     let r = ok(t.k.pane_show(&t.op, &t.account));
-    assert_eq!(r["screen"], json!("Do you trust this folder? [y/N]"));
+    assert_eq!(r["text"], json!("Do you trust this folder? [y/N]"));
     // a snapshot comes only with a notable change
     assert_eq!(
         eid(t.k.call(

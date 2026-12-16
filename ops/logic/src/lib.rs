@@ -136,6 +136,10 @@ pub const OPERATIONS: &[OpDef] = &[
     op("tick", false, false, false),
 ];
 
+/// The operations the kernel calls only from its pane routes (`pane` in `i3cm/module.ts`): `show`
+/// with `{agent, object}`, `keys` with `{agent, object, keys, enter}`.
+pub const PANE_OPS: &[&str] = &["showPane", "sendKeys"];
+
 pub fn op_def(name: &str) -> Option<&'static OpDef> {
     OPERATIONS.iter().find(|o| o.name == name)
 }
