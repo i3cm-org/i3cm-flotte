@@ -9,7 +9,10 @@ services:
     environment:
       ACCOUNT_ID: ${ACCOUNT_ID:?}
     healthcheck:
-      disable: true
+      test: ["CMD", "/usr/bin/python3", "-I", "-c",
+             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/seen', timeout=2)"]
+      interval: 2s
+      retries: 15
     read_only: true
     volumes:
       - ${CI_DIR:?}:/opt/ci:ro
