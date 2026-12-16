@@ -24,6 +24,7 @@ The file stands alone (standard library only), so it runs with ``python3 -I``.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -110,7 +111,7 @@ def register(server: str, token: str, session: str, account: str) -> tuple[bool,
             return True, None
         status, _ = _call(server, token, "POST", "/v1/orders",
                           {"ops": [{"op": "link", "reference": REFERENCE, "from": session, "to": account}]})
-    except (OSError, ValueError):
+    except (OSError, ValueError, http.client.HTTPException):
         return False, "unreachable"
     if 200 <= status < 300:
         return True, None

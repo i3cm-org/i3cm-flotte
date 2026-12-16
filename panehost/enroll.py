@@ -12,11 +12,15 @@ belong to the agent.
 
 Before the code is used, the program checks everything it needs to write the
 token: the home exists and belongs to this uid, ``~/.config/i3cm`` exists or can
-be made as a private directory of this uid, there is free space, and a probe file
-can be written there and removed again. Only then does it redeem the code at the
+be made as a private directory of this uid, ``token`` there is missing or a
+regular file (not a directory, a link or a device), there is free space, and a
+probe file can be written there and removed again. Temporary files a killed
+earlier run left there (``.token.*``) are removed first. Only then does it redeem the code at the
 kernel (``POST /v1/invitations/redeem``, no token) and write the token, and
 nothing else, to ``~/.config/i3cm/token`` (directory 0700, file 0600, written
-under a random temporary name and then renamed). It writes no configuration
+under a random temporary name and then renamed). From the request to the
+rename, interrupts (Ctrl-C, SIGTERM, SIGHUP, SIGQUIT) are ignored, so that a used
+code does not end without its token. It writes no configuration
 file: the agent's program gets server, tenant and the path of the token file from
 the pane host's environment.
 
@@ -44,10 +48,12 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import http.client
 import json
 import os
 import re
 import secrets
+import signal
 import stat
 import sys
 import urllib.error
@@ -64,6 +70,8 @@ MAX_ANSWER = 64 * 1024
 DEFAULT_HOMES = "/home/agents"
 MIN_FREE = 64 * 1024    # bytes free on the home's file system before a code is used
 PROBE = b"x" * 4096     # as large as the largest token
+LEFTOVER_RE = re.compile(r"\.token\.[0-9a-f]{16}")   # names _write_new gives
+INTERRUPTS = tuple(getattr(signal, n) for n in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT") if hasattr(signal, n))
 
 OK, USAGE, REFUSED, UNREACHABLE, OTHER_ACCOUNT, NO_HOME, NOT_WRITABLE, TOKEN_LOST = 0, 2, 3, 4, 5, 6, 7, 8
 
@@ -166,6 +174,33 @@ def _write_new(d: int, data: bytes) -> str:
     return name
 
 
+def _clear_leftovers(d: int) -> None:
+    """Remove temporary token files an interrupted earlier run left (regular files of this uid)."""
+    for name in os.listdir(d):
+        if not LEFTOVER_RE.fullmatch(name):
+            continue
+        try:
+            st = os.lstat(name, dir_fd=d)
+            if stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid():
+                os.unlink(name, dir_fd=d)
+        except OSError as exc:
+            raise NotWritable(f"cannot remove the leftover file {name}: {exc.strerror or exc}") from None
+
+
+def _check_token_entry(d: int) -> None:
+    """``token`` must be missing or a regular file; anything else would only fail after the code is used."""
+    try:
+        st = os.lstat("token", dir_fd=d)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise NotWritable(f"cannot check ~/.config/i3cm/token: {exc.strerror or exc}") from None
+    if not stat.S_ISREG(st.st_mode):
+        kind = ("a directory" if stat.S_ISDIR(st.st_mode) else
+                "a symbolic link" if stat.S_ISLNK(st.st_mode) else "not a regular file")
+        raise NotWritable(f"~/.config/i3cm/token is {kind}; remove it")
+
+
 class Target:
     """The checked directory ``<home>/.config/i3cm``, held open from the check to the write."""
 
@@ -182,6 +217,11 @@ class Target:
             self.fds.append(_private_dir(self.fds[-1], "i3cm", "~/.config/i3cm"))
             d = self.fds[-1]
             try:
+                _clear_leftovers(d)
+            except OSError as exc:
+                raise NotWritable(f"cannot read ~/.config/i3cm: {exc.strerror or exc}") from None
+            _check_token_entry(d)
+            try:
                 vfs = os.fstatvfs(d)
             except OSError as exc:
                 raise NotWritable(f"cannot check the free space: {exc.strerror or exc}") from None
@@ -196,7 +236,10 @@ class Target:
             raise
 
     def write(self, token: str) -> str:
-        """Write the token atomically: random temporary name, 0600, fsync, rename, fsync."""
+        """Write the token atomically: random temporary name, 0600, fsync, rename, fsync.
+
+        Once renamed, the token is in place: a failing fsync of the directory is only warned
+        about, it does not make the token lost."""
         d = self.fds[-1]
         tmp = _write_new(d, token.encode("ascii"))
         try:
@@ -204,7 +247,12 @@ class Target:
         except OSError:
             os.unlink(tmp, dir_fd=d)
             raise
-        os.fsync(d)
+        try:
+            os.fsync(d)
+        except OSError as exc:
+            print(f"i3cm-flotte-enroll: warning: the token is written, but ~/.config/i3cm could not be "
+                  f"synced ({exc.strerror or exc}); it may be lost if the machine stops now",
+                  file=sys.stderr)
         return self.path
 
     def close(self) -> None:
@@ -247,39 +295,54 @@ def main(argv: list[str] | None = None) -> int:
         code = read_code()
         if not CODE_RE.fullmatch(code):
             return _fail(USAGE, "no code on standard input")
+        # from here until the token is renamed into place, an interrupt would lose a used code
+        previous = {sig: signal.signal(sig, signal.SIG_IGN) for sig in INTERRUPTS}
         try:
-            status, answer = redeem(kernel, code)
-        except (OSError, ValueError):
-            return _fail(UNREACHABLE, "the kernel is not reachable")
+            return _redeem_and_write(args, kernel, code, target)
         finally:
             code = ""
-        if status != 200:
-            error = answer.get("error_id") if isinstance(answer, dict) else None
-            error = error if isinstance(error, str) and ERROR_RE.fullmatch(error) else "unknown"
-            if 400 <= status < 500 and (error.startswith("invitation.") or error == "claim.invalid"):
-                return _fail(REFUSED, f"the code was refused ({error}); ask the agent's sponsor for a new one")
-            return _fail(UNREACHABLE, f"the kernel answered {status} ({error})")
-        token = answer.get("token") if isinstance(answer, dict) else None
-        account = answer.get("account") if isinstance(answer, dict) else None
-        if not (isinstance(token, str) and TOKEN_RE.fullmatch(token) and isinstance(account, str)):
-            return _fail(UNREACHABLE, "the kernel's answer was not understood")
-        if account != args.account:
-            token = ""
-            return _fail(OTHER_ACCOUNT, "the code belongs to another account; nothing was written. The kernel "
-                                        "decides whether a new code ends that account's current token; until "
-                                        "then treat it as valid")
-        try:
-            path = target.write(token)
-        except OSError as exc:
-            return _fail(TOKEN_LOST, f"the code is used, but the token could not be written "
-                                     f"({exc.strerror or exc}); it is lost here. Stop the agent and ask the "
-                                     "sponsor for a new code. The kernel decides whether a new code ends the "
-                                     "current token; until then treat both as valid")
-        finally:
-            token = ""
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
     finally:
         target.close()
-    expires = answer.get("expires") if isinstance(answer.get("expires"), str) else "?"
+
+
+def _redeem_and_write(args: argparse.Namespace, kernel: str, code: str, target: Target) -> int:
+    """Redeem the code and write the token; runs with interrupts ignored."""
+    try:
+        status, answer = redeem(kernel, code)
+    except (OSError, ValueError, http.client.HTTPException):
+        return _fail(UNREACHABLE, "the kernel is not reachable or its answer is broken; the code may "
+                                  "or may not be used. Try again; if it is refused, ask the sponsor "
+                                  "for a new code")
+    finally:
+        code = ""
+    if status != 200:
+        error = answer.get("error_id") if isinstance(answer, dict) else None
+        error = error if isinstance(error, str) and ERROR_RE.fullmatch(error) else "unknown"
+        if 400 <= status < 500 and (error.startswith("invitation.") or error == "claim.invalid"):
+            return _fail(REFUSED, f"the code was refused ({error}); ask the agent's sponsor for a new one")
+        return _fail(UNREACHABLE, f"the kernel answered {status} ({error})")
+    token = answer.get("token") if isinstance(answer, dict) else None
+    account = answer.get("account") if isinstance(answer, dict) else None
+    if not (isinstance(token, str) and TOKEN_RE.fullmatch(token) and isinstance(account, str)):
+        return _fail(UNREACHABLE, "the kernel's answer was not understood")
+    if account != args.account:
+        token = ""
+        return _fail(OTHER_ACCOUNT, "the code belongs to another account; nothing was written. The kernel "
+                                    "decides whether a new code ends that account's current token; until "
+                                    "then treat it as valid")
+    try:
+        path = target.write(token)
+    except OSError as exc:
+        return _fail(TOKEN_LOST, f"the code is used, but the token could not be written "
+                                 f"({exc.strerror or exc}); it is lost here. Stop the agent and ask the "
+                                 "sponsor for a new code. The kernel decides whether a new code ends the "
+                                 "current token; until then treat both as valid")
+    finally:
+        token = ""
+    expires = answer.get("expires")
+    expires = expires if isinstance(expires, str) else "?"
     print(f"enrolled {args.agent}: token of account {args.account} in {path}, valid until {expires[:40]}")
     return OK
 

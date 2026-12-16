@@ -33,16 +33,37 @@ push without publishing it; it will be published as
 
 ## Install with compose
 
-`deploy/compose.example.yaml` runs the pane host and the drone of one fleet
-with placeholders only. Set `PANEHOST_IMAGE` in `.env` next to it; optional are
-`PANEHOST_MAX_AGENTS` (default 10), `PANEHOST_MEM` (default `2g`) and
-`PANEHOST_CPUS` (default 1.5). The drone's settings are on
+`deploy/compose.example.yaml` runs the pane host, its relay and the drone of
+one fleet with placeholders only. Set in `.env` next to it `PANEHOST_IMAGE`,
+`KERNEL_URL` (the kernel's address, `https://<host>[:<port>]`), `KERNEL_HOST`
+(its host part), `KERNEL_PORT` (its port, default 443) and `KERNEL_UPSTREAM`
+(`<address>:<port>` where the relay reaches the kernel: an IP address or a name
+other than `KERNEL_HOST`, since inside the pane host's network that name is the
+relay itself). Optional are `PANEHOST_MAX_AGENTS` (default 10), `PANEHOST_MEM`
+(default `2g`) and `PANEHOST_CPUS` (default 1.5). The drone's settings are on
 [drone.md](drone.md#with-compose).
 
-- The container has a read-only root file system, `no-new-privileges`, no
-  capabilities and no network. `init: true` puts a small init process in
+- The container has a read-only root file system, `no-new-privileges` and no
+  capabilities. `init: true` puts a small init process in
   front of the pane host, so ended tmux servers and session programs are
   reaped instead of filling the process limit as zombies.
+- **Network to the kernel only.** The pane host lies in an internal network
+  (`internal: true`, no route out) and in no other. Its only neighbour there
+  is the relay, a plain TCP forwarder (`socat`, image pinned by digest) that
+  answers to the kernel's host name and passes connections on to
+  `KERNEL_UPSTREAM`, nothing else. The pane host, the registration helper and
+  the enrolment tool use the kernel's own address (`I3CM_FLOTTE_KERNEL` is set
+  in the container's environment), so TLS checks the kernel's certificate end
+  to end. Session programs reach the kernel too, and nothing else; this is
+  enough for test sessions, not for real agent harnesses, which need their
+  model's provider
+  ([decisions/0005](../decisions/0005-pane-host-in-separate-container-without-network.md),
+  [decisions/0014](../decisions/0014-agents-get-normal-network-access.md)).
+  The CI starts this file with a kernel stand-in and checks that the pane host
+  reaches the kernel through the relay, enrols and registers an agent that way,
+  and reaches no other address it tries (the stand-in directly, the relay's
+  other ports, addresses on the internet, the host) and resolves no outside
+  name.
 - The socket lies on a small tmpfs volume (`socket`). Mount that volume only
   into the fleet's control program, with group 10030; the socket's file mode
   (0660) is the only access control.
@@ -170,16 +191,22 @@ To give an agent its token:
 4. Start the agent again.
 
 **The kernel's address.** The tool reads it from `--kernel` or from `I3CM_FLOTTE_KERNEL`, the
-variable the pane host reads too. Set `I3CM_FLOTTE_KERNEL` in the container's environment (in the
-compose file), not only `--kernel` on the pane host's command line: a variable set there reaches
-`docker exec` as well, an option of the pane host does not. Otherwise pass `--kernel <url>` to the
-tool; without an address it ends with 2.
+variable the pane host reads too. Set `I3CM_FLOTTE_KERNEL` in the container's environment, as the
+example compose file does (from `KERNEL_URL`), not only `--kernel` on the pane host's command line:
+a variable set there reaches `docker exec` as well, an option of the pane host does not. Otherwise
+pass `--kernel <url>` to the tool; without an address it ends with 2. In the example deployment the
+address leads through the relay; no other way out exists.
 
 **Before it uses the code** the tool checks everything it needs to write the token: the home
 exists and belongs to the uid it runs as, `~/.config/i3cm` exists or can be made as a private
-directory (0700) of that uid, there is free space, and a probe file can be written there and
-removed. If any of this fails it ends with 7, and the code is still good. Only then does it redeem
-the code; it writes the token under a random temporary name (mode 600) and renames it into place.
+directory (0700) of that uid, `token` there is missing or a regular file (not a directory, a
+symbolic link or a device), there is free space, and a probe file can be written there and
+removed. Temporary files a killed earlier run left there (`.token.*`) are removed first. If any of
+this fails it ends with 7, and the code is still good. Only then does it redeem the code; it writes
+the token under a random temporary name (mode 600) and renames it into place. From the request to
+the rename it ignores Ctrl-C, SIGTERM, SIGHUP and SIGQUIT (at most the 10 s the request may take),
+so that a used code does not end without its token. If only the final sync of the directory fails,
+the token is in place: the tool warns and ends with 0.
 
 Exit codes of `i3cm-flotte-enroll`:
 
@@ -188,11 +215,17 @@ Exit codes of `i3cm-flotte-enroll`:
 | 0 | enrolled | used |
 | 2 | wrong call (also a code given as an argument, an unknown or abbreviated option) | not used |
 | 3 | code refused: used, expired, revoked or unknown; ask for a new one | — |
-| 4 | kernel not reachable, or its answer not understood | may be used: ask for a new one if a retry ends with 3 |
+| 4 | kernel not reachable, or its answer broken or not understood | may be used: ask for a new one if a retry ends with 3 |
 | 5 | the code belongs to another account; nothing is written | used |
 | 6 | no home for the agent: start and stop the agent once | not used |
-| 7 | the token file cannot be written (owner, mode, space, probe); the message says why | not used |
+| 7 | the token file cannot be written (owner, mode, a `token` that is no regular file, space, probe); the message says why | not used |
 | 8 | the code was used, but the token could not be written: it is lost here | used: stop the agent and ask for a new code |
+
+**Later.** When agents run with a uid each and get network of their own, the enrolment tool is to
+run as a one-off container (`docker compose run --rm`, the homes volume, the agent's uid, network
+only to the kernel) instead of `docker exec` in the pane host, so that the code and the token never
+sit in the process space of the agents' programs. The registration helper stays in the pane host:
+it runs as the agent, with the agent's own token, before the agent's program starts.
 
 The token lives 90 days. Renew it the same way: stop the agent, get a new code, enroll, start.
 A new code ends the open code. The kernel decides whether a new code ends the current token; until

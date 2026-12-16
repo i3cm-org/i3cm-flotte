@@ -722,13 +722,16 @@ class FakeKernel:
 
     ``POST /v1/objects/batch`` answers the session without links; ``POST /v1/orders``
     records the link and answers ``status`` (default 200); ``POST /v1/invitations/redeem``
-    answers ``redeem`` (a status and a body).
+    answers ``redeem`` (a status and a body), after calling ``on_redeem`` if set; with
+    ``broken`` set it answers bytes that are no HTTP at all.
     """
 
     def __init__(self):
         self.requests: list[tuple[str, str, dict, object]] = []
         self.status = 200
         self.redeem: tuple[int, dict] = (401, {"error_id": "invitation.unknown"})
+        self.on_redeem = None
+        self.broken = False
         kernel = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -745,6 +748,12 @@ class FakeKernel:
                     status, out = kernel.status, ({"created": []} if kernel.status == 200
                                                   else {"error_id": "flotte.managed"})
                 elif self.path == "/v1/invitations/redeem":
+                    if kernel.on_redeem:
+                        kernel.on_redeem()
+                    if kernel.broken:
+                        self.wfile.write(b"NOT-HTTP garbage\r\n\r\n")
+                        self.close_connection = True
+                        return
                     status, out = kernel.redeem
                 else:
                     status, out = 404, {"error_id": "route.not_found"}
@@ -929,12 +938,69 @@ class Enrolment(unittest.TestCase):
         self.assertEqual(self.redeems(), 0, "the code is never used when the token cannot be written")
         self.assertFalse(os.path.exists(self.token_file()))
 
+    def test_token_entry_that_is_no_regular_file_stops_before_the_code_is_used(self):
+        self.kernel.redeem = (200, {"account": ACCOUNT_ID, "token": CANARY, "expires": "2027-03-01T00:00:00Z"})
+        token = self.token_file()
+        os.makedirs(os.path.dirname(token), 0o700)
+        os.chmod(os.path.dirname(os.path.dirname(token)), 0o700)
+        os.chmod(os.path.dirname(token), 0o700)
+        elsewhere = os.path.join(self.tmp, "elsewhere")
+        with open(elsewhere, "w", encoding="ascii") as fh:
+            fh.write("old")
+        makers = {
+            "directory": lambda: os.makedirs(os.path.join(token, "x"), 0o700),
+            "symbolic link": lambda: os.symlink(elsewhere, token),
+            "fifo": lambda: os.mkfifo(token, 0o600),
+        }
+        for kind, make in makers.items():
+            make()
+            proc = self.enroll()
+            self.assertEqual(proc.returncode, 7, f"{kind}: {proc.stderr}")
+            self.assertIn("not used", proc.stderr, kind)
+            if os.path.isdir(token) and not os.path.islink(token):
+                shutil.rmtree(token)
+            else:
+                os.unlink(token)
+        self.assertEqual(self.redeems(), 0, "the code is never used")
+        with open(elsewhere, encoding="ascii") as fh:
+            self.assertEqual(fh.read(), "old", "a link is not followed")
+        # a regular file is replaced
+        with open(token, "w", encoding="ascii") as fh:
+            fh.write("old-token")
+        proc = self.enroll()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with open(token, encoding="ascii") as fh:
+            self.assertEqual(fh.read(), CANARY)
+
+    def test_leftover_temporary_files_are_removed(self):
+        self.kernel.redeem = (200, {"account": ACCOUNT_ID, "token": CANARY, "expires": "2027-03-01T00:00:00Z"})
+        d = os.path.dirname(self.token_file())
+        os.makedirs(d, 0o700)
+        os.chmod(os.path.dirname(d), 0o700)
+        os.chmod(d, 0o700)
+        for name in (".token.0123456789abcdef", ".token.fedcba9876543210"):
+            with open(os.path.join(d, name), "w", encoding="ascii") as fh:
+                fh.write("stale")
+        with open(os.path.join(d, "notes"), "w", encoding="ascii") as fh:
+            fh.write("kept")
+        # nothing is redeemed when the code is refused, yet the leftovers are gone
+        self.kernel.redeem = (401, {"error_id": "invitation.used"})
+        self.assertEqual(self.enroll().returncode, 3)
+        self.assertEqual(sorted(os.listdir(d)), ["notes"])
+
+    def test_broken_answer_is_unreachable_without_traceback(self):
+        self.kernel.broken = True
+        proc = self.enroll()
+        self.assertEqual(proc.returncode, 4, proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertIn("may or may not be used", proc.stderr)
+        self.assertFalse(os.path.exists(self.token_file()))
+
     def test_token_lost_after_the_code_was_used(self):
         self.kernel.redeem = (200, {"account": ACCOUNT_ID, "token": CANARY, "expires": "2027-03-01T00:00:00Z"})
         blocker = self.token_file()
-        os.makedirs(os.path.join(blocker, "x"), 0o700)
-        os.chmod(os.path.dirname(os.path.dirname(blocker)), 0o700)
-        os.chmod(os.path.dirname(blocker), 0o700)
+        # the probe passes; only while the code is redeemed does a directory take the token's place
+        self.kernel.on_redeem = lambda: os.makedirs(os.path.join(blocker, "x"), 0o700)
         proc = self.enroll()
         self.assertEqual(proc.returncode, 8, proc.stderr)
         self.assertEqual(self.redeems(), 1)
