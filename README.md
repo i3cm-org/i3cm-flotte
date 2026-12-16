@@ -78,8 +78,8 @@ docker compose -f deploy/compose.yaml up -d          # after deploy/.env and dep
 
 ## The module `flotte` (in development)
 
-The module is built against a kernel mock until the kernel provides the pane
-routes; nothing of it is released yet.
+The module needs kernel 0.12.6; it is tested against a kernel mock and has not
+yet run against a live kernel. Nothing of it is released yet.
 
 - **Pane host:** `i3cm-flotte-panehost` in `panehost/` runs one tmux server
   per agent, starts sessions only from fixed profiles and types into a pane

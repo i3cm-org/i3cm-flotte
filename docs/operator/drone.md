@@ -1,7 +1,7 @@
 # The fleet drone (manual start)
 
-> **In development, built against a kernel mock until the kernel provides the pane routes.**
-> Nothing here is released. The drone is tested in CI between the kernel mock
+> **In development, not released.** The drone needs kernel 0.12.6.
+> The drone is tested in CI between the kernel mock
 > (`tests/mock-kernel/`) and a real pane host; against a real kernel it has not run yet.
 
 A fleet is one **drone** and one **pane host**:

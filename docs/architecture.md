@@ -167,14 +167,15 @@ hashes of the screen before and after.
 
 > **In development, not released.** This section describes the specified
 > design of the `flotte` module of i3cm. Nothing in it is part of 0.3.0, names
-> and details may change, and no release date is promised. Built so far, and
-> tested against a kernel mock until the kernel provides the pane routes: the
-> module's pane host (one tmux server per agent, every pane call bound to the
+> and details may change, and no release date is promised. Built so far for
+> kernel 0.12.6, and tested against a kernel mock, not yet against a live
+> kernel: the module's pane host (one tmux server per agent, every pane call bound to the
 > exact pane the caller saw, still without a uid per agent;
 > [developer/panehost-api.md](developer/panehost-api.md)); the module's types, operations
 > and pages ([developer/module.md](developer/module.md)); and the fleet
-> drone's control part ([operator/drone.md](operator/drone.md)). Not built
-> yet: a uid per agent, waking through a2a, enrolment codes. The decisions are recorded in
+> drone's control part ([operator/drone.md](operator/drone.md)); agent accounts
+> of the module with a redemption code and the enrolment tool. Not built yet: a
+> uid per agent, waking through a2a. The decisions are recorded in
 > [decisions/0011](decisions/0011-become-an-i3cm-module-with-a-fleet-drone.md)
 > to [0015](decisions/0015-waking-an-agent.md).
 
@@ -230,8 +231,15 @@ wake path ([decisions/0015](decisions/0015-waking-an-agent.md)).
 - **Typing takes a token of the caller's own.** The kernel refuses input made
   with the browser's session, so the module's page does not type: it shows the
   snapshot and, to whoever may type, the `i3cm sendkeys` command line to copy
-  (with the agent account's id, never a token). People, agents and drones type
-  through the command line.
+  (with the agent account's id, never a token). People and agents with a pane
+  profile type through the command line. The fleet drone does not call
+  `sendkeys`: it types the jobs it claimed from the kernel.
+- **The agent registers its own pane.** Each agent has an account of its own
+  and a token in its home. Before the agent's program starts, the pane host
+  links the agent's session to that account with the agent's own token; the
+  kernel finds a pane only through a link the agent account wrote itself, and
+  the module lets no one else write it. The agent account never types into its
+  own pane through the kernel.
 - **Open question:** keys other than Enter (Escape, Tab, arrows, Ctrl-C),
   which some trust questions need, are not available through `sendkeys` yet.
 

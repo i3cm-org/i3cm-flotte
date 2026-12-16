@@ -3,11 +3,13 @@
 # acceptance cases run against the in-memory tenant), the component for wasm32-wasip2, and the
 # component tests of the pages (job ui; no browser).
 #
-# The module is built against a kernel mock until the kernel provides the pane routes
-# (`directOnly`, `humanOnly`, the `pane` declaration). The job `typecat` below checks module.ts
-# against the kernel's main branch and allows only the errors listed in
-# tests/typecat/expected-errors.txt; on a tag it must pass without errors. Once a kernel release
-# passes typecat for module.ts, set `typecat: true` with `kernel-ref` here and drop the job.
+# The module needs kernel 0.12.6 (WIT i3cm:module@0.11.0: pane routes, `directOnly`, `humanOnly`,
+# `secretResult`, agent accounts of a module); its tests run against a kernel mock and have not
+# yet run against a live kernel. The page `fleets` needs the frame of the next kernel release
+# (pages by level), so the job `typecat` below checks module.ts against the kernel's main branch
+# and allows only the errors listed in tests/typecat/expected-errors.txt (none at present); on a
+# tag it must pass without errors. Once a kernel release passes typecat for module.ts, set
+# `typecat: true` with `kernel-ref` here and drop the job. The job `ui` runs against v0.12.6.
 name: module
 
 on:
@@ -44,7 +46,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: i3cm-org/i3cm-base
-          ref: 2fe922f54de3d4a3a858715732aa16babc340f7d
+          ref: c90784e7a84c5388486a9c8e9c5681d171f99c5f # v0.12.6
           path: .i3cm-kernel
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

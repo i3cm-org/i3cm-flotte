@@ -121,7 +121,11 @@ nothing about the caller, which is always the fleet's control program.
 - Ending an agent's tmux server ends the programs in its session. A process
   that detached itself from the session survives until the container stops;
   ending every process of an agent needs the uid per agent.
-- Redeeming a sign-in code for an agent (`redeem-code`) is not available yet.
+- Redeeming a sign-in code for an agent through the pane host (`redeem-code`) is not available
+  yet; use `i3cm-flotte-enroll` (below).
+- **Every session can read the other agents' token files**, since all agents share one uid. Since
+  agents hold real kernel tokens in their homes, enroll only test accounts with narrow rights in
+  this stage; the uid per agent ends this.
 
 ## Running the tests
 
@@ -144,20 +148,54 @@ in the answer to the start (`registered`, and `reason`: `no_account`, `no_token`
 To give an agent its token:
 
 1. Start the agent once (its home is made at the first start), then stop it.
-2. Ask the agent's sponsor for a code (`issueCode`, valid 60 minutes, once).
-3. Enter it where the fleet runs:
+2. Ask the agent's sponsor for a code (`issueCode`, valid 60 minutes, once). While the agent's
+   session runs, `issueCode` refuses with `flotte.session_running`; the sponsor can pass
+   `"force": true` in an emergency.
+3. Enter it where the fleet runs, as the uid that owns the agent's home (in this stage the pane
+   host's uid, 10020 in the test image), typed without echo:
 
    ```sh
-   docker exec -i <container> i3cm-flotte-enroll --agent <name> --account <account-id>
+   docker exec -it -u <agent-uid> <container> i3cm-flotte-enroll --agent <name> --account <account-id>
    ```
 
-   The tool asks for the code without echo, or reads it from standard input; it never takes it
-   from the command line. It writes only the token file; there is no configuration file.
+   or from a file with mode 600 that you delete afterwards:
+
+   ```sh
+   docker exec -i -u <agent-uid> <container> i3cm-flotte-enroll --agent <name> --account <account-id> < <code-file>
+   ```
+
+   Without `-t` there is no terminal in the container, and the tool reads standard input: what
+   you type then shows in your own terminal. It never takes the code from the command line. It
+   writes only the token file; there is no configuration file.
 4. Start the agent again.
 
-Exit codes of `i3cm-flotte-enroll`: 0 enrolled, 2 wrong call (also a code given as an argument),
-3 code refused (used, expired, revoked or unknown: ask for a new one), 4 kernel not reachable,
-5 the code belongs to another account (nothing is written), 6 no home for the agent.
+**The kernel's address.** The tool reads it from `--kernel` or from `I3CM_FLOTTE_KERNEL`, the
+variable the pane host reads too. Set `I3CM_FLOTTE_KERNEL` in the container's environment (in the
+compose file), not only `--kernel` on the pane host's command line: a variable set there reaches
+`docker exec` as well, an option of the pane host does not. Otherwise pass `--kernel <url>` to the
+tool; without an address it ends with 2.
 
-The token lives 90 days. Renew it the same way, with a new code while the agent is stopped; a new
-code ends the open one. Removing the agent switches off an account the module made.
+**Before it uses the code** the tool checks everything it needs to write the token: the home
+exists and belongs to the uid it runs as, `~/.config/i3cm` exists or can be made as a private
+directory (0700) of that uid, there is free space, and a probe file can be written there and
+removed. If any of this fails it ends with 7, and the code is still good. Only then does it redeem
+the code; it writes the token under a random temporary name (mode 600) and renames it into place.
+
+Exit codes of `i3cm-flotte-enroll`:
+
+| Code | Meaning | The code |
+|---|---|---|
+| 0 | enrolled | used |
+| 2 | wrong call (also a code given as an argument, an unknown or abbreviated option) | not used |
+| 3 | code refused: used, expired, revoked or unknown; ask for a new one | — |
+| 4 | kernel not reachable, or its answer not understood | may be used: ask for a new one if a retry ends with 3 |
+| 5 | the code belongs to another account; nothing is written | used |
+| 6 | no home for the agent: start and stop the agent once | not used |
+| 7 | the token file cannot be written (owner, mode, space, probe); the message says why | not used |
+| 8 | the code was used, but the token could not be written: it is lost here | used: stop the agent and ask for a new code |
+
+The token lives 90 days. Renew it the same way: stop the agent, get a new code, enroll, start.
+A new code ends the open code. The kernel decides whether a new code ends the current token; until
+then treat both as valid and stop the agent first. If a token may have leaked (after exit code 5
+or 8, for example), removing the agent is the sure way to end it: that switches off an account
+the module made and ends its tokens.

@@ -1,8 +1,10 @@
 # The module `flotte`: profiles and rights
 
-> **In development, built against a kernel mock until the kernel provides the pane routes.**
-> Nothing here is released. The rules below are built and tested against a stand-in for the
-> kernel; they hold for a tenant only once the kernel provides the pane routes.
+> **In development, not released.** The module needs kernel 0.12.6. The rules below are built
+> and tested against a stand-in for the kernel and have not yet been checked against a live
+> kernel. The page "Manage fleets" is opened by the kernel's frame only from the release after
+> 0.12.6 (pages by level); until then the administrative operations are called through the API
+> (see below).
 
 This page is for tenant administrators and fleet administrators: who sees fleets, who starts
 sessions, who sees a pane and types into it.
@@ -73,7 +75,7 @@ and with them in the backup. Tell users never to type secrets into a pane.
 | Page | Level | Shown to |
 |---|---|---|
 | Fleets (`flotte/main`) | work | holders of any profile of the module |
-| Manage fleets (`flotte/fleets`) | module administration | `fleetAdmin` and tenant administrators (whoever may create and retire fleets) |
+| Manage fleets (`flotte/fleets`) | module administration | `fleetAdmin` and tenant administrators (whoever may create and retire fleets); opened by the kernel's frame from the release after 0.12.6 |
 
 Who holds `viewer` and `operator` per fleet is managed on the kernel's generic page "Profiles of
 flotte".
@@ -88,11 +90,40 @@ own rights.
   (the command line, not the browser): the page "Manage fleets" shows the line to copy. One person
   sponsors at most 20 agent accounts of the module, which is why a fleet has at most 20 slots.
 - **A code for the agent:** the sponsor calls `issueCode` (again with a token of their own) and
-  gets a code, valid for 60 minutes and once. Whoever runs the fleet enters it with
-  `i3cm-flotte-enroll` while the agent is stopped; the agent's next start registers its pane.
-  The page shows when the token ends (90 days); renew it the same way, with a new code while the
-  agent rests.
-- **An existing account:** `linkAccount` takes an agent account a tenant administrator made; the
-  agent still needs a token in its home to register.
+  gets a code, valid for 60 minutes and once. While the agent's session runs, `issueCode` refuses
+  with `flotte.session_running`; stop the agent first (`"force": true` passes the lock in an
+  emergency). Whoever runs the fleet enters the code with `i3cm-flotte-enroll`; the agent's next
+  start registers its pane. The answer of `issueCode` is the code: keep it out of files and the
+  shell history.
+- **The lines to copy**, with the kernel's address in `I3CM_SERVER` and the caller's own token in
+  `~/.config/i3cm/token` (the token goes to `curl` through standard input, never on a command
+  line):
+
+  ```sh
+  printf 'header = "Authorization: Bearer %s"\n' "$(cat ~/.config/i3cm/token)" | curl -sS -K - \
+    -H 'Content-Type: application/json' -d '{"agent":"<agent-id>"}' "$I3CM_SERVER/v1/modules/flotte/ops/createAccount"
+  ```
+
+  The same with `issueCode` for a code. The page "Manage fleets" shows these lines per agent.
+- **What the page shows per agent** (to a fleet administrator who is the account's sponsor; the
+  kernel answers the account's state only to its sponsor): whether the account is switched off,
+  when the token ends (with a warning 14 days ahead), when the code was redeemed, how often a used
+  code was tried again (more than 0 means the code reached someone else: stop the agent, issue a
+  new code, enroll again), and whether the agent has registered its pane.
+- **Renewing:** the token lives 90 days; renew it the same way, with the agent stopped. A new code
+  ends the open code. The kernel decides whether a new code ends the current token; until then
+  treat both as valid and stop the agent first.
+- **An existing account:** `linkAccount` takes an active agent account a tenant administrator made
+  and binds it first; only then is an earlier account of the agent switched off (if the module
+  made it). An account a person invited, a drone, an account another module made, or one the
+  module made for another agent is refused with `flotte.bad_account`. The agent still needs a
+  token in its home to register.
+- **What the agent's own account may do** with its profile `flotte:agent`: register its own pane,
+  nothing else. It does not type into its own pane through the kernel (`flotte.own_pane`). Like
+  any account it may get other profiles (an agent account a tenant administrator made may hold
+  `operator`, start sessions and type into the panes of the runs it started), but it cannot
+  receive a share.
+- **Agents a person invited** never type into a pane (the kernel refuses them), never start a
+  session and cannot be the agent of a fleet: the module cannot assign them its profiles.
 - **Removing an agent** switches off an account the module made and ends its tokens; the account
   stays in `_accounts` (the kernel deletes no account).

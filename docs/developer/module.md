@@ -1,10 +1,12 @@
 # The module `flotte`: types, operations, profiles
 
-> **In development, built against a kernel mock until the kernel provides the pane routes.**
-> Nothing here is released. The module's logic, the drone's control part and the pages are built
-> and tested against `tests/mock-kernel/`, a small stand-in for the kernel's HTTP API. The real
-> kernel's checks of `module.ts` (typecat), the flags `directOnly` and `humanOnly`, the pane
-> routes and their audit lines are verified only once the kernel has them. Names and formats may
+> **In development, not released.** The module needs kernel 0.12.6 (WIT `i3cm:module@0.11.0`:
+> pane routes, `directOnly`, `humanOnly`, `secretResult`, agent accounts of a module). Its logic,
+> the drone's control part and the pages are tested against `tests/mock-kernel/`, a small
+> stand-in for the kernel's HTTP API, and have not yet run against a live kernel. The mock does
+> not answer `module.upgrade_pending` or `module.no_runtime`. The page `fleets` is opened by the
+> kernel's frame only from the release after 0.12.6 (pages by level; 0.12.6 opens only `main`);
+> until then the administrative operations are called through the API. Names and formats may
 > still change.
 
 The module keeps fleets of agent sessions as kernel objects. A pane is read and typed into only
@@ -57,17 +59,17 @@ through `call`, a hook or a schedule. Those marked *person* are also `humanOnly`
 | `retireFleet` | fleet administrator, person | `fleet` | refused while the fleet has agents (`flotte.fleet_not_empty`); ends the drone's profile |
 | `addAgent` | fleet administrator, person | `fleet`, `name`, `profile` | agent with the lowest free slot, its session and room |
 | `createAccount` | fleet administrator, person, with a token of their own | `agent` | makes the agent's account (`create-agent-account`) named `<fleet>/<agent>` in the fleet's room `_accounts`, the caller its sponsor; assigns it `flotte:agent` at the agent's room; refused if the agent has an account (`flotte.account_exists`) |
-| `issueCode` | the account's sponsor, person, with a token of their own | `agent` | a redemption code for the agent's account, 60 minutes, once (`issue-redeem-code`); answers `code` and `expires`. Marked `secretResult`: the kernel never keeps the answer, and a repeat with the same `Idempotency-Key` answers `409 idempotency.secret_result` |
-| `linkAccount` | fleet administrator, person | `agent`, `account` | makes an agent account the module did not make the agent's account: assigns it `flotte:agent` at the agent's room; an earlier account loses its assignment and its registration, and is switched off if the module made it. It registers nothing: the agent does that with its own token |
+| `issueCode` | the account's sponsor, person, with a token of their own | `agent`, `force` (optional) | a redemption code for the agent's account, 60 minutes, once (`issue-redeem-code`); answers `code` and `expires`. While the agent's session is not `stopped` or `exited` it refuses with `flotte.session_running` (`params.sessionState`) and makes no code, unless `force: true`; refused for a retired fleet (`flotte.fleet_retired`). Marked `secretResult`: the kernel never keeps the answer, and a repeat with the same `Idempotency-Key` answers `409 idempotency.secret_result` |
+| `linkAccount` | fleet administrator, person | `agent`, `account` | makes an active agent account the module did not make the agent's account: first assigns it `flotte:agent` at the agent's room and binds it; then an earlier account loses its assignment and its registration, and last it is switched off if the module made it. An account a person invited or another module made (the kernel refuses it the profile), a drone, a switched-off account, an account the module made, or one bound to another agent gives `flotte.bad_account`, and nothing changes. It registers nothing: the agent does that with its own token |
 | `removeAgent` | fleet administrator, person | `agent` | a `wipe` job; the slot is free once the drone has wiped the home. An account the module made is switched off and its tokens end; it stays in `_accounts` |
 | `startSession`, `stopSession` | operator of the fleet | `agent` | a `start` or `stop` job; the starter holds `paneOwner` at the agent's room for the run |
 | `showPane` | reader of the session; only through `GET /v1/agents/{account}/pane` | `agent`, `object` (from the kernel) | the last snapshot in `text` with its age; asks the drone for a new one when it is older than 10 s (within a daily budget, counted over the session's own jobs); without a pane profile no `text`, but `reason: "no_screen_right"` |
-| `sendKeys` | writer of the session; only through `POST /v1/agents/{account}/pane/keys` | `agent`, `object` (from the kernel), `keys` (at most 1,024 characters, no control characters), `enter` | a `keys` job; the drone types it only within 30 s |
+| `sendKeys` | writer of the session, not the session's own agent account; only through `POST /v1/agents/{account}/pane/keys` | `agent`, `object` (from the kernel), `keys` (at most 1,024 characters, no control characters), `enter` | a `keys` job; the drone types it only within 30 s. The agent account holds `write` on its session only to register its pane: its own input is refused with `403 flotte.own_pane` |
 | `sharePane`, `unsharePane` | holder of `paneOwner`, person | `agent`, `to` (a person), `mode` (`read`, `write`) | assigns or ends `paneViewer` or `paneWriter` |
 | `registerDrone` | the bound drone | `fleet`, `profiles`, `droneVersion` | the fleet runs; sessions that ran count as `exited` |
 | `claimJob`, `reportJob` | the bound drone | `job`; `outcome`, `error`, `state`, `paneRef`, `screen` | claims a job (the answer names the session and the agent's account, ids only), closes it with its outcome; for an input the drone reports the screen a second after typing |
 | `reportState` | the bound drone | `session`, `state`, `paneRef`, `mailSince` (missing: unchanged, `null`: cleared), `screen` | a session's state; at most 200 reports per session and UTC day, 30 s apart unless the change needs a person |
-| `overview` | data source | `fleet` (optional) | what the caller may see of fleets, agents and sessions, with the actions offered; per session `registered` (`true`, `false`, or `null` when the caller cannot read the account); for a fleet administrator per agent `accountInfo` of an account the module made (`active`, `tokens`, `tokenExpires`, `redeemedAt`, `attemptsAfterUse`, `lastUsed`, never a code or a token); without `fleet` also `shared`: sessions shared with the caller whose fleet it cannot see |
+| `overview` | data source | `fleet` (optional) | what the caller may see of fleets, agents and sessions, with the actions offered; per session `registered` (`true`, `false`, or `null` when the caller cannot read the account); for a fleet administrator per agent `accountInfo` of an account the module made (`active`, `tokens`, `tokenExpires`, `redeemedAt`, `attemptsAfterUse`, `lastUsed`, never a code or a token), asked with the caller's own identity: the kernel answers it only to the account's sponsor (and its guardians), so a second fleet administrator does not see it; without `fleet` also `shared`: sessions shared with the caller whose fleet it cannot see |
 | `jobs` | data source | `session`, `limit` | the last jobs of a session with their outcome |
 
 The kernel routes `GET /v1/agents/{account}/pane` and `POST /v1/agents/{account}/pane/keys`
@@ -98,7 +100,14 @@ Errors of the pane routes (the kernel's):
 | `pane.keys_too_long` | 400 | more than 1,024 characters | the limit, next to the command lines |
 | `rights.denied` | 404 | input without `write` | no right to type |
 | `operation.pane_only` | 409 | `showPane` or `sendKeys` called past the pane routes | a build error |
-| `operation.human_only` | 409 | an agent, drone or carrier calls an operation for people only | only for people |
+| `module.upgrade_pending` | 409 | the module does not take part in the tenant yet (a failed sync or upgrade) | the module is not ready yet |
+| `module.no_runtime` | 404 | the server runs without module code | the pane cannot be reached on this server |
+| `flotte.own_pane` | 403 | the session's own agent account types into its pane (the module's) | an agent does not type into its own pane |
+
+For input the kernel checks, in this order: a token of the caller's own, module code on the server, the length, the pane
+object (`pane.no_provider`, `pane.ambiguous`), `write`, and only then the `Idempotency-Key`.
+`operation.human_only` (409) belongs to the operations for people (`sharePane` and the others
+marked *person*), not to the pane routes; the page explains it too.
 
 **Snapshots** are plain text with SGR sequences only: at most 50 lines of 1,000 visible
 characters and 64 KiB; no other escape sequence, no control characters but newline and tab, no
@@ -119,8 +128,10 @@ after a day (inputs after 7 days).
 
 ## Pages
 
-The module declares its pages in `i3cm/module.ts` with the kernel's `PageDef` (`@i3cm/lib`, kernel
-after 0.12.0, on `main`); the kernel lists them with `GET /v1/ui/pages`, in the order declared.
+The module declares its pages in `i3cm/module.ts` with the kernel's `PageDef` (`@i3cm/lib`); the
+kernel lists them with `GET /v1/ui/pages`, in the order declared. The frame of kernel 0.12.6 opens
+only the page `main` of a module; the page `fleets` (level `moduleadmin`) is opened from the
+release after 0.12.6. Until then the operations of that page are called through the API (below).
 Their bodies are `<template data-page="flotte" data-name="...">` in `i3cm/ui/flotte.html`.
 
 | Page | Level | Title (text) | `requires` |
@@ -141,11 +152,12 @@ Errors carry `error_id`, `description`, `hint`, `params`. The module's own:
 | `flotte.bad_name`, `flotte.bad_parameters`, `flotte.bad_text` | 400 | a parameter does not fit |
 | `flotte.bad_report` | 400 | a report does not fit the job, the session or the snapshot grammar (`params.reason`) |
 | `flotte.managed` | 422 | a direct write to the module's objects |
+| `flotte.own_pane` | 403 | the session's own agent account types into its pane |
 | `flotte.bad_account`, `flotte.bad_drone`, `flotte.human_required`, `flotte.unknown_profile` | 422 | the account or profile named does not fit |
 | `flotte.name_taken`, `flotte.no_slot`, `flotte.fleet_not_empty` | 409 | name used, no free slot, agents left |
 | `flotte.account_exists`, `flotte.no_account` | 409 | the agent has an account already, or none yet |
 | `flotte.not_bound`, `flotte.fleet_retired`, `flotte.fleet_not_running` | 409 | the drone is not the fleet's drone, or the fleet is retired or not running |
-| `flotte.session_running`, `flotte.session_not_running`, `flotte.input_pending`, `flotte.agent_removed` | 409 | the session or agent cannot do this now |
+| `flotte.session_running`, `flotte.session_not_running`, `flotte.input_pending`, `flotte.agent_removed` | 409 | the session or agent cannot do this now (`flotte.session_running` also from `issueCode` without `force`) |
 | `flotte.job_taken`, `flotte.job_expired`, `flotte.job_not_claimable`, `flotte.job_not_claimed`, `flotte.job_closed` | 409 | the job cannot be claimed or reported in its state |
 | `flotte.report_budget` | 409 | too many reports; `params.retryAfter` in seconds |
 
@@ -181,16 +193,32 @@ it is the account meant for the agent (`Agent.account`).
    agent accounts of one module (`agent.module_limit`).
 2. The agent's first start makes its home in the pane host; without a token the pane is started
    but not registered.
-3. The sponsor gets a code with `issueCode` (60 minutes, once). Whoever runs the fleet stops the
-   agent and enters the code with `i3cm-flotte-enroll` (see
-   [../operator/panehost.md](../operator/panehost.md)); the token (90 days) goes to
-   `~/.config/i3cm/token` in the agent's home.
+3. Whoever runs the fleet stops the agent; the sponsor then gets a code with `issueCode` (60
+   minutes, once; refused while the session runs, unless `force: true`). Whoever runs the fleet
+   enters the code with `docker exec -it -u <agent-uid> <container> i3cm-flotte-enroll --agent
+   <name> --account <account-id>` (see [../operator/panehost.md](../operator/panehost.md)), as
+   the uid that owns the agent's home. The tool checks that it can write the token before it uses
+   the code; the token (90 days) goes to `~/.config/i3cm/token` in the agent's home.
 4. At every start the pane host runs `i3cm-flotte-register` for the agent, before its program:
    it links the session to the agent's account with the agent's token. The drone gives the pane
    host only the ids of the session and the account (from `claimJob`).
 
 A token is renewed the same way, with a new code while the agent rests; a new code ends the open
-one. No code and no token is ever written to an object, a version, a job, a log or a command line.
+code. The kernel decides whether a new code ends the current token; until then treat both as
+valid and stop the agent first. No code and no token is ever written to an object, a version, a
+job, a log or a command line.
+
+`createAccount` and `issueCode` from the command line, with the kernel's address in
+`I3CM_SERVER` and the caller's own token in `~/.config/i3cm/token`, which reaches `curl` through
+standard input and never stands on a command line (the page `fleets` shows the same lines, with
+its own origin for the address when it has the expected form):
+
+```sh
+printf 'header = "Authorization: Bearer %s"\n' "$(cat ~/.config/i3cm/token)" | curl -sS -K - \
+  -H 'Content-Type: application/json' -d '{"agent":"<agent-id>"}' "$I3CM_SERVER/v1/modules/flotte/ops/issueCode"
+```
+
+The answer of `issueCode` is the code: keep it out of files and the shell history.
 
 | Kernel error | When |
 |---|---|
