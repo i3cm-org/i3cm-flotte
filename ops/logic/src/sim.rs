@@ -1353,6 +1353,15 @@ impl Kernel {
         w.commit();
     }
 
+    /// A tenant administrator ends an assignment, outside the module.
+    pub fn unassign(&self, assignment: &str) {
+        let mut w = self.w.borrow_mut();
+        w.objs.remove(assignment);
+        w.links
+            .retain(|l| l.from != assignment && l.to != assignment);
+        w.commit();
+    }
+
     fn run(&self, caller: &str, def: &OpDef, params: &Value) -> Result<Value, String> {
         self.run_as(caller, def, params, None)
     }

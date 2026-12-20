@@ -1790,7 +1790,7 @@ fn accounts_of_the_module() {
             json!({ "agent": agent }),
             Via::Request
         )),
-        "agent.not_sponsor"
+        "flotte.not_sponsor"
     );
     assert_eq!(
         eid(t.k.call_as(
@@ -1809,7 +1809,7 @@ fn accounts_of_the_module() {
             json!({ "agent": t.agent }),
             Via::Request
         )),
-        "agent.not_found",
+        "flotte.foreign_account",
         "an account the module did not make gets no code"
     );
     let c = ok(t.k.call(
@@ -2538,6 +2538,9 @@ fn made_agent(t: &T) -> (String, String, String, String) {
 /// The kernel's own behaviour, which `issueCode` builds on: a new code ends the open code, but no
 /// token; each redemption adds one more. `revoke-tokens` ends the tokens and the open code, and
 /// answers how many tokens it ended.
+///
+/// This checks the simulation only: it is an assumption taken from the kernel's documentation,
+/// and only a run against the real kernel shows that the kernel behaves so.
 #[test]
 fn a_code_alone_ends_no_token() {
     let t = T::new();
@@ -2617,6 +2620,11 @@ fn issue_code_ends_the_tokens_first() {
 /// When the module refuses, no token ends and no code is made; when the kernel refuses the code,
 /// it aborts the whole operation, the revocation included: the token stays valid, and no audit
 /// line of a revocation is left.
+///
+/// For the kernel's refusals (a browser session, a switched-off account) this shows only that the
+/// module does not catch the error: that nothing of the revocation stays is the simulation's
+/// rollback of the whole operation. Whether the real kernel aborts the revocation with it is for
+/// the run against the real kernel to show.
 #[test]
 fn issue_code_refused_leaves_the_token() {
     let t = T::new();
@@ -2665,7 +2673,8 @@ fn issue_code_refused_leaves_the_token() {
         Via::Request,
     ));
     t.drone_does("stop", "", None);
-    // refused by the kernel: not the sponsor (with the right to read the agent), a browser session
+    // refused by the module: not the sponsor (with the right to read the agent); refused by the
+    // kernel: a browser session
     let admin2 = t.k.person("admin-2");
     t.k.assign("flotte:fleetAdmin", &admin2, "flotte");
     for force in [false, true] {
@@ -2676,7 +2685,7 @@ fn issue_code_refused_leaves_the_token() {
                 json!({ "agent": agent, "force": force }),
                 Via::Request
             )),
-            "agent.not_sponsor"
+            "flotte.not_sponsor"
         );
         still("not the sponsor");
         assert_eq!(
@@ -2707,6 +2716,84 @@ fn issue_code_refused_leaves_the_token() {
         revocations,
         "no revocation"
     );
+}
+
+/// Someone who reads the agent but is not the account's sponsor gets no code, and the module ends
+/// no token: it checks the sponsor (`account-info`) before `revoke-tokens`. The operation runs here
+/// without the simulation's rollback of a failed operation, so what stays is what the module did.
+#[test]
+fn a_reader_who_is_not_the_sponsor_ends_no_token() {
+    let t = T::new();
+    let (agent, _, acc, token_a) = made_agent(&t);
+    let revocations = audit_count(&t.k, "agent.revoke_tokens");
+    let admin2 = t.k.person("admin-2");
+    t.k.assign("flotte:fleetAdmin", &admin2, "flotte");
+    for who in [&t.op, &admin2] {
+        {
+            let mut w = t.k.w.borrow_mut();
+            w.request = Some((who.clone(), false));
+            w.secret_op = true;
+        }
+        let caller = Handle {
+            w: &t.k.w,
+            me: who.clone(),
+            read_only: false,
+        };
+        let r = crate::ops::issue_code(
+            &caller,
+            &carrier(&t.k),
+            &json!({ "agent": agent, "force": true }),
+        );
+        {
+            let mut w = t.k.w.borrow_mut();
+            w.request = None;
+            w.secret_op = false;
+        }
+        let e = r.expect_err("not the sponsor");
+        assert_eq!(error_id(&e), "flotte.not_sponsor");
+        assert_eq!(
+            serde_json::from_str::<Value>(&e).unwrap()["status"],
+            json!(403)
+        );
+        assert_eq!(
+            t.k.token_account(&token_a),
+            Some(acc.clone()),
+            "the token stays valid"
+        );
+        assert_eq!(
+            audit_count(&t.k, "agent.revoke_tokens"),
+            revocations,
+            "no revocation"
+        );
+    }
+    // the sponsor still gets one
+    let c = ok(t.k.call(
+        &t.admin,
+        "issueCode",
+        json!({ "agent": agent }),
+        Via::Request,
+    ));
+    assert_eq!(c["revoked"], json!(1));
+}
+
+/// `issueCode` for an account a tenant administrator made and `linkAccount` bound: the module
+/// says so with its own error, before anything is asked of the kernel that could end a token.
+#[test]
+fn issue_code_for_a_foreign_account() {
+    let t = T::new();
+    let revocations = audit_count(&t.k, "agent.revoke_tokens");
+    let r = t.k.call(
+        &t.admin,
+        "issueCode",
+        json!({ "agent": t.agent }),
+        Via::Request,
+    );
+    let e = r.expect_err("not the module's account");
+    assert_eq!(error_id(&e), "flotte.foreign_account");
+    let v: Value = serde_json::from_str(&e).unwrap();
+    assert_eq!(v["status"], json!(409));
+    assert_eq!(v["params"]["account"], json!(t.account));
+    assert_eq!(audit_count(&t.k, "agent.revoke_tokens"), revocations);
 }
 
 /// `force` while the agent runs: its token ends at once; the pane stays registered, snapshot and
@@ -2783,6 +2870,11 @@ fn remove_agent_deletes_the_modules_account() {
 /// even where the carrier's right would reach it: here one a tenant administrator placed in the
 /// room `_accounts` of a fleet made in this run. The carrier's `account-info` answers
 /// `agent.not_found` for it, and nothing is deleted.
+///
+/// The simulation does not read the carrier's profile `system` when it deletes an account: it
+/// lets the carrier delete anywhere below `flotte`. So the counter-check below does not show that
+/// the right reaches into an `_accounts` room made at run time; only a run against the real
+/// kernel shows that.
 #[test]
 fn the_module_deletes_only_its_own_accounts() {
     let t = T::new();
@@ -2833,17 +2925,36 @@ fn the_module_deletes_only_its_own_accounts() {
 }
 
 /// An account of the module that holds an assignment outside the module's rooms (its sponsor
-/// gave it one) cannot be deleted by the carrier: `removeAgent` fails as a whole, and nothing is
+/// gave it one) cannot be deleted by the carrier: `removeAgent` fails as a whole with
+/// `flotte.account_not_deleted` (the kernel's refusal in `params.kernelError`), and nothing is
 /// changed. Once that assignment is gone, it runs.
+///
+/// Against the simulation only: that nothing stays is its rollback of the failed operation, and
+/// it knows assignments outside the module's rooms, no memberships. That the real kernel refuses
+/// the deletion for both and aborts the whole operation is for the run against it to show.
 #[test]
 fn remove_agent_fails_as_a_whole_when_the_account_cannot_be_deleted() {
     let t = T::new();
     let (agent, session, acc, token) = made_agent(&t);
     let outside = t.k.assign("test:accountReader", &acc, "root");
     let room = t.k.w.borrow().objs[&session].rooms[0].clone();
+    let e =
+        t.k.call(
+            &t.admin,
+            "removeAgent",
+            json!({ "agent": agent }),
+            Via::Request,
+        )
+        .expect_err("the account cannot be deleted");
+    assert_eq!(error_id(&e), "flotte.account_not_deleted");
+    let v: Value = serde_json::from_str(&e).unwrap();
+    assert_eq!(v["status"], json!(409));
+    assert_eq!(v["params"]["kernelError"], json!("rights.denied"));
+    assert_eq!(v["params"]["account"], json!(acc));
+    // a missing right of the caller's own stays `rights.denied`, told apart from the above
     assert_eq!(
         eid(t.k.call(
-            &t.admin,
+            &t.op,
             "removeAgent",
             json!({ "agent": agent }),
             Via::Request
@@ -2946,7 +3057,7 @@ fn an_account_deleted_outside_the_module() {
 
 /// `linkAccount` deletes an earlier account of the module once the new one is bound; when that
 /// deletion fails, the whole operation is aborted: the old account active, bound and registered,
-/// the new one without the profile.
+/// the new one without the profile. As above, the abort is the simulation's rollback here.
 #[test]
 fn link_account_deletes_the_earlier_modules_account() {
     let t = T::new();
@@ -2961,7 +3072,7 @@ fn link_account_deletes_the_earlier_modules_account() {
             json!({ "agent": agent, "account": other }),
             Via::Request
         )),
-        "rights.denied"
+        "flotte.account_not_deleted"
     );
     {
         let w = t.k.w.borrow();
@@ -2988,46 +3099,217 @@ fn link_account_deletes_the_earlier_modules_account() {
     assert!(t.k.w.borrow().holds_at(&other, "flotte:agent", &room));
 }
 
-/// An account is deleted at exactly one place of the module's code: the helper that checks with
-/// `account-info` and ends the tokens first. `removeAgent` and `linkAccount` both use it.
+/// `linkAccount` over an earlier account the module did not make (a tenant administrator made it
+/// and it was linked before): that account is only unbound, never deleted, and none of its tokens
+/// ends.
 #[test]
-fn one_place_deletes_an_account() {
-    let src = include_str!("ops.rs");
-    let deletes: Vec<&str> = src
-        .lines()
-        .filter(|l| l.contains("\"op\": \"delete\""))
-        .map(str::trim)
-        .collect();
-    let of_account: Vec<&&str> = deletes
-        .iter()
-        .filter(|l| l.contains("\"id\": account"))
-        .collect();
-    assert_eq!(
-        of_account,
-        vec![&"sys.order(&json!([{ \"op\": \"delete\", \"id\": account }]))?;"]
-    );
-    // every other delete names an assignment, a job, a room or one of the module's objects
-    for l in &deletes {
-        assert!(
-            !l.contains("acc") || l.contains("\"id\": account"),
-            "an account deleted elsewhere: {l}"
+fn link_account_leaves_a_foreign_earlier_account_standing() {
+    let t = T::new();
+    let room = t.agent_room();
+    // a token of that account, as a tenant administrator's invitation would have given it
+    let token = "i3cm_foreign-account-token".to_string();
+    {
+        let mut w = t.k.w.borrow_mut();
+        let expires = w.clock + 86_400_000;
+        w.tokens.insert(
+            crate::sim::hash(&token),
+            crate::sim::Token {
+                account: t.account.clone(),
+                expires,
+                revoked: false,
+            },
         );
     }
-    let helper = src.find("fn delete_module_account(").expect("the helper");
-    let body = &src[helper..helper + src[helper..].find("\n}\n").unwrap()];
+    let revoked_before: Vec<Value> = t.k.w.borrow().audit.clone();
+    let other = t.k.agent_account("replacement");
+    ok(t.k.call(
+        &t.admin,
+        "linkAccount",
+        json!({ "agent": t.agent, "account": other }),
+        Via::Request,
+    ));
+    let w = t.k.w.borrow();
+    assert_eq!(w.targets(&t.agent, "account"), vec![other.clone()]);
+    assert!(
+        w.objs.contains_key(&t.account),
+        "not the module's: it stays"
+    );
+    assert!(!w.deactivated(&t.account));
+    assert!(
+        !w.holds_at(&t.account, "flotte:agent", &room),
+        "only unbound"
+    );
+    assert!(w.holds_at(&other, "flotte:agent", &room));
+    assert!(
+        !w.audit[revoked_before.len()..]
+            .iter()
+            .any(|l| l["target"] == json!(t.account)),
+        "nothing of the kernel's account functions touched it"
+    );
+    drop(w);
+    assert_eq!(
+        t.k.token_account(&token),
+        Some(t.account.clone()),
+        "its token stays valid"
+    );
+}
+
+/// An account is deleted at exactly one place of the module's code: the helper that checks with
+/// `account-info` and ends the tokens first. `removeAgent` and `linkAccount` both use it.
+///
+/// A text check, no parser. Every source file of the module's code (the logic without its
+/// simulation and tests, and the component) is cut into its top-level functions; comment lines are
+/// dropped and all white space removed, so that a delete written in any spacing or across lines is
+/// found. Every `"delete"` there must be an order operation (`"op":"delete"`), and every such
+/// operation must stand in [`DELETES`], by file, function and the expression of its id. An
+/// object is told from an account by that list: only the entry in `delete_module_account` deletes
+/// an account; every other entry names, in its function, the id of an assignment or of one of the
+/// module's own objects (job, screen, session, agent, agent room). A new delete anywhere, or one
+/// moved or renamed, makes this test fail until it is added to the list with what it deletes.
+#[test]
+fn one_place_deletes_an_account() {
+    /// (file, function, id expression, what it deletes)
+    const DELETES: &[(&str, &str, &str, &str)] = &[
+        (
+            "ops.rs",
+            "end_assignments",
+            "h.assignment",
+            "assignment of a pane holder",
+        ),
+        (
+            "ops.rs",
+            "bind_drone",
+            "old",
+            "the drone's earlier assignment",
+        ),
+        ("ops.rs", "retire_fleet", "asg", "the drone's assignment"),
+        (
+            "ops.rs",
+            "delete_module_account",
+            "account",
+            "THE agent account the module made",
+        ),
+        (
+            "ops.rs",
+            "link_account",
+            "old_asg",
+            "the earlier account's assignment",
+        ),
+        (
+            "ops.rs",
+            "link_account",
+            "asg",
+            "the new assignment, taken back",
+        ),
+        ("ops.rs", "remove_agent", "asg", "the account's assignment"),
+        ("ops.rs", "tick", "id", "a job that is due for deletion"),
+        ("ops.rs", "tick", "j", "a job of a wiped session"),
+        ("ops.rs", "tick", "s", "the screen of a wiped session"),
+        ("ops.rs", "tick", "ctx.session_id", "the wiped session"),
+        ("ops.rs", "tick", "ctx.agent_id", "the removed agent"),
+        (
+            "ops.rs",
+            "tick",
+            "ctx.agent_room",
+            "the removed agent's room",
+        ),
+    ];
+    const ACCOUNT: (&str, &str) = ("delete_module_account", "account");
+    let files: &[(&str, &str)] = &[
+        ("lib.rs", include_str!("lib.rs")),
+        ("ops.rs", include_str!("ops.rs")),
+        ("rules.rs", include_str!("rules.rs")),
+        ("screen.rs", include_str!("screen.rs")),
+        ("time.rs", include_str!("time.rs")),
+        ("component", include_str!("../../component/src/lib.rs")),
+    ];
+    // every source file of the logic is in the list: a new one must be added above
+    let listed: Vec<&str> = files.iter().map(|(f, _)| *f).collect();
+    for f in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap() {
+        let name = f.unwrap().file_name().into_string().unwrap();
+        if name.ends_with(".rs") && name != "sim.rs" && name != "tests.rs" {
+            assert!(listed.contains(&name.as_str()), "{name} is not checked");
+        }
+    }
+    /// The top-level functions of a source as (name, code without comments and white space).
+    fn functions(src: &str) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = vec![(String::new(), String::new())];
+        for line in src.lines() {
+            let head = line
+                .strip_prefix("pub fn ")
+                .or_else(|| line.strip_prefix("fn "))
+                .or_else(|| line.strip_prefix("pub(crate) fn "));
+            if let Some(h) = head {
+                let name: String = h
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                out.push((name, String::new()));
+            }
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            let code: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+            out.last_mut().unwrap().1.push_str(&code);
+        }
+        out
+    }
+    let mut found: Vec<(String, String, String)> = Vec::new();
+    let mut callers: Vec<String> = Vec::new();
+    for (file, src) in files {
+        for (name, code) in functions(src) {
+            let mut rest = code.as_str();
+            while let Some(i) = rest.find("\"delete\"") {
+                assert!(
+                    rest[..i].ends_with("\"op\":"),
+                    "a delete not written as an order operation in {file} {name}: {}",
+                    &rest[i.saturating_sub(40)..(i + 40).min(rest.len())]
+                );
+                let after = &rest[i + "\"delete\"".len()..];
+                let id = after
+                    .strip_prefix(",\"id\":")
+                    .unwrap_or_else(|| panic!("a delete without its id first in {file} {name}"));
+                let end = id.find(['}', ',']).unwrap();
+                found.push((file.to_string(), name.clone(), id[..end].to_string()));
+                rest = after;
+            }
+            if name != "delete_module_account" && code.contains("delete_module_account(") {
+                callers.push(format!("{file} {name}"));
+            }
+        }
+    }
+    let mut want: Vec<(String, String, String)> = DELETES
+        .iter()
+        .map(|(f, n, id, _)| (f.to_string(), n.to_string(), id.to_string()))
+        .collect();
+    want.sort();
+    found.sort();
+    assert_eq!(
+        found, want,
+        "every delete of the module's code, by place and id"
+    );
+    assert_eq!(
+        DELETES
+            .iter()
+            .filter(|(_, n, id, _)| (*n, *id) == ACCOUNT)
+            .count(),
+        1
+    );
+    callers.sort();
+    assert_eq!(callers, vec!["ops.rs link_account", "ops.rs remove_agent"]);
+    // inside the helper: account-info, revoke-tokens, delete, in this order
+    let src = include_str!("ops.rs");
+    let (_, body) = functions(src)
+        .into_iter()
+        .find(|(n, _)| n == "delete_module_account")
+        .expect("the helper");
     let (info, revoke, delete) = (
-        body.find("module_account(sys, account)").unwrap(),
+        body.find("module_account(sys,account)").unwrap(),
         body.find("revoke_tokens(account)").unwrap(),
-        body.find("\"op\": \"delete\"").unwrap(),
+        body.find("\"op\":\"delete\"").unwrap(),
     );
     assert!(
         info < revoke && revoke < delete,
         "account-info, revoke-tokens, delete"
     );
-    assert_eq!(src.matches("delete_module_account(sys,").count(), 2);
-    for op in ["pub fn remove_agent(", "pub fn link_account("] {
-        let i = src.find(op).unwrap();
-        let f = &src[i..i + src[i..].find("\n}\n").unwrap()];
-        assert!(f.contains("delete_module_account(sys,"), "{op}");
-    }
 }

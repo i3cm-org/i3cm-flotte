@@ -31,7 +31,8 @@
 //! - `GET /v1/ui/pages`: the module's pages as the kernel would list them for the caller.
 //! - `/mock/...`: test control (accounts, assignments, clock, schedule, audit, events, a dump
 //!   of the tenant with every version for the search of a marker, and what a tenant
-//!   administrator does to an agent account outside the module: switch it off, delete it).
+//!   administrator does outside the module: switch an agent account off, delete it, end an
+//!   assignment).
 //!
 //! Agent accounts the module makes behave as in kernel 0.12.7: a new code ends the open code but
 //! no token; `revoke-tokens` ends every token (they answer `401` afterwards) and the open code;
@@ -338,6 +339,10 @@ fn control(s: &mut State, req: &Request, p: &[&str]) -> Response {
         // a tenant administrator switches an account off, or deletes it
         ("POST", "switch-off") => {
             s.k.switch_off(&str_of("account"));
+            ok(json!({}))
+        }
+        ("POST", "unassign") => {
+            s.k.unassign(&str_of("assignment"));
             ok(json!({}))
         }
         ("POST", "delete-account") => {

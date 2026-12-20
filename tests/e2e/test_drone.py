@@ -524,5 +524,83 @@ class RegistrationTests(World):
         self.assertEqual((status, v["error_id"]), (401, "invitation.used"), v)
 
 
+    def valid(self, token) -> bool:
+        """Whether the kernel takes a token: any route answers 401 for one it does not take."""
+        status, _ = self.http.call("GET", "/v1/ui/pages", token=token)
+        self.assertIn(status, (200, 401))
+        return status == 200
+
+    def redeemed(self, code) -> str:
+        status, v = self.http.call("POST", "/v1/invitations/redeem", {"secret": code}, headers={"X-I3cm-Request": "1"})
+        self.assertEqual(status, 200, v)
+        return v["token"]
+
+    def revocations(self) -> int:
+        status, v = self.http.call("GET", "/mock/audit")
+        self.assertEqual(status, 200, v)
+        return len([l for l in v["audit"] if l.get("action") == "agent.revoke_tokens"])
+
+    def test_a_new_code_ends_the_earlier_token_for_the_sponsor_only(self):
+        """issueCode over HTTP: someone who sees the agent but is not the sponsor gets 403 and ends
+        nothing; the sponsor's new code ends the earlier token (401 afterwards) and says so in
+        `revoked`; an account the module did not make gets its own error."""
+        self.running_drone()
+        r = self.ok(self.admin, "addAgent", {"fleet": self.fleet, "name": "iota", "profile": "shell"})
+        self.ok(self.admin, "createAccount", {"agent": r["agent"]})
+        first = self.redeemed(self.ok(self.admin, "issueCode", {"agent": r["agent"]})["code"])
+        self.assertTrue(self.valid(first))
+        before = self.revocations()
+        # another fleet administrator: reads the agent, is not the account's sponsor
+        self.ctl("assign", {"profile": "flotte:fleetAdmin", "holder": self.friend["id"], "room": "flotte"})
+        for force in (False, True):
+            status, v = self.call(self.friend, "issueCode", {"agent": r["agent"], "force": force})
+            self.assertEqual((status, v["error_id"]), (403, "flotte.not_sponsor"), v)
+            self.assertNotIn("code", v)
+        self.assertTrue(self.valid(first), "the token stays valid")
+        self.assertEqual(self.revocations(), before, "no revocation")
+        # the sponsor: the earlier token ends with the new code, before it is redeemed
+        c = self.ok(self.admin, "issueCode", {"agent": r["agent"]})
+        self.assertEqual(c["revoked"], 1)
+        self.assertFalse(self.valid(first), "the earlier token answers 401")
+        second = self.redeemed(c["code"])
+        self.assertTrue(self.valid(second))
+        self.assertFalse(self.valid(first))
+        # an account a tenant administrator made and linked
+        other = self.add_agent("kappa", "shell", register=False)
+        status, v = self.call(self.admin, "issueCode", {"agent": other["agent"]})
+        self.assertEqual((status, v["error_id"]), (409, "flotte.foreign_account"), v)
+        self.assertTrue(self.valid(self.agent_account["token"]))
+
+    def test_removing_an_agent_deletes_the_modules_account(self):
+        """removeAgent over HTTP: refused as a whole while the account holds an assignment outside
+        the module's rooms (`flotte.account_not_deleted`, the token stays valid); then the account
+        is deleted and its token answers 401. An account the module did not make stays."""
+        self.running_drone()
+        r = self.ok(self.admin, "addAgent", {"fleet": self.fleet, "name": "lambda", "profile": "shell"})
+        acct = self.ok(self.admin, "createAccount", {"agent": r["agent"]})["account"]
+        token = self.redeemed(self.ok(self.admin, "issueCode", {"agent": r["agent"]})["code"])
+        outside = self.ctl("assign", {"profile": "test:accountReader", "holder": acct, "room": "root"})
+        status, v = self.call(self.admin, "removeAgent", {"agent": r["agent"]})
+        self.assertEqual((status, v["error_id"]), (409, "flotte.account_not_deleted"), v)
+        self.assertEqual(v["params"]["kernelError"], "rights.denied", v)
+        self.assertTrue(self.valid(token), "nothing changed: the token stays valid")
+        self.assertEqual(self.entry(r["agent"])["state"], "active")
+        # the operator, without the right to remove, gets the kernel's refusal, not the above
+        status, v = self.call(self.op, "removeAgent", {"agent": r["agent"]})
+        self.assertEqual((status, v["error_id"]), (404, "rights.denied"), v)
+        # the assignment outside ends (as a tenant administrator would); now the account goes
+        self.ctl("unassign", {"assignment": outside["id"]})
+        self.ok(self.admin, "removeAgent", {"agent": r["agent"]})
+        self.assertFalse(self.valid(token), "the deleted account's token answers 401")
+        status, v = self.http.call("GET", f"/v1/objects/{acct}", token=self.admin["token"])
+        self.assertEqual(status, 404, v)
+        # an account a tenant administrator made: unbound, still there, its token still valid
+        other = self.add_agent("mu", "shell", register=False)
+        self.ok(self.admin, "removeAgent", {"agent": other["agent"]})
+        status, v = self.http.call("GET", f"/v1/objects/{self.agent_account['id']}", token=self.admin["token"])
+        self.assertEqual(status, 200, v)
+        self.assertTrue(self.valid(self.agent_account["token"]))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -93,7 +93,10 @@ own rights.
   gets a code, valid for 60 minutes and once. **A new code ends the agent's current token at
   once:** `issueCode` ends every token and the open code of the account before it issues the code;
   the answer says how many tokens ended (`revoked`). While the agent's session runs, `issueCode`
-  refuses with `flotte.session_running` and nothing ends; stop the agent first. In an emergency
+  refuses with `flotte.session_running` and nothing ends; stop the agent first. Anyone else who
+  can see the agent gets `flotte.not_sponsor`, and nothing ends either; an account a tenant
+  administrator made gets `flotte.foreign_account` (its code comes from the tenant administrator).
+  In an emergency
   (a lost or stolen token while the agent runs) `force=true` passes the lock: the running agent
   then loses its access to the kernel at once, until the new code is redeemed. Whoever runs the
   fleet enters the code with `i3cm-flotte-enroll`; the agent's next start registers its pane. The
@@ -137,10 +140,12 @@ own rights.
   linked is only unbound: it stays active, with its token. The page asks before it removes.
 - **When the account cannot be deleted:** an account of the module that holds assignments or
   memberships outside the module's rooms (its sponsor can give it some) cannot be deleted by the
-  module; the kernel refuses (expected `rights.denied`) and `removeAgent` (or `linkAccount`) is
+  module; the kernel refuses, the module answers `flotte.account_not_deleted` (with the kernel's
+  error id in `params.kernelError`) and `removeAgent` (or `linkAccount`) is
   aborted as a whole: the agent stays, with its account and token. Way out: the sponsor or a
   tenant administrator ends those assignments, or a tenant administrator deletes the account;
-  then run the operation again. The page shows the kernel's message with this way out.
+  then run the operation again. The page shows this way out for that error only; a missing right
+  of the caller (`rights.denied`) or any other refusal is shown as it is.
 - **An account deleted outside the module** (by a tenant administrator) leaves the agent without
   an account: `issueCode` answers `flotte.no_account`, the pane is not found, and
   `createAccount` makes a new one. Accounts that an earlier build of the module switched off

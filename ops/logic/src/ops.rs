@@ -674,15 +674,33 @@ fn module_account(sys: &dyn Host, account: &str) -> Result<bool, String> {
 /// `linkAccount` bound) is left as it is. The carrier's right to delete reaches every agent
 /// account below the room `flotte`, so the check with `account-info` comes first, always.
 ///
-/// The operation is one order: when ending the tokens or deleting fails (the kernel refuses to
-/// delete an account that holds assignments or memberships outside the module's rooms), the
-/// kernel aborts the whole operation, and nothing of it stays.
+/// The operation is one order: when ending the tokens or deleting fails, the kernel aborts the
+/// whole operation, and nothing of it stays. A refused deletion (the kernel refuses to delete an
+/// account that holds assignments or memberships outside the module's rooms) is answered with
+/// `flotte.account_not_deleted`, the kernel's own error id in `params.kernelError`, so that the
+/// caller can tell it from a missing right of its own; it is still an error, and still aborts.
 fn delete_module_account(sys: &dyn Host, account: &str) -> Result<(), String> {
     if module_account(sys, account)? {
         sys.revoke_tokens(account)?;
-        sys.order(&json!([{ "op": "delete", "id": account }]))?;
+        sys.order(&json!([{ "op": "delete", "id": account }]))
+            .map_err(|e| account_not_deleted(account, e))?;
     }
     Ok(())
+}
+
+/// The error of a refused deletion of the module's account; `agent.not_found` is passed on as it is.
+fn account_not_deleted(account: &str, e: String) -> String {
+    let id = error_id(&e);
+    if id == "agent.not_found" {
+        return e;
+    }
+    error(
+        "flotte.account_not_deleted",
+        409,
+        "the agent's account could not be deleted, so nothing was changed",
+        "The account holds assignments or memberships outside this module's rooms: its sponsor or a tenant administrator ends them, or a tenant administrator deletes the account; then try again.",
+        json!({ "account": account, "kernelError": if id.is_empty() { e } else { id } }),
+    )
 }
 
 /// Order operations that make `account` the agent's account: the reference, the copy of its id
@@ -770,9 +788,11 @@ pub fn create_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Va
 /// and each redemption adds a token, so the operation first ends every token and the open code
 /// (`revoke-tokens`), then issues the code. At most one token per account is valid that way, and
 /// a lost or stolen one ends with the next code. `revoked` in the answer is the number of tokens
-/// ended. Every check of the module comes before the two calls to the kernel; when the kernel
-/// refuses the code (not the sponsor, a switched-off account, a browser session), it aborts the
-/// whole operation, the revocation included, and the tokens stay valid.
+/// ended. Every check of the module comes before the two calls to the kernel, among them that
+/// the module made the account (`flotte.foreign_account` otherwise) and that the caller is its
+/// sponsor (`flotte.not_sponsor`). When the kernel still refuses the code (a switched-off
+/// account, a browser session), it aborts the whole operation, the revocation included, and the
+/// tokens stay valid.
 ///
 /// A soft lock: while the agent's session runs or starts, the operation refuses with
 /// `flotte.session_running`, ends no token and issues no code, unless `force: true` is given. The
@@ -819,6 +839,33 @@ pub fn issue_code(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
             json!({ "agent": agent_id }),
         )
     })?;
+    // the kernel answers `account-info` to the carrier only for an account the module made; one
+    // a tenant administrator made and `linkAccount` bound gets its code elsewhere
+    let info = match sys.account_info(&account) {
+        Ok(v) => v,
+        Err(e) if error_id(&e) == "agent.not_found" => {
+            return Err(error(
+                "flotte.foreign_account",
+                409,
+                "the agent's account was not made by this module",
+                "A tenant administrator made this account; the code for it comes from them, not from issueCode.",
+                json!({ "agent": agent_id, "account": account }),
+            ));
+        }
+        Err(e) => return Err(e),
+    };
+    // only the sponsor: checked here before any token ends, not left to the kernel's refusal of
+    // the code (which would undo the revocation only by aborting the whole operation)
+    let me = caller.me();
+    if info.get("sponsor").and_then(Value::as_str) != Some(me.as_str()) {
+        return Err(error(
+            "flotte.not_sponsor",
+            403,
+            "only the account's sponsor gets a code for it",
+            "Ask the account's sponsor (whoever made it with createAccount) to issue the code.",
+            json!({ "agent": agent_id, "account": account }),
+        ));
+    }
     let revoked = sys.revoke_tokens(&account)?;
     let code = sys.issue_redeem_code(&account, CODE_MINUTES)?;
     Ok(json!({

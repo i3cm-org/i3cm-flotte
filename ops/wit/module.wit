@@ -1,4 +1,4 @@
-// Exact copy of wit/module.wit of i3cm-org/i3cm-base (WIT i3cm:module@0.11.0, kernel 0.12.6).
+// Exact copy of wit/compat/module-0.11.0.wit of i3cm-org/i3cm-base at v0.12.7 (WIT i3cm:module@0.11.0, still run by kernel 0.12.7).
 package i3cm:module@0.11.0;
 
 /// What the kernel offers module code: a handle on the open order, nothing more.

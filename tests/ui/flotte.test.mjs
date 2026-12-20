@@ -315,31 +315,54 @@ test("manage fleets: removing asks first, and a refused deletion of the account 
   globalThis.confirm = (text) => { asked.push(text); return true; };
   const { p, api } = fleetsPage({
     "POST /v1/modules/flotte/ops/overview": { body: { ...overview(agent({})), canAdmin: true } },
-    "POST /v1/modules/flotte/ops/removeAgent": { status: 404, body: { error_id: "rights.denied", description: "no right for this", hint: "" } },
+    "POST /v1/modules/flotte/ops/removeAgent": { status: 409, body: { error_id: "flotte.account_not_deleted", description: "could not be deleted", hint: "raw hint", params: { kernelError: "rights.denied" } } },
   });
   await settle(); await settle();
   click(find(p, "data-do", "remove"));
   await settle(); await settle();
-  assert.deepEqual(asked, ["flotte-ui-remove-confirm flotte-ui-remove-confirm-deleted flotte-ui-remove-confirm-unbound"],
-    "without the account's state the page says both");
+  assert.deepEqual(asked, ["flotte-ui-remove-confirm flotte-ui-remove-confirm-maybe-deleted flotte-ui-remove-confirm-unbound"],
+    "without the account's state the page says both, each with its condition");
   assert.ok(api.calls.some((c) => c.path === "/v1/modules/flotte/ops/removeAgent" && c.body.agent === A1));
-  const note = p.querySelector(".flotte-note").textContent;
-  assert.match(note, /no right for this/, "the kernel's own message");
-  assert.match(note, /flotte-ui-delete-account-failed/, "and the way out");
-  assert.doesNotMatch(note, /flotte-ui-error-rights-denied/, "not the text of the pane route");
+  const note = p.querySelector(".flotte-note");
+  assert.match(note.querySelector(".flotte-way-out").textContent, /flotte-ui-delete-account-failed/, "the way out");
+  assert.doesNotMatch(note.textContent, /flotte-ui-error-rights-denied/, "not the text of the pane route");
   // the texts say what the question and the way out promise
   const fs = await import("node:fs");
   for (const lang of ["en", "de"]) {
     const ftl = fs.readFileSync(`i3cm/i18n/${lang}.ftl`, "utf8");
-    for (const key of ["flotte-ui-remove-confirm", "flotte-ui-remove-confirm-deleted", "flotte-ui-remove-confirm-unbound", "flotte-ui-delete-account-failed", "flotte-ui-command-code-ends-token", "flotte-ui-command-issue-code-force"]) {
+    for (const key of ["flotte-ui-remove-confirm", "flotte-ui-remove-confirm-deleted", "flotte-ui-remove-confirm-maybe-deleted", "flotte-ui-remove-confirm-unbound", "flotte-ui-delete-account-failed", "flotte-ui-command-code-ends-token", "flotte-ui-command-issue-code-force"]) {
       assert.match(ftl, new RegExp(`^${key} = `, "m"), `${key} in ${lang}.ftl`);
     }
   }
   const en = fs.readFileSync("i3cm/i18n/en.ftl", "utf8");
   assert.match(en, /^flotte-ui-remove-confirm-deleted = .*deleted.*cannot be undone/m);
   assert.match(en, /^flotte-ui-remove-confirm-unbound = .*only unbound/m);
+  assert.match(en, /^flotte-ui-remove-confirm-maybe-deleted = If this module made .*deleted.*cannot be undone/m);
   assert.match(en, /^flotte-ui-command-code-note = .*answer gets lost, the old token has ended/m);
   assert.doesNotMatch(en, /curl/);
+});
+
+test("manage fleets: a missing right or any other refusal shows no way out", async () => {
+  globalThis.confirm = () => true;
+  for (const [op, status, body] of [
+    ["removeAgent", 404, { error_id: "rights.denied", description: "no right for this", hint: "Ask for the profile." }],
+    ["removeAgent", 409, { error_id: "version.changed", description: "changed meanwhile", hint: "" }],
+    ["linkAccount", 404, { error_id: "rights.denied", description: "no right for this", hint: "" }],
+    ["linkAccount", 422, { error_id: "flotte.bad_account", description: "cannot be the agent's account", hint: "" }],
+  ]) {
+    // the page offers `link` only to an agent without an account
+    const { p } = fleetsPage({
+      "POST /v1/modules/flotte/ops/overview": { body: { ...overview(agent(op === "linkAccount" ? { account: null } : {})), canAdmin: true } },
+      [`POST /v1/modules/flotte/ops/${op}`]: { status, body },
+    });
+    await settle(); await settle();
+    click(find(p, "data-do", op === "linkAccount" ? "link" : "remove"));
+    await settle(); await settle();
+    const note = p.querySelector(".flotte-note");
+    assert.match(note.textContent, new RegExp(body.description), `${op} ${body.error_id}: the message`);
+    assert.equal(note.querySelector(".flotte-way-out"), null, `${op} ${body.error_id}: no way out`);
+    assert.doesNotMatch(note.textContent, /flotte-ui-delete-account-failed|flotte-ui-error-rights-denied/, `${op} ${body.error_id}`);
+  }
 });
 
 test("manage fleets: a switched-off account, a registered pane, no warning far from the end", async () => {

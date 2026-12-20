@@ -238,32 +238,33 @@ abstract class FlottePage extends I3cmElement {
     return (await r.json()) as T;
   }
 
-  /** Shows an error. With `wayOut` (the key of a text that says what to do), the kernel's own
-   * message comes first, then that text: an operation that deletes an account (`removeAgent`,
-   * `linkAccount`) explains why the kernel refused and how to get past it. */
-  protected fail(e: unknown, wayOut?: string): void {
-    let text = String(e);
-    // the module's own refusals (`flotte.…`) and the kernel's checks of the call say what to do
-    // themselves; the way out is for the kernel refusing to delete the account
-    if (e instanceof ApiError && /^(flotte|operation|idempotency)\./.test(e.error_id ?? "")) wayOut = undefined;
+  /** Shows an error. When the module could not delete an agent's account
+   * (`flotte.account_not_deleted`, from `removeAgent` or `linkAccount`), the page says so in its
+   * own words, with the way out; for every other error the way out is not shown: it would be wrong
+   * for a missing right or any other refusal. `pane`: the error came
+   * from the pane route, whose `rights.denied` means no right to type into the pane. */
+  protected fail(e: unknown, pane = false): void {
+    let text: HTMLElement | string = String(e);
     if (e instanceof ApiError) {
-      text = !wayOut && e.error_id && PANE_ERRORS.includes(e.error_id)
-        ? this.t(`flotte-ui-error-${e.error_id.replace(".", "-")}`)
-        : [e.description, e.hint].filter((x) => !!x).join(" ");
+      if (e.error_id === "flotte.account_not_deleted") {
+        text = el("span", { class: "flotte-way-out" }, this.t("flotte-ui-delete-account-failed"));
+      } else {
+        text = e.error_id && PANE_ERRORS.includes(e.error_id) && (pane || e.error_id !== "rights.denied")
+          ? this.t(`flotte-ui-error-${e.error_id.replace(".", "-")}`)
+          : [e.description, e.hint].filter((x) => !!x).join(" ");
+      }
     }
-    const parts: (HTMLElement | string)[] = [el("strong", {}, this.t("flotte-ui-error")), ": ", text];
-    if (wayOut) parts.push(" ", el("span", { class: "flotte-way-out" }, this.t(wayOut)));
-    this.note.replaceChildren(...parts);
+    this.note.replaceChildren(el("strong", {}, this.t("flotte-ui-error")), ": ", text);
   }
 
-  protected async act(name: string, params: Record<string, unknown>, wayOut?: string): Promise<void> {
+  protected async act(name: string, params: Record<string, unknown>): Promise<void> {
     try {
       await this.op(name, params);
       this.note.replaceChildren();
       this.changed();
       await this.reload();
     } catch (e) {
-      this.fail(e, wayOut);
+      this.fail(e);
     }
   }
 
@@ -419,7 +420,7 @@ export class FlotteMain extends FlottePage {
         await pause(FOLLOW_MS);
       }
     } catch (e) {
-      this.fail(e);
+      this.fail(e, true);
     }
   }
 
@@ -531,8 +532,8 @@ export class FlotteFleets extends FlottePage {
       const acct = el("input", { type: "text", "aria-label": this.t("flotte-ui-agent-account") }) as HTMLInputElement;
       agents.append(el("li", { "data-agent": a.id }, link(a.id, a.name), ` · ${this.t("flotte-ui-slot")} ${a.slot} · ${a.profile} · ${this.state("Agent", a.state)} `,
         a.account ? link(a.account, a.account) : el("span", {}, acct,
-          el("button", { type: "button", "data-do": "link", onclick: () => void this.act("linkAccount", { agent: a.id, account: acct.value.trim() }, "flotte-ui-delete-account-failed") }, this.t("flotte-ui-link-account"))),
-        a.state === "active" ? el("button", { type: "button", "data-do": "remove", onclick: () => { if (confirm(this.removeQuestion(a))) void this.act("removeAgent", { agent: a.id }, "flotte-ui-delete-account-failed"); } }, this.t("flotte-ui-remove")) : "",
+          el("button", { type: "button", "data-do": "link", onclick: () => void this.act("linkAccount", { agent: a.id, account: acct.value.trim() }) }, this.t("flotte-ui-link-account"))),
+        a.state === "active" ? el("button", { type: "button", "data-do": "remove", onclick: () => { if (confirm(this.removeQuestion(a))) void this.act("removeAgent", { agent: a.id }); } }, this.t("flotte-ui-remove")) : "",
         a.state === "active" ? this.accountState(a, d.now) : "",
         a.state === "active" ? this.accountLines(a) : ""));
     }
@@ -542,12 +543,13 @@ export class FlotteFleets extends FlottePage {
 
   /** The question before an agent is removed. The kernel tells the state of an account (in
    * `accountInfo`) only for one the module made, and so is deleted with the agent, which cannot
-   * be undone; any other account is only unbound. When the page cannot tell, it says both. */
+   * be undone; any other account is only unbound. When the page cannot tell, it says both, each
+   * with its condition. */
   private removeQuestion(a: AgentView): string {
     const parts = [this.t("flotte-ui-remove-confirm")];
     if (a.account) {
       if (a.accountInfo) parts.push(this.t("flotte-ui-remove-confirm-deleted"));
-      else parts.push(this.t("flotte-ui-remove-confirm-deleted"), this.t("flotte-ui-remove-confirm-unbound"));
+      else parts.push(this.t("flotte-ui-remove-confirm-maybe-deleted"), this.t("flotte-ui-remove-confirm-unbound"));
     }
     return parts.join(" ");
   }
