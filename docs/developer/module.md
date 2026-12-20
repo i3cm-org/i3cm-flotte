@@ -1,12 +1,14 @@
 # The module `flotte`: types, operations, profiles
 
-> **Version 0.4.3, before 1.0.** The module needs kernel 0.12.7 or later (WIT
+> **Version 0.5.0, before 1.0.** The module needs kernel 0.12.8 or later (`minKernel`; WIT
 > `i3cm:module@0.11.0`: pane routes, `directOnly`, `humanOnly`, `secretResult`, agent accounts of
-> a module that its carrier can delete; the frame that opens pages by level; the command line
-> `i3cm op`). Its logic, the drone's control part and the pages are tested against
-> `tests/mock-kernel/`, a small stand-in for the kernel's HTTP API. The mock does not answer
-> `module.upgrade_pending` or `module.no_runtime`. Names and formats may still change before 1.0.
-> What changed in this version: [../release-notes/0.4.3.md](../release-notes/0.4.3.md).
+> a module that its carrier can delete; part types with `@requires`; the frame that opens pages by
+> level; the command line `i3cm op`) and the module `tasks` 0.7.0-alpha.11 or newer (`requires:
+> ["base", "tasks"]`; the kernel checks no minimum version there). Its logic, the drone's control
+> part and the pages are tested against `tests/mock-kernel/`, a small stand-in for the kernel's
+> HTTP API. The mock does not answer `module.upgrade_pending` or `module.no_runtime`. Names and
+> formats may still change before 1.0. What changed in this version, and how to upgrade from 0.4:
+> [../release-notes/0.5.0.md](../release-notes/0.5.0.md).
 
 The module keeps fleets of agent sessions as kernel objects. A pane is read and typed into only
 through the kernel, with the kernel's rights and audit; the fleet's drone types only what it read
@@ -14,7 +16,7 @@ as a job from the kernel and claimed there.
 
 | Page | Content |
 |---|---|
-| this page | types, rooms, operations, filters, schedule, pages, errors, code layout |
+| this page | types, rooms, jobs as parts of the session, operations, filters, schedules, tasks, pages, errors, upgrade hook, code layout |
 | [panehost-api.md](panehost-api.md) | the protocol between the drone and the pane host |
 | [../tenant-admin/module.md](../tenant-admin/module.md) | profiles and who may do what |
 | [../operator/drone.md](../operator/drone.md) | running a fleet drone |
@@ -48,11 +50,12 @@ fleet, agent, session or job stops the deletion.
 
 | Type | Lies in | Content |
 |---|---|---|
-| `flotte:Fleet` | the fleet's room | `name` (unique), `state` (`requested`, `running`, `stopped`, `retired`), `maxAgents` (1 to 20: a person sponsors at most 20 agent accounts of one module), `profiles` (as the drone reports them), `sealKey`, `droneVersion`, `startedAt`, `droneAssignment` (the assignment of `flotte:drone` made for the bound drone), `accountsRoom` (the room `_accounts`), reference `drone` |
-| `flotte:Agent` | the fleet's room | `name` (unique in the room), `slot`, `profile`, `state` (`active`, `removing`), `accountAssignment` (the assignment of `flotte:agent` made for the agent's account), the account attributes below, references `fleet` and `account` (the account meant for the agent) |
+| `flotte:Fleet` | the fleet's room | `name` (unique), `state` (`requested` until the drone registers for the first time, `running`, `stopped` after an upgrade of the module until the drone registers again, `retired`), `maxAgents` (1 to 20: a person sponsors at most 20 agent accounts of one module), `profiles` (as the drone reports them), `sealKey`, `droneVersion`, `startedAt`, `droneAssignment` (the assignment of `flotte:drone` made for the bound drone), `accountsRoom` (the room `_accounts`), `requestedAt` (when the fleet was created; empty for fleets made before 0.5.0), `boundBy` (the id of the account whose `bindDrone` bound the drone; a text, not a reference), `droneSilentSince` (since when a job of the fleet stayed unanswered: set by the schedule when it ends a job with `drone_timeout`, emptied by the drone's next `registerDrone`, `claimJob`, `reportJob` or `reportState`), reference `drone` |
+| `flotte:Agent` | the fleet's room | `name` (unique in the room), `slot`, `profile`, `state` (`active`, `removing`), `accountAssignment` (the assignment of `flotte:agent` made for the agent's account), `codeAt` (when a code for the agent's account could last have been issued: `createAccount`, then each `issueCode`; empty for agents made before 0.5.0), the account attributes below, references `fleet` and `account` (the account meant for the agent) |
 | `flotte:Session` | the agent's room | `state` (`stopped`, `starting`, `running`, `trust_prompt`, `auth_prompt`, `exited`), `stateSince`, `paneRef`, `startedAt`, `mailSince`, the report counters `reportDay`, `reportCount`, `lastReportAt`, `holders` (the pane profiles assigned for this run, `<mode>:<account>:<assignment>`), `agentName` and `accountId` (copied for holders of a pane profile, who may read neither the agent nor its account), references `agent`, `account`, `startedBy` |
 | `flotte:Screen` | the agent's room | the last snapshot in the text `flotte:screen`, `at`, `paneRef`, reference `session`; earlier snapshots are versions |
-| `flotte:Job` | the agent's room | `kind` (`screen`, `start`, `stop`, `keys`, `enroll`, `wipe`), `state` (`open`, `claimed`, `done`, `failed`, `expired`, `unknown`), `requestedAt`, `claimedAt`, `closedAt`, `paneRef`, `payload` (the input of `keys`; for `enroll` the id of the account the code is for, never the code) and `enter` for inputs, `error` (`pane_changed`, `host_down`, `rejected`, `not_running`, `drone_timeout`, `stale_key`, `code_expired`, `wrong_account`, `not_writable`, `token_lost`, `rate_limited`, `redeem_timeout`), references `session` and `requestedBy` (optional: it ends when that account is deleted) |
+| `flotte:Job` | a part of the session | the session's job for the drone: a start, a stop, an input, an enrolment or a wipe. See [Jobs](#jobs-parts-of-the-session) |
+| `flotte:ScreenJob` | a part of the session | the session's snapshot job for the drone, with the day's count of snapshots. See [Jobs](#jobs-parts-of-the-session) |
 | `flotte:AdminRight`, `flotte:StartRight`, `flotte:ShareRight`, `flotte:DroneRight` | — | markers: no object of them exists; `create` on one in a profile means "may call these operations here" |
 
 Account attributes of `flotte:Agent` (all optional; written by the module only):
@@ -66,7 +69,7 @@ Account attributes of `flotte:Agent` (all optional; written by the module only):
 | `linkedBy` | the id of the account whose `linkAccount` made the current assignment of `flotte:agent`. A text, not a reference, so it never stops the deletion of an account |
 | `accountActive` | `false` once the bound account is switched off; set `true` by `createAccount` and `linkAccount`, then written by the schedule on a change |
 | `sponsorChanged` | `true` once the sponsor of an account of another module is no longer `linkedBy`; written by the schedule on a change, and only while the module can read the sponsor |
-| `enroll`, `enrollError` | the enrolment by a delivered code: `none`, `delivered`, `enrolled`, `failed`; `enrollError` is an error of the job `enroll`, or `outcome_unknown` (the job ended `unknown`) or `not_joined`, which occur only here |
+| `enroll`, `enrollError` | the enrolment by a delivered code: `none`, `delivered`, `enrolled`, `failed`; `enrollError` is an error of the job `enroll` (`jobError`), or `outcome_unknown` (the job ended `unknown`) or `not_joined`, which occur only here |
 | `sealedCode`, `sealedAt` | the redemption code as sealed in the browser for the fleet's drone (at most 512 characters), and when it was delivered; emptied once used, refused or older than 60 minutes |
 
 Every object of the module is written only by the module's own account inside an operation; a
@@ -78,33 +81,205 @@ its pane. Unlinking it, linking it to another account or at another session, and
 by the agent are refused; only the module ends a registration. Names of fleets and agents
 match `[a-z0-9][a-z0-9-]{0,39}`.
 
+## Jobs: parts of the session
+
+A job for the drone is no object of its own. It is a **part type attached to the
+`flotte:Session`** (`@requires(Session)`), so a job is written, claimed and closed by writing the
+session, and it is deleted with the session.
+
+| Part type | Jobs | At most |
+|---|---|---|
+| `flotte:Job` | `start`, `stop`, `keys` (an input), `enroll` (redeeming a delivered code), `wipe` (removing an agent's home) | one per session |
+| `flotte:ScreenJob` | a snapshot | one per session, beside `flotte:Job`: a snapshot never waits for an input or a start |
+
+Both are read by holders of `paneWriter` or `paneOwner` at the agent's room, by the fleet's drone
+and by the module's carrier, and by nobody else: who reads the session through `viewer`,
+`operator`, `fleetOperator` or `paneViewer` does not read its job parts.
+
+**Names.** Every attribute and end of a part carries the part's prefix (`job…`, `screen…`). A
+filter on `flotte:Session` names the attributes of an attached part by their bare name, so a
+`state` there would mean the session's own state, and a name on both parts would be ambiguous.
+
+| `flotte:Job` | Content |
+|---|---|
+| `jobKind` | `start`, `stop`, `keys`, `enroll`, `wipe` |
+| `jobState` | `open`, `claimed`, `done`, `failed`, `expired`, `unknown` |
+| `jobSeq` | the number of the job at this session, from 1 |
+| `jobRequestedAt`, `jobClaimedAt`, `jobClosedAt` | when it was written, claimed, closed |
+| `jobPaneRef` | the session's pane when the job was written |
+| `jobPayload` | the input of `keys`, only while it waits for the drone (below); for `enroll` the id of the account the code is for, never the code |
+| `jobEnter` | an input ends with Enter |
+| `jobInputLength`, `jobInputAt` | the characters of an input and when it was given: what stays of an input |
+| `jobError` | `pane_changed`, `host_down`, `rejected`, `not_running`, `drone_timeout`, `stale_key`, `code_expired`, `wrong_account`, `not_writable`, `token_lost`, `rate_limited`, `redeem_timeout` |
+| end `jobRequestedBy` | whoever asked for the job (optional: it ends when that account is deleted) |
+
+| `flotte:ScreenJob` | Content |
+|---|---|
+| `screenState` | `open`, `done`, `failed` |
+| `screenSeq` | the number of the snapshot job at this session, from 1 |
+| `screenRequestedAt`, `screenClosedAt` | when it was written, closed |
+| `screenPaneRef` | the session's pane when the job was written: the drone takes the snapshot of this pane and reports it back; if the pane changed meanwhile the job fails with `pane_changed` |
+| `screenError` | as `jobError` |
+| `screenDay`, `screenCount` | the UTC day and the number of snapshot jobs of the session on that day (the daily budget: 200 per session, 500 per fleet) |
+| end `screenRequestedBy` | whoever asked for the snapshot |
+
+`flotte:Job` also still declares the attributes of 0.4 without a prefix (`kind`, `state`,
+`requestedAt`, `claimedAt`, `closedAt`, `paneRef`, `payload`, `enter`, `error`) and the ends
+`session` and `requestedBy`, all optional. Nothing writes or reads them but the upgrade hook,
+which deletes the job objects of 0.4 ([Upgrade hook](#upgrade-hook)). They go with the next
+version.
+
+**One job, its number.** While the part is attached, a job is the pair of the session's id and
+the part's number (`jobSeq`, `screenSeq`). A new job overwrites the part whose job has ended: one
+order sets every attribute of the part (those not used to `null`, so nothing of the job before
+stays), counts the number up by one and links `…RequestedBy` to the caller. When the part is
+missing, the order attaches it with number 1. After the part was taken off, the count starts at
+1 again; over time a job is the triple with its `…RequestedAt`. In parameters and answers the
+session's id is called `job` and the number `seq`.
+
+**Where a job stands**, for a new job at the same part:
+
+| Standing | Is |
+|---|---|
+| running | `claimed`; or `open` within its time: 30 s for `keys`, 10 minutes for `enroll`, 5 minutes for any other |
+| ended | `done`, `failed`, `expired`, `unknown`; and `open` beyond its time, also before the schedule has set its state |
+| hovering | an `enroll` that is `unknown`, up to 10 minutes after its claim: the redemption may still be at work in the agent's home |
+
+| New job | part missing, or its job ended | a job runs | an `enroll` hovers |
+|---|---|---|---|
+| `start` (`startSession`), `keys` (`sendKeys`) | written | `409 flotte.job_pending`; an input over a running input `409 flotte.input_pending` | `409 flotte.job_pending` |
+| `enroll` (`deliverCode`) | written | `409 flotte.job_pending`; over a running `enroll` `409 flotte.enroll_pending` | written: a new delivery overtakes the late report of the old one |
+| `stop` (`stopSession`) | written | over `start` and `keys`: written (it displaces them). Over a running `stop`: that job is answered (`job`, `seq`), nothing is written. Over `enroll` and `wipe`: `409 flotte.job_pending` | `409 flotte.job_pending` |
+| `wipe` (`removeAgent`) | written; see below for a `wipe` | over `start`, `stop`, `keys` and an open `enroll`: written. Over a claimed `enroll`: `409 flotte.enroll_pending` | written |
+
+- **`flotte.job_pending`** carries `params.job` (the session), `params.seq`, `params.kind` (the
+  kind of the job that blocks) and `params.retryAfter`: whole seconds, at least 1, until that job
+  ends at the latest (the end of its time while open, two minutes after its claim, for a hovering
+  enrolment the rest of the ten minutes). The hint names the time. Right after a start or a stop
+  a caller may meet it for a moment, as the drone reports the session's state before it closes
+  the job.
+- **Displaced.** A job another one overwrote has no outcome any more. A later claim or report
+  with its number gets `flotte.job_taken` or `flotte.job_closed`, and nothing is written.
+- **`removeAgent` at an agent already being removed:** while the part carries a `wipe` that is
+  open within its time, `claimed`, `unknown` or `done`, the operation answers that job (`job`,
+  `seq`, `state`) and writes nothing, because the drone tries a wipe again for up to 9 minutes
+  and a new one over it would lose its report. Only over a `wipe` that failed, expired or stayed
+  open beyond its time is a new one written.
+- **The input of a `keys` job** is on the part only from `sendKeys` until the drone takes it:
+  `claimJob` answers it and empties `jobPayload` in the same order, and so does every end of the
+  job (`reportJob`, the schedule). `jobInputLength` and `jobInputAt` stay. The code that puts the
+  input on the part and takes it off is kept behind three functions in `ops/logic/src/job.rs`, so
+  that the way an input reaches the drone can change without touching the operations. The input
+  still stays in earlier versions of the session and in the kernel's audit trail
+  ([../tenant-admin/module.md](../tenant-admin/module.md#what-is-kept-of-an-input)).
+- **An ended part stays attached** with its outcome: the caller reads the result there, and a
+  failed start or wipe is the reason of a task. The schedule takes it off a day after it ended
+  (the end `…RequestedBy` unlinked first, then `detach`), unless a new job overwrote it before. A
+  `wipe` that ended on an agent being removed is not taken off.
+
+**Rights and `guard`.** The kernel's input route (`POST /v1/agents/{account}/pane/keys`) asks
+`write` without a type on the session, that is `write` on every type the session carries, whether
+the caller reads it or not. So `paneWriter` and `paneOwner` hold `write` on `flotte:Job` and
+`flotte:ScreenJob` (no `create`, no `delete`); without it nobody could type once the first job
+was attached. `sendKeys` and `overview`'s `canWrite` ask the same question
+(`may(session, "write")`). The right would let a holder order `update`, `link` and `unlink` on the
+parts at the kernel, so the hook `guard` (phase `before`) stands on `create`, `update` and
+`delete` of both part types and on `link` and `unlink` of each of their ends (`jobRequestedBy`,
+`screenRequestedBy`, and the ends of 0.4), and refuses everyone but the module's carrier with
+`422 flotte.managed`, a tenant administrator too. Attaching and detaching a part count as
+`create` and `delete` of its type. The hook is the only barrier there: a new end of a part type
+needs its two hooks. No profile of the module gives `history` on the two part types.
+
+A part of another type on a session (a task someone attached, a part type of another module)
+makes the input route refuse everyone who does not write that type. The module cannot prevent
+that; `overview` then says `canWrite: false` and names in `writeBlockedBy` the types on the
+session besides `flotte:Session` and the two job parts, as far as the caller sees them. The
+module itself attaches nothing but its two job parts to a session.
+
+An invited (delegated) agent account is refused by the input route with `rights.denied`,
+`reason: delegated`, whatever it holds. `may` in module code does not know that rule, so
+`canWrite` may be `true` for such an account. `sendKeys` runs only through the route, so nothing
+is typed.
+
 ## Operations
 
 `POST /v1/modules/flotte/ops/{op}` with a JSON body. Every operation below except the data
 sources `overview` and `jobs` is `directOnly`: it runs only when an account calls it itself, never
 through `call`, a hook or a schedule. Those marked *person* are also `humanOnly`. The hook `guard`
-(refuses direct writes) and the schedule `tick` are run by the kernel only.
+(refuses direct writes) and the upgrade hook `migrate` are `hookOnly`. The schedules `tick`,
+`syncTasks` and `syncAccountTasks` are run by the kernel as the module's carrier
+([Filters and schedules](#filters-and-schedules), [Tasks](#tasks)).
+
+Every operation that leaves a job for the drone answers `job`, the session's id, and `seq`, the
+job's number at that session ([Jobs](#jobs-parts-of-the-session)).
 
 | Operation | Who | Parameters | Effect |
 |---|---|---|---|
-| `createFleet` | fleet administrator, person | `name`, `maxAgents` | fleet and its room |
-| `bindDrone` | fleet administrator, person | `fleet`, `drone` | binds a drone account, assigns it the profile `drone` at the fleet's room; a new binding ends the old one. The answer names `staleWakers`: the active agents of the fleet whose `wakerDrone` is set and is not this drone (only their mark `wakerStale` is written; their sponsors change the waker in the messaging module and tell `linkAccount`) |
+| `createFleet` | fleet administrator, person | `name`, `maxAgents` | fleet and its room; writes `requestedAt` |
+| `bindDrone` | fleet administrator, person | `fleet`, `drone` | binds a drone account, assigns it the profile `drone` at the fleet's room; a new binding ends the old one; writes `boundBy` (the caller). The answer names `staleWakers`: the active agents of the fleet whose `wakerDrone` is set and is not this drone (only their mark `wakerStale` is written; their sponsors change the waker in the messaging module and tell `linkAccount`) |
 | `retireFleet` | fleet administrator, person | `fleet` | refused while the fleet has agents (`flotte.fleet_not_empty`); ends the drone's profile |
 | `addAgent` | fleet administrator, person | `fleet`, `name`, `profile` | agent with the lowest free slot, its session and room |
-| `createAccount` | fleet administrator, person, with a token of their own | `agent` | makes the agent's account (`create-agent-account`) named `<fleet>/<agent>` in the fleet's room `_accounts`, the caller its sponsor; assigns it `flotte:agent` at the agent's room; refused if the agent has an account (`flotte.account_exists`) |
-| `issueCode` | the account's sponsor, person, with a token of their own | `agent`, `force` (optional) | a redemption code for the agent's account, 60 minutes, once (`issue-redeem-code`); first ends every token and the open code of the account (`revoke-tokens`), so **a new code ends the agent's current token at once**, not only when the code is redeemed; answers `code`, `expires` and `revoked` (the number of tokens ended). While the agent's session is not `stopped` or `exited` it refuses with `flotte.session_running` (`params.sessionState`), ends no token and makes no code, unless `force: true`: then a running agent loses its access to the kernel at once, until the new code is redeemed. Refused for a retired fleet (`flotte.fleet_retired`), an agent being removed (`flotte.agent_removed`), an agent without an account (`flotte.no_account`), an account the module did not make (`flotte.foreign_account` with `params.origin`; its hint says where the code comes from: from the tenant administrator who made the account, or from the module that made it, to be delivered with `deliverCode`) and a caller who is not the account's sponsor (`404 flotte.not_sponsor`, checked with `account-info` before any token ends). Every check of the module comes before a token ends; when the kernel still refuses the code (`agent.inactive`, `agent.token_required`), it aborts the whole operation and the tokens stay valid. Marked `secretResult`: the kernel never keeps the answer, and a repeat with the same `Idempotency-Key` answers `409 idempotency.secret_result`; a repeat without the key is a new call and ends the tokens again |
+| `createAccount` | fleet administrator, person, with a token of their own | `agent` | makes the agent's account (`create-agent-account`) named `<fleet>/<agent>` in the fleet's room `_accounts`, the caller its sponsor; assigns it `flotte:agent` at the agent's room; writes `codeAt`; refused if the agent has an account (`flotte.account_exists`) |
+| `issueCode` | the account's sponsor, person, with a token of their own | `agent`, `force` (optional) | a redemption code for the agent's account, 60 minutes, once (`issue-redeem-code`); first ends every token and the open code of the account (`revoke-tokens`), so **a new code ends the agent's current token at once**, not only when the code is redeemed; answers `code`, `expires` and `revoked` (the number of tokens ended); writes `codeAt`. While the agent's session is not `stopped` or `exited` it refuses with `flotte.session_running` (`params.sessionState`), ends no token and makes no code, unless `force: true`: then a running agent loses its access to the kernel at once, until the new code is redeemed. Refused for a retired fleet (`flotte.fleet_retired`), an agent being removed (`flotte.agent_removed`), an agent without an account (`flotte.no_account`), an account the module did not make (`flotte.foreign_account` with `params.origin`; its hint says where the code comes from: from the tenant administrator who made the account, or from the module that made it, to be delivered with `deliverCode`) and a caller who is not the account's sponsor (`404 flotte.not_sponsor`, checked with `account-info` before any token ends). Every check of the module comes before a token ends; when the kernel still refuses the code (`agent.inactive`, `agent.token_required`), it aborts the whole operation and the tokens stay valid. Marked `secretResult`: the kernel never keeps the answer, and a repeat with the same `Idempotency-Key` answers `409 idempotency.secret_result`; a repeat without the key is a new call and ends the tokens again |
 | `linkAccount` | fleet administrator, person; for an account of another module only its sponsor, with a token of their own | `agent`, `account`, optional `a2aAgent`, `a2aMember`, `waker` (UUIDs) | makes an active agent account the module did not make the agent's account: one a tenant administrator made, or one another module made. See [Linking an account](#linking-an-account) below |
-| `deliverCode` | fleet administrator, person | `agent`, `sealed` (optional) | delivers a redemption code sealed in the browser for the fleet's drone: keeps `sealed` on the agent (`enroll: delivered`) and makes a job `enroll`; without `sealed` it delivers a code still waiting once more. See [Delivering a code](#delivering-a-code) below |
-| `removeAgent` | fleet administrator, person | `agent` | a `wipe` job; the slot is free once the drone has wiped the home. Every assignment of `flotte:agent` at the agent's room ends (also one whose id the agent no longer keeps), and the sealed code goes. An account the module made ends its tokens and is **deleted** (this cannot be undone; it no longer counts against its sponsor's 20). An account a tenant administrator made, or one another module made, is only unbound and stays as it is, active and with its tokens. The answer always names `foreignAccount`: `{account, origin, a2aAgent}` when an account of another module was bound, else `null`; remove such an account in the module that made it. While a job `enroll` of the agent is claimed it refuses with `409 flotte.enroll_pending` before it writes anything; an open one it closes (`failed`, `rejected`). If the kernel refuses to delete the module's account (it holds assignments or memberships outside the module's rooms), the module answers `409 flotte.account_not_deleted` (the kernel's error id in `params.kernelError`) and the whole operation is aborted and the agent stays: the sponsor or a tenant administrator ends those assignments, or a tenant administrator deletes the account, then remove the agent again |
-| `startSession`, `stopSession` | operator of the fleet | `agent` | a `start` or `stop` job; the starter holds `paneOwner` at the agent's room for the run. `startSession` refuses an agent account another module made as the starter with `422 flotte.bad_starter` (`params.reason: "moduleAgent"`), before it writes anything: the kernel would refuse it the profile `paneOwner` anyway |
-| `showPane` | reader of the session; only through `GET /v1/agents/{account}/pane` | `agent`, `object` (from the kernel) | the last snapshot in `text` with its age; asks the drone for a new one when it is older than 10 s (within a daily budget, counted over the session's own jobs); without a pane profile no `text`, but `reason: "no_screen_right"` |
-| `sendKeys` | writer of the session, not the session's own agent account; only through `POST /v1/agents/{account}/pane/keys` | `agent`, `object` (from the kernel), `keys` (at most 1,024 characters, no control characters), `enter` | a `keys` job; the drone types it only within 30 s. The agent account holds `write` on its session only to register its pane: its own input is refused with `422 flotte.own_pane` |
+| `deliverCode` | fleet administrator, person | `agent`, `sealed` (optional) | delivers a redemption code sealed in the browser for the fleet's drone: keeps `sealed` on the agent (`enroll: delivered`) and writes a job `enroll`; without `sealed` it delivers a code still waiting once more. Answers `{agent, job, seq, enroll: "delivered"}`. See [Delivering a code](#delivering-a-code) below |
+| `removeAgent` | fleet administrator, person | `agent` | a `wipe` job (answer `{agent, job, seq, state, foreignAccount}`; called again while the wipe is under way or done, it answers that job and writes nothing); the slot is free once the drone has wiped the home. Every assignment of `flotte:agent` at the agent's room ends (also one whose id the agent no longer keeps), and the sealed code goes. An account the module made ends its tokens and is **deleted** (this cannot be undone; it no longer counts against its sponsor's 20). An account a tenant administrator made, or one another module made, is only unbound and stays as it is, active and with its tokens. The answer always names `foreignAccount`: `{account, origin, a2aAgent}` when an account of another module was bound, else `null`; remove such an account in the module that made it. While a job `enroll` of the agent is claimed it refuses with `409 flotte.enroll_pending` before it writes anything; any other job of the session, an open `enroll` too, is displaced by the wipe. If the kernel refuses to delete the module's account (it holds assignments or memberships outside the module's rooms), the module answers `409 flotte.account_not_deleted` (the kernel's error id in `params.kernelError`) and the whole operation is aborted and the agent stays: the sponsor or a tenant administrator ends those assignments, or a tenant administrator deletes the account, then remove the agent again |
+| `startSession`, `stopSession` | operator of the fleet | `agent` | a `start` or `stop` job (answers `{session, job, seq}`, `startSession` also `state: "starting"`); the starter holds `paneOwner` at the agent's room for the run. A stop displaces a start or an input under way; a second stop while one runs answers that job. While another job of the session runs, both answer `409 flotte.job_pending`. `startSession` refuses an agent account another module made as the starter with `422 flotte.bad_starter` (`params.reason: "moduleAgent"`), before it writes anything: the kernel would refuse it the profile `paneOwner` anyway |
+| `showPane` | reader of the session; only through `GET /v1/agents/{account}/pane` | `agent`, `object` (from the kernel) | the last snapshot in `text` with its age; asks the drone for a new one when it is older than 10 s and no snapshot job is open (a job in the part `flotte:ScreenJob`; the answer then adds `job` and `seq`), within a daily budget of 200 per session and 500 per fleet, counted on the sessions' snapshot parts (`budget: true` when it is used up); without a pane profile no `text`, but `reason: "no_screen_right"` |
+| `sendKeys` | writer of the session, not the session's own agent account; only through `POST /v1/agents/{account}/pane/keys` | `agent`, `object` (from the kernel), `keys` (at most 1,024 characters, no control characters), `enter` | a `keys` job (answer `{job, seq, state: "open"}`); the drone types it only within 30 s. Asks `write` on the session as the route does, on every type it carries. While an earlier input runs it answers `409 flotte.input_pending`, while another job runs `409 flotte.job_pending`. The agent account holds `write` on its session only to register its pane: its own input is refused with `422 flotte.own_pane` |
 | `sharePane`, `unsharePane` | holder of `paneOwner`, person | `agent`, `to` (a person), `mode` (`read`, `write`) | assigns or ends `paneViewer` or `paneWriter` |
-| `registerDrone` | the bound drone | `fleet`, `profiles`, `droneVersion`, `sealKey` | the fleet runs; sessions that ran count as `exited`; `sealKey` (the drone's public key for sealed codes, Base64, at most 200 characters) becomes the fleet's |
-| `claimJob`, `reportJob` | the bound drone | `job`; `outcome`, `error`, `state`, `paneRef`, `screen`, `joined` (`enroll` only) | claims a job (the answer names the session and the agent's account, ids only), closes it with its outcome; for an input the drone reports the screen a second after typing. For a job `enroll` the answer of `claimJob` adds `sealed` (the sealed code) and `via` (`gateway` for an account of `module:a2a`, `kernel` for every other, taken from `accountOrigin`, never from the job); `reportJob` takes only the errors of an enrolment (below) and an optional `joined`, and writes the agent's enrolment only while the agent is active, still bound to the account the job was for, and the job is its newest job `enroll` |
+| `registerDrone` | the bound drone | `fleet`, `profiles`, `droneVersion`, `sealKey` | the fleet runs (`state: running`, also from `stopped`); sessions that ran count as `exited`; `sealKey` (the drone's public key for sealed codes, Base64, at most 200 characters) becomes the fleet's. A `droneVersion` whose MAJOR.MINOR.PATCH is below the module's, or that is missing or unreadable, is refused with `409 flotte.drone_outdated` (`params.droneVersion`, `params.needs`), and nothing is written |
+| `claimJob` | the bound drone | `job` (the session), `seq` | claims the job of the part `flotte:Job` with that number: `open` → `claimed`. See [The drone's protocol](#the-drones-protocol) |
+| `reportJob` | the bound drone | `job` (the session), `part` (`run`, the default, or `screen`), `seq`; `outcome` (`done`, `failed`), `error`, `state`, `paneRef`, `screen`, `joined` (`enroll` only) | closes the job of that part with that number; a snapshot job is reported without a claim. See [The drone's protocol](#the-drones-protocol) |
 | `reportState` | the bound drone | `session`, `state`, `paneRef`, `mailSince` (missing: unchanged, `null`: cleared), `screen` | a session's state; at most 200 reports per session and UTC day, 30 s apart unless the change needs a person |
-| `overview` | data source | `fleet` (optional) | what the caller may see of fleets, agents and sessions, with the actions offered; per agent `account`, the id of the agent's account (from the session's copy when the caller cannot read the account); per session `registered` (`true`, `false`, or `null` when the caller cannot read the account; `false` once the account was deleted and the schedule has run); for a fleet administrator per agent `accountInfo` of an account the module made (`active`, `tokens`, `tokenExpires`, `redeemedAt`, `attemptsAfterUse`, `lastUsed`, never a code or a token), asked with the caller's own identity: the kernel answers it only to the account's sponsor (and its guardians), so a second fleet administrator does not see it, and nobody sees it for an account of another module or of a tenant administrator. Per agent also `accountOrigin`, `a2aAgent`, `assigned` (whether the module keeps an assignment of `flotte:agent` for the account), `accountActive`, `enroll`, `enrollError`, `codeWaiting` (a sealed code is kept), `sponsorChanged`, `wakerStale` (`wakerDrone` is set and is not the fleet's drone; the mark the carrier keeps on the agent, so it is the same for every caller, also one who cannot read the drone's account) and `linkedByMe` (the caller made the current assignment; the id of `linkedBy` itself is not shown); per fleet `sealKey`. The sponsor does not read the account itself (it lies in `_accounts`, which only the account, the carrier and a tenant administrator read), so the module takes its id from the session; without `fleet` also `shared`: sessions shared with the caller whose fleet it cannot see |
-| `jobs` | data source | `session`, `limit` | the last jobs of a session with their outcome |
+| `overview` | data source | `fleet` (optional) | what the caller may see of fleets, agents and sessions, with the actions offered; per agent `account`, the id of the agent's account (from the session's copy when the caller cannot read the account); per session `registered` (`true`, `false`, or `null` when the caller cannot read the account; `false` once the account was deleted and the schedule has run); for a fleet administrator per agent `accountInfo` of an account the module made (`active`, `tokens`, `tokenExpires`, `redeemedAt`, `attemptsAfterUse`, `lastUsed`, never a code or a token), asked with the caller's own identity: the kernel answers it only to the account's sponsor (and its guardians), so a second fleet administrator does not see it, and nobody sees it for an account of another module or of a tenant administrator. Per agent also `accountOrigin`, `a2aAgent`, `assigned` (whether the module keeps an assignment of `flotte:agent` for the account), `accountActive`, `enroll`, `enrollError`, `codeWaiting` (a sealed code is kept), `sponsorChanged`, `wakerStale` (`wakerDrone` is set and is not the fleet's drone; the mark the carrier keeps on the agent, so it is the same for every caller, also one who cannot read the drone's account) and `linkedByMe` (the caller made the current assignment; the id of `linkedBy` itself is not shown); per fleet `sealKey` and `droneSilentSince`. New in 0.5.0: per fleet and per agent `task`, the module's own task part at the object (role `flotte:fleetOperator`) as far as the caller reads it (`{subject, status}`), else `null`; per session `job`, the current or last job for a caller who reads the part (`{kind, state, seq, requestedAt, closedAt, error, inputLength}`), else `null`; per session `canWrite`, asked as the kernel's input route asks (`write` on every type the session carries), and `writeBlockedBy` (when `canWrite` is `false`: the types on the session besides the module's own, as far as the caller sees them; else `[]`); at the top `health`, for a fleet administrator `{schedules, tasksOutdated}`, else `null` ([Tasks](#tasks)). The sponsor does not read the account itself (it lies in `_accounts`, which only the account, the carrier and a tenant administrator read), so the module takes its id from the session; without `fleet` also `shared`: sessions shared with the caller whose fleet it cannot see |
+| `jobs` | data source | `session` | `{session, job, screen}`: the session's two job parts, each with its attributes under their names (`jobKind`, `jobState`, …, `screenState`, …) and the id in `jobRequestedBy` or `screenRequestedBy`, or `null` when the part is not attached. For readers of `flotte:Job` only (`404 rights.denied` otherwise). There is no list of earlier jobs any more |
+
+### The drone's protocol
+
+The drone waits on the two filters `flotte:jobs` and `flotte:screenJobs`, one event stream each.
+An event names a session. The drone reads the session and, from its part, the job's number and
+request time (`jobSeq`, `jobRequestedAt`, or `screenSeq`, `screenRequestedAt`, `screenPaneRef`).
+
+- **`claimJob {job, seq}`** claims the job of the part `flotte:Job`. The answer is `{job, seq,
+  kind, state: "claimed", session, account, paneRef, payload, enter, agent: {id, name, slot,
+  profile}}`: ids only, and for `keys` the input in `payload`, which the same order takes off the
+  part. For `enroll` it adds `sealed` (the sealed code) and `via` (`gateway` for an account of
+  `module:a2a`, `kernel` for every other, taken from `accountOrigin`, never from the job).
+- **`reportJob {job, part, seq, outcome, …}`** closes the job: `outcome` `done`, or `failed` with
+  an `error`. A snapshot job (`part: "screen"`) is reported straight from `open`, with `screen`
+  and the `paneRef` it was taken of; every other job must be claimed first
+  (`flotte.job_not_claimed`). For an input the drone reports the screen a second after typing.
+  For `enroll` it takes only the errors of an enrolment and an optional `joined`, and writes the
+  agent's enrolment only while the agent is active and still bound to the account the job was
+  for. The answer is `{job, part, seq, state, session, sessionState}`.
+- **Without `seq`** both answer `409 flotte.drone_outdated`: the caller is a drone from before
+  0.5.0.
+- **A number that is not the part's** (another job took its place, or the part is gone):
+  `409 flotte.job_taken` from `claimJob`, `409 flotte.job_closed` from `reportJob`, both with
+  `params.job` and `params.seq`; nothing is written. `flotte.job_taken` also answers a claim of a
+  job that is no longer open, `flotte.job_expired` the claim of an input older than 30 s,
+  `flotte.job_closed` a report on a job in an end state (for `unknown`: later than 10 minutes
+  after the claim).
+- **Versions.** Both name the session's version as read (`expectVersions`). The session is also
+  written by `reportState`, so a claim or report may get the kernel's `version.changed`; nothing
+  is written then, and the same call may be repeated with the same `Idempotency-Key`, as the
+  kernel keeps no error answer.
+- **Retry keys.** The drone's `Idempotency-Key` is built from `["flotte", "claimJob", <session>,
+  <seq>, <requestedAt>]` and `["flotte", "reportJob", <session>, <part>, <seq>, <requestedAt>,
+  <outcome>]`. Number and request time belong in it: the kernel keeps an answer per key for a
+  day, and without them the second job of a session would get the stored answer of the first.
+- **No event when an open job is displaced by another open one:** the session stays in the
+  filter. A drone that claims with an old number gets `flotte.job_taken` and must read the
+  session again; reading both filters whole now and then covers the rest. The module's drone
+  does both ([../operator/drone.md](../operator/drone.md#what-it-does)).
+- Each of `registerDrone`, `claimJob`, `reportJob` and `reportState` empties the fleet's
+  `droneSilentSince` when it is set.
+- A fleet marked `stopped` (by the upgrade hook) takes no start and no delivery
+  (`flotte.fleet_not_running`) until `registerDrone` sets it `running` again. No operation stops
+  a fleet.
+
+### The pane routes
 
 The kernel routes `GET /v1/agents/{account}/pane` and `POST /v1/agents/{account}/pane/keys`
 find the session by its agent account and call `showPane` and `sendKeys` (declared as `pane` in
@@ -148,18 +323,36 @@ characters and 64 KiB; no other escape sequence, no control characters but newli
 direction or zero-width marks. The module refuses anything else (`flotte.bad_report`). The test
 vectors are in `tests/vectors/screen.json`.
 
-## Filters and schedule
+## Filters and schedules
 
-| Filter | Objects |
-|---|---|
-| `flotte:jobs` | open jobs; the drone waits on it with a long poll |
-| `flotte:attention` | sessions waiting at a trust or sign-in prompt |
+| Filter | On | Objects |
+|---|---|---|
+| `flotte:jobs` | `flotte:Session`, `jobState = 'open'` | sessions with an open job; the drone waits on it with a long poll |
+| `flotte:screenJobs` | `flotte:Session`, `screenState = 'open'` | sessions with an open snapshot job; the drone waits on it on a second event stream |
+| `flotte:attention` | `flotte:Session`, `state in ('trust_prompt', 'auth_prompt')` | sessions waiting at a trust or sign-in prompt |
+| `flotte:fleetTasks` | `tasks:Task`, `role = 'flotte:fleetOperator' and @tasks:open` | the module's open tasks, for the task list |
 
-A schedule runs every minute: open inputs older than 30 s expire; other jobs still open after 5
-minutes fail with `drone_timeout`; claimed jobs become `unknown` after 2 minutes (a report is still
-taken up to 10 minutes after the claim); a start that never came is reset; closed jobs are deleted
-after a day (inputs after 7 days); an active agent whose account was deleted outside the module
-loses the copy of the account's id on its session and the id of its assignment.
+The two job filters name attributes of the job parts by their bare name. A session without the
+part is in neither; a part whose job has ended is in neither. Their events name the session
+(`enter` when a job opens, `leave` when it is claimed or closed). Whoever reads the session gets
+these events, also without a right on the job parts: when a job opens, never what it is.
+
+| Schedule | `rrule` | Does |
+|---|---|---|
+| `tick` | `FREQ=MINUTELY` | ages jobs and keeps the marks on agents (below) |
+| `syncTasks` | `FREQ=MINUTELY` | the module's tasks, from its own attributes ([Tasks](#tasks)) |
+| `syncAccountTasks` | `FREQ=HOURLY;BYMINUTE=30` | the tasks of agents whose account the module made, with `account-info` ([Tasks](#tasks)) |
+
+`tick` reads every session with its two job parts: open inputs older than 30 s expire; other
+jobs still open after 5 minutes fail with `drone_timeout` (the fleet's `droneSilentSince` is then
+set, if it is empty); claimed jobs become `unknown` after 2 minutes (a report is still taken up to
+10 minutes after the claim); a session `starting` whose start failed or expired is set `stopped`,
+and so is one that has been `starting` for more than 7 minutes with no start open or claimed (a
+stop displaced the start and was never reported); every end of a `keys` job empties `jobPayload`;
+an ended part is taken off its session a day after it ended, except a `wipe` on an agent being
+removed; an agent whose wipe is done is deleted with its session, snapshot and room, and its parts
+and task go with them; an active agent whose account was deleted outside the module loses the
+copy of the account's id on its session and the id of its assignment.
 
 For jobs `enroll` and the account attributes of active agents it also does this, writing an agent
 only on a change:
@@ -185,21 +378,129 @@ only on a change:
 No check of the module depends on the schedule: it only shows what changed, drops expired codes
 and closes enrolments it times out itself.
 
+## Tasks
+
+While something at an agent or a fleet needs a person, the module's carrier attaches the part
+type `tasks:Task` of the module `tasks` to that `flotte:Agent` or `flotte:Fleet`, and detaches it
+when no reason holds any more. The reasons, the pieces of the subject and who is assigned are
+listed for administrators in [../tenant-admin/module.md](../tenant-admin/module.md#tasks); the
+code is `ops/logic/src/tasks.rs`.
+
+**What the module writes at `tasks:Task`:**
+
+| Attribute or end | Value |
+|---|---|
+| `subject` | `Fleet <fleet>, agent <agent>: ` or `Fleet <fleet>: `, then one piece per reason in a fixed order, joined by `; `; at most 200 characters (the names in the head are cut to 16, then to 8 characters when needed; the pieces stay whole) |
+| `status` | `open`, when attaching; set back to `open` with a new subject should it stand at `done` or `cancelled` |
+| `role` | `flotte:fleetOperator` |
+| `assignees` | at most one account, linked when attaching; replaced only while the task names exactly one assignee and that one is an account the module put there |
+| `due`, `dueDate`, `deferredTo`, `followUpAt`, `plannedAt`, `doneAt`, `waitingFor`, `origin`, `recurrence`, `advancedAt`, `escalatedAt` | `null` when attaching, never afterwards |
+| `description` | never named, in no order |
+
+Before it detaches its task the module unlinks all ten ends of `tasks:Task` (`assignees`,
+`editor`, `parent`, `subtasks`, `series`, `occurrences`, `current`, `currentOf`, `concerns`,
+`escalateTo`), in the same order. The CI job `catalog` compares both lists with the pinned
+catalog of `tasks`.
+
+**Whose task it is.** A task part with the role `flotte:fleetOperator` is the module's. A part
+with another role or none is foreign: never written, never detached, and no second one beside it
+(`foreign` in the run's answer). The module's own task with a parent, subtasks or a recurrence is
+left as it is (`blocked`). The module declares nothing at `tasks:Task`, and its hook `guard` does
+not run for writes that name only `tasks:Task`: people with `write` there work on the task.
+
+**Only two schedules write tasks,** never an operation a person or the drone calls. If the tasks
+module refuses a write, the kernel drops the whole operation, and with `reportState` or `tick`
+the fleet's work would hang on the tasks module; so the price is a delay instead. Both operations
+are declared like `tick` and could be called by an account; they act only when the identity that
+runs them is the one of the module's generator `schedule:<op>`, and answer `{}` to anyone else,
+without a read or a write.
+
+Each run, in this order:
+
+1. **Carrier check**, as above.
+2. **Phase**, from the kernel's clock alone: `n` is the number of the minute (`syncTasks`) or the
+   hour (`syncAccountTasks`) since 1970, `c = n / 3`.
+
+   | `n mod 3` | Phase | Does |
+   |---|---|---|
+   | 0 | `idle` | answers `{phase: "idle"}`: no read, no order |
+   | 1 | `normal` | up to 20 orders, from the place `c mod K` round |
+   | 2 | `single` | exactly one order, the one at the place `c mod K` |
+
+   K is the number of objects that need a write in this run, in a fixed order. After
+   three failed runs in a row the kernel lets a schedule rest, and only a tenant administrator
+   resumes it. The idle run cannot fail on the tasks module, so there are never three failures in
+   a row from it; and since a failed order drops every order of its run, the single run lets the
+   others get their task when the tasks module keeps refusing one object.
+3. **Probe:** `query("tasks:Task", {"where": "role.exists()", "limit": 1})`. An error means the
+   tasks module does not know `role` (it is too old); the run answers `{phase, tasksOutdated:
+   true}` without an order. The probe does not tell a `tasks` that knows `role` from
+   0.7.0-alpha.11.
+4. **Reading:** `syncTasks` reads fleets, sessions and agents with one query per type;
+   `syncAccountTasks` reads the active agents whose account the module made
+   (`accountOrigin` `module:flotte`), sorted by id, from the place `(10 · c) mod M` round, each
+   with its session and one `account-info`.
+5. **Writing**, one order per object: the object is read again, the plan made from that read,
+   `may` asked for the right the order needs (`create@tasks:Task`, `write@tasks:Task` or
+   `delete@tasks:Task`; a "no" is counted `denied` and skipped), and the order names the version
+   read in `expectVersions`. A run whose write meets a change in between ends with the kernel's
+   `version.changed`; the kernel does not count that as a failure and runs the occurrence again.
+6. **Time:** the kernel gives a run ten seconds for all of it. The run checks its clock before
+   each read and each order and stops after six seconds; what is left is counted `deferred` and
+   waits for a later run.
+
+A run without a change writes nothing. The answer, in the schedule's trace only:
+`{phase, attached, updated, detached, foreign, blocked, denied, deferred, tasksOutdated}`.
+
+**Two schedules, one task.** The task of an agent whose account the module made belongs to both
+runs. `syncAccountTasks` builds its whole subject. `syncTasks` does not know the three pieces that
+come from `account-info` (`code retried`, `no token`, `token ends …`): it takes the pieces of the
+task's present subject (the text after the first `: `, split at `; `), keeps those three word for
+word and puts its own in front. A subject someone changed so that it has no `: ` has no pieces;
+such a piece is then missing until the hourly run reads the agent again. In minute 30 of an hour
+`syncTasks` leaves these agents to the hourly run.
+
+**In `overview`.** `task` per fleet and agent is the task part as the caller reads it. `health`,
+for callers with the fleet administrator's right: `schedules`, one `{op, id, state, failures}` per
+generator of the module named `schedule:<op>` (from the host function `generator` with `{"action":
+"list"}`), and `tasksOutdated`, the probe above run as the caller. The page `fleets` warns for
+each schedule with `state: "resting"` and for `tasksOutdated: true`. A resting schedule is resumed
+by a tenant administrator with `POST /v1/generators/<id>/resume`; the module cannot do it. The
+kernel's own notice is under `GET /v1/generators/notices`.
+
+Delay: a new reason is in the task list within about three minutes, the three account pieces
+within about three hours.
+
 ## Pages
 
 The module declares its pages in `i3cm/module.ts` with the kernel's `PageDef` (`@i3cm/lib`); the
-kernel lists them with `GET /v1/ui/pages`, in the order declared. The frame of kernel 0.12.7
+kernel lists them with `GET /v1/ui/pages`, in the order declared. The kernel's frame
 opens the page `fleets` (level `moduleadmin`) under "Administration", at `#p=flotte/fleets`.
 Their bodies are `<template data-page="flotte" data-name="...">` in `i3cm/ui/flotte.html`.
 
 | Page | Level | Title (text) | `requires` |
 |---|---|---|---|
-| `main` | `work` | Fleets (`flotte-page-main`) | `profiles`: any of `viewer`, `operator`, `fleetAdmin`, `paneViewer`, `paneWriter`, `paneOwner` |
+| `main` | `work` | Fleets (`flotte-page-main`) | `profiles`: any of `viewer`, `operator`, `fleetAdmin`, `fleetOperator`, `paneViewer`, `paneWriter`, `paneOwner` |
 | `fleets` | `moduleadmin` | Manage fleets (`flotte-page-fleets`) | `may`: `create` on `flotte:AdminRight` at the room `flotte` |
 
 `profiles` decides visibility only, at any room. The page `fleets` asks for the same right the
 administrative operations check, so it shows exactly to those who may use it: holders of
 `fleetAdmin` and tenant administrators. Every call a page makes is checked again by the operations.
+
+What the pages show of 0.5.0, all from `overview`:
+
+- a mark "Task" with the subject at an agent or a fleet, when the caller reads the task (both
+  pages);
+- in an agent's detail on `main` the session's current or last job (kind, state, error; an input
+  by its length only), for readers of the job part. The list of the last inputs is gone;
+- next to the command lines for typing the hint `flotte-ui-input-warning`, which reads exactly
+  "Do not type secrets: input is kept in object versions and the audit trail.";
+- when `canWrite` is `false` and `writeBlockedBy` names types: "Typing is blocked by a part you
+  cannot write:" with the types;
+- on `fleets`, from `health`: for each schedule with `state: "resting"` the text `Schedule <op>
+  is resting after repeated failures. A tenant administrator resumes it (POST
+  /v1/generators/<id>/resume).` and for `tasksOutdated: true` the text `tasks too old: tasks
+  0.7.0-alpha.11 or newer is required`.
 
 ## Errors
 
@@ -220,12 +521,17 @@ Errors carry `error_id`, `description`, `hint`, `params`. The module's own:
 | `flotte.account_exists`, `flotte.no_account` | 409 | the agent has an account already, or none yet (also from `deliverCode`) |
 | `flotte.foreign_account` | 409 | `issueCode` for an account the module did not make (`params.origin`); its code comes from the tenant administrator or the module that made it |
 | `flotte.account_not_deleted` | 409 | `removeAgent` or `linkAccount`: the kernel refused to delete the account the module made (`params.kernelError`); nothing is changed. Never for an account of another module or of a tenant administrator: the module does not delete those |
-| `flotte.not_bound`, `flotte.fleet_retired`, `flotte.fleet_not_running` | 409 | the drone is not the fleet's drone, or the fleet is retired or not running (`deliverCode`: also when the fleet has no `sealKey`) |
-| `flotte.session_running`, `flotte.session_not_running`, `flotte.input_pending`, `flotte.agent_removed` | 409 | the session or agent cannot do this now (`flotte.session_running` also from `issueCode` without `force`) |
+| `flotte.not_bound`, `flotte.fleet_retired`, `flotte.fleet_not_running` | 409 | the drone is not the fleet's drone, or the fleet is retired or not running: `requested`, or `stopped` after an upgrade until the drone has registered again (`deliverCode`: also when the fleet has no `sealKey`) |
+| `flotte.drone_outdated` | 409 | the drone is older than the module: `registerDrone` with a `droneVersion` below the module's version (`params.droneVersion`, `params.needs`), or `claimJob` or `reportJob` without `seq`. Nothing is written. The module's drone ends with exit code 5 on it |
+| `flotte.session_running`, `flotte.session_not_running`, `flotte.agent_removed` | 409 | the session or agent cannot do this now (`flotte.session_running` also from `issueCode` without `force`) |
+| `flotte.job_pending` | 409 | another job of the session is under way, or an enrolment hovers: from `startSession`, `sendKeys`, `stopSession`, `deliverCode` ([Jobs](#jobs-parts-of-the-session)). `params.job` (the session), `params.seq`, `params.kind` (the kind of the job that blocks) and `params.retryAfter` (seconds until it ends at the latest, at least 1); the hint names the time |
+| `flotte.input_pending` | 409 | `sendKeys` while an earlier input of the session is open (within 30 s) or claimed; `params.job` (the session), `params.seq` |
 | `flotte.session_busy` | 409 | `deliverCode` while the agent's session is not `stopped` or `exited` (`params.sessionState`) |
-| `flotte.enroll_pending` | 409 | a job `enroll` of the agent is under way (`params.job`): `deliverCode` while one is open or claimed; `removeAgent` and `linkAccount` with another account while one is claimed. It ends at the latest when the schedule times the job out |
+| `flotte.enroll_pending` | 409 | a job `enroll` of the agent is under way (`params.agent`, `params.seq`): `deliverCode` while one is open within its time or claimed; `removeAgent` and `linkAccount` with another account while one is claimed. It ends at the latest when the schedule times the job out |
 | `flotte.no_code` | 409 | `deliverCode` without `sealed` and no code waiting (none kept, or older than 60 minutes) |
-| `flotte.job_taken`, `flotte.job_expired`, `flotte.job_not_claimable`, `flotte.job_not_claimed`, `flotte.job_closed` | 409 | the job cannot be claimed or reported in its state |
+| `flotte.job_taken` | 409 | `claimJob`: the job is no longer open, or the part carries another number: another job took its place (`params.job`, `params.seq`). The drone reads the session again |
+| `flotte.job_closed` | 409 | `reportJob`: the job is in an end state, or the part carries another number (`params.job`, `params.seq`). Nothing is written |
+| `flotte.job_expired`, `flotte.job_not_claimed` | 409 | `claimJob` of an input older than 30 s; `reportJob` on a job that must be claimed first |
 | `flotte.report_budget` | 409 | too many reports; `params.retryAfter` in seconds |
 
 `params.reason` of `flotte.bad_account`:
@@ -256,7 +562,7 @@ that pass through the module keep theirs (`403 agent.token_required`, for exampl
 | `i3cm/module.ts`, `i3cm/types/` | declarations and types |
 | `i3cm/i18n/` | texts (English, German) |
 | `i3cm/ui/` | pages `main` and `fleets`, component `<flotte-screen>` |
-| `ops/logic/` | the pure logic of every operation, with unit tests and an in-memory tenant (feature `sim`) |
+| `ops/logic/` | the pure logic of every operation, with unit tests and an in-memory tenant (feature `sim`); `job.rs` the job parts, `tasks.rs` the tasks, `rules.rs` states and times |
 | `ops/component/` | the WASM component (`wasm32-wasip2`) around the logic |
 | `drone/` | the drone's control part; `drone/src/seal.rs` opens sealed codes |
 | `tests/mock-kernel/` | the kernel mock for integration tests |
@@ -264,17 +570,20 @@ that pass through the module keep theirs (`403 agent.token_required`, for exampl
 | `tests/ui/` | component tests of the pages under `node --test` |
 | `tests/seal.py`, `tests/vectors/seal.json` | sealing a code as the page does, and the shared test vector of the format |
 | `tests/package/check.mjs` | checks of the package: nothing of the test modules in it, and the rights of `flotte:agent` |
+| `tests/catalog/check.mjs` | the module's writes of `tasks:Task` against the pinned catalog of `tasks` |
 | `tests/modules/otheragents/` | a test module that makes agent accounts of another module; never in the package |
 
 Tests run in CI only: `.github/workflows/module.yml` (logic, component and UI tests; typecat and
-the UI tests against kernel v0.12.7 and v0.12.8; the job `package`), `drone.yml` (drone image with its
-integration tests), `test-image.yml` (pane host). The job `package` packs the module as the release
+the UI tests against kernel v0.12.8, typecat with the package of `tasks` 0.7.0-alpha.11; the jobs
+`catalog` and `package`), `drone.yml` (drone image with its
+integration tests), `test-image.yml` (pane host). The job `catalog` builds the catalog with `tasks`
+and checks that the module's writes of `tasks:Task` name exactly the attributes and ends of that
+pinned catalog (`tests/catalog/check.mjs`). The job `package` packs the module as the release
 does and fails if the package carries any file of `tests/modules/` or names the test module, and
 if the profile `flotte:agent` holds anything but `read` and `write` on `flotte:Session` at the room
 `flotte`. The kernel checks a sponsor's consent only when the profile is assigned: a wider
 `flotte:agent` would widen every agent that holds it at once, so changing it needs a deliberate
-change of that list. A release runs only once every job has passed. All jobs run on GitHub-hosted
-runners.
+change of that list. A release runs only once every job has passed.
 
 ## The agent's account and the registration of its pane
 
@@ -410,11 +719,13 @@ kernel, so it runs from the page "Manage fleets", which seals the code in the br
 3. **Delivering.** The operation needs an active agent in a fleet that is not retired, an account
    bound to the agent (`flotte.no_account`), a running fleet with a `sealKey`
    (`flotte.fleet_not_running`), a session that is `stopped` or `exited` (`flotte.session_busy`),
-   and no job `enroll` open or claimed (`flotte.enroll_pending`). It keeps only the sealed form
-   (`sealedCode`, `sealedAt`), sets `enroll: delivered` and makes a job `enroll` that names the
-   account it is for. Without `sealed` it delivers a code still waiting once more
-   (`flotte.no_code` if none is kept or it is older than 60 minutes). Answer: `{agent, job,
-   enroll: "delivered"}`.
+   and no job of the session under way: `flotte.enroll_pending` over an `enroll` that is open
+   or claimed, `flotte.job_pending` over any other running job. Over an enrolment that hovers
+   (`unknown`, up to 10 minutes after its claim) the new delivery is written and overtakes it. It
+   keeps only the sealed form (`sealedCode`, `sealedAt`), sets `enroll: delivered` and writes a
+   job `enroll` that names the account it is for (`jobPayload`). Without `sealed` it delivers a
+   code still waiting once more (`flotte.no_code` if none is kept or it is older than 60
+   minutes). Answer: `{agent, job, seq, enroll: "delivered"}`.
 4. **Redeeming.** The drone takes at most one job `enroll` per 15 s per fleet (a later one waits,
    open), opens the code with its private key and the agent's id, and calls the pane host's
    `redeem-code` with the agent's slot, the account, the code, `via` and a start window of 10 s.
@@ -439,13 +750,41 @@ kernel, so it runs from the page "Manage fleets", which seals the code in the br
 | exit 124 (the tool was killed after 30 s), or the drone's call to the pane host timed out: whether the code was used is not known | `failed`, `redeem_timeout` | `failed`, `outcome_unknown` | goes |
 | the job stayed open (schedule) | `failed`, `drone_timeout` | `failed`, `drone_timeout` | goes |
 | the job was claimed and never reported (schedule) | `unknown` | `failed`, `outcome_unknown` | goes |
-| `removeAgent`, or `linkAccount` with another account, closes an open job | `failed`, `rejected` | the agent is removed, or starts again at `none` | goes |
+| `linkAccount` with another account closes an open job | `failed`, `rejected` | starts again at `none` | goes |
+| `removeAgent` displaces an open job with its wipe | overwritten | the agent is removed | goes |
 
 A kept code is delivered again with `deliverCode {agent}` (the page's "Deliver again"); after any
 other failure the sponsor issues a new code. A late report (below) never keeps a code: the schedule
 has dropped it already, whatever the report says. A report on a job the schedule set `unknown` is still
-taken up to 10 minutes after the claim; it writes the agent only if that job is the agent's newest
-job `enroll` for the same account, and otherwise closes only the job.
+taken up to 10 minutes after the claim; it writes the agent only while the agent is active and
+still bound to the account the job was for. A report on a delivery that a newer one has replaced
+carries the old number and gets `flotte.job_closed`; it changes nothing.
+
+## Upgrade hook
+
+The hook `upgrade` runs the operation `migrate` (`hookOnly`) as the module's carrier when the
+kernel upgrades the module in a tenant. It works in sections of at most 10 orders (it answers
+`{"more": true, "state": {}}` and the kernel calls it again), finds its work afresh each time,
+and a second run writes nothing.
+
+1. Every object that carries `flotte:Job` and is not a session is deleted: the job objects of
+   0.4. Nothing is carried over. This is required, not tidying: `flotte:Job` now needs a session
+   as its host, and the kernel would report the old objects as unmet for good.
+2. What the old jobs leave is settled as the schedule would have settled it, only where the
+   session carries no job part yet: a session `starting` is set `stopped`; an agent at
+   `enroll: delivered` becomes `failed` with
+   `drone_timeout`, its sealed code goes; an agent being removed whose session carries no job
+   gets a new `wipe` (number 1).
+3. Every fleet that is `running` with a `droneVersion` below the module's is set `stopped`. `registerDrone` of the new drone sets it
+   `running` again; the drone does that at its start and, when it ran before the upgrade, at its
+   next reconcile.
+4. No task is attached here; the first runs of the task schedules do that.
+
+The answer names the counts: `{deletedJobs, sessionsStopped, enrolmentsFailed, wipes,
+fleetsStopped}`. `Fleet.requestedAt`, `Fleet.boundBy` and `Agent.codeAt` stay empty on what was
+made before 0.5.0: an empty `requestedAt` counts as older than 24 hours, an empty `codeAt` as
+older than 60 minutes, and a task at such a fleet names no assignee until `bindDrone` is called
+again.
 
 ## Testing with an agent account of another module
 

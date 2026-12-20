@@ -1,14 +1,15 @@
 # The module `flotte`: profiles and rights
 
-> **Version 0.4.3, before 1.0.** The module needs kernel 0.12.7 or later. What changed in this
-> version: [../release-notes/0.4.3.md](../release-notes/0.4.3.md).
+> **Version 0.5.0, before 1.0.** The module needs kernel 0.12.8 or later and the module `tasks`
+> 0.7.0-alpha.11 or newer. What changed in this version, and how to upgrade from 0.4:
+> [../release-notes/0.5.0.md](../release-notes/0.5.0.md).
 
 This page is for tenant administrators and fleet administrators: who sees fleets, who starts
 sessions, who sees a pane and types into it.
 
 | Page | Content |
 |---|---|
-| this page | profiles, who may do what, passing a pane on, pages, agent accounts, delivering codes |
+| this page | profiles, who may do what, passing a pane on, tasks, schedules, what is kept of an input, pages, agent accounts, delivering codes |
 | [../developer/module.md](../developer/module.md) | types and operations |
 | [../operator/drone.md](../operator/drone.md) | running the fleet's drone |
 
@@ -16,17 +17,21 @@ sessions, who sees a pane and types into it.
 
 | Profile | Assigned | At | Gives |
 |---|---|---|---|
-| `flotte:fleetAdmin` | by a tenant administrator, to people | the room `flotte` | sees every fleet; creates and retires fleets, binds drones, adds and removes agents, makes or links their accounts and issues codes for the accounts it sponsors |
+| `flotte:fleetAdmin` | by a tenant administrator, to people | the room `flotte` | sees every fleet; creates and retires fleets, binds drones, adds and removes agents, makes or links their accounts and issues codes for the accounts it sponsors; reads and works on the module's tasks |
+| `flotte:fleetOperator` | to people | a fleet's room, or the room `flotte` for every fleet | as viewer; reads and works on the module's tasks ([Tasks](#tasks)). Starts nothing and types nothing: give it together with `operator` or `fleetAdmin` |
 | `flotte:viewer` | to people (page "Profiles of flotte") | a fleet's room | sees the fleet, its agents and their sessions' states, not the panes |
 | `flotte:operator` | to people | a fleet's room | as viewer; starts and stops sessions |
-| `flotte:paneOwner` | by the module, to whoever started a session | the agent's room, for that run | reads the snapshot and the inputs, types, stops, passes the pane on |
-| `flotte:paneWriter`, `flotte:paneViewer` | by the module, through "Share" | the agent's room | reads the snapshot (and the inputs), types (writer only) |
+| `flotte:paneOwner` | by the module, to whoever started a session | the agent's room, for that run | reads the snapshot and the session's jobs, types, stops, passes the pane on |
+| `flotte:paneWriter`, `flotte:paneViewer` | by the module, through "Share" | the agent's room | reads the snapshot (the writer also the session's jobs), types (writer only) |
 | `flotte:drone` | by the module, to the bound drone account | the fleet's room | the drone's operations |
 | `flotte:agent` | by the module, to the agent's own account (`createAccount`, `linkAccount`; for an account of another module only at its sponsor's request) | the agent's room | reads its session and registers its pane; every other write is refused |
 
 No profile of the module lets anyone grant, delete or freeze its objects, and no one but the
 module writes them, with one exception: the agent's own account links its own session to itself
-(registering its pane). Not even a tenant administrator can make that link for it.
+(registering its pane). Not even a tenant administrator can make that link for it. `paneOwner`
+and `paneWriter` hold `write` on the session and on its two job parts only because the kernel's
+input route asks for it; a write of their own there is refused (`flotte.managed`). No profile of
+the module gives `history` on the job parts.
 
 `fleetAdmin` alone is not enough to name accounts: the module checks that the fleet administrator
 can see the account named, with the kernel's rights.
@@ -44,7 +49,8 @@ both operations answer `flotte.bad_drone` or `flotte.bad_account`, which never s
 
 ## Who sees and types into a pane
 
-- **Seeing the state** of a session needs `viewer`, `operator` or `fleetAdmin` at the fleet.
+- **Seeing the state** of a session needs `viewer`, `operator`, `fleetOperator` or `fleetAdmin`
+  at the fleet.
 - **Seeing the pane** (the snapshot) needs a pane profile at the agent's room. A fleet
   administrator or an operator without one sees "no snapshot" in the detail.
 - **Typing** needs `paneOwner` or `paneWriter`, and a token of the caller's own: typing goes only
@@ -65,14 +71,151 @@ both operations answer `flotte.bad_drone` or `flotte.bad_account`, which never s
   agent account, and only when the agent made that link itself. Without an account the detail
   says so; without a registration it says "not registered" and shows no pane.
 
-Every input is kept word for word in the kernel's audit and in the job that carried it (7 days),
-and with them in the backup. Tell users never to type secrets into a pane.
+- **A part of another module on a session blocks typing.** The kernel's input route asks `write`
+  on every type the session carries. When someone attaches a part of another type to a session
+  (a task, or a part type of another module), nobody who does not write that type can type into
+  the pane. The page then says "Typing is blocked by a part you cannot write:" with the types the
+  caller can see. The module itself never attaches a task to a session. Have the part taken off
+  again, or give the people who type `write` on that type.
+
+## What is kept of an input
+
+**Do not type secrets into a pane.** The page says so next to the command lines: "Do not type
+secrets: input is kept in object versions and the audit trail."
+
+- **The audit trail.** The kernel writes every input of its pane route word for word into the
+  audit trail (`pane.keys`), and with it into every backup.
+- **Object versions.** The input travels to the drone on the session's job part. The module
+  empties it as soon as the drone claims the job (and whenever the job ends without a claim), and
+  keeps only its length and time. Each write of the session makes a version, so the input stays
+  in earlier versions of the session for as long as the session exists; the module cannot delete
+  versions. The kernel shows a part's attributes in earlier versions only to whoever reads the
+  part type (`flotte:Job`) and also holds `history` on it. No profile of the module gives
+  `history` there; a tenant administrator with every right has it.
+- **Where there is another way, use it:** a redemption code goes sealed through "Deliver"
+  ([Delivering a code](#delivering-a-code)), never through the pane.
+- **Who sees that something was typed.** Everyone who reads a session can wait on the module's
+  filters and so see when a job or a snapshot of that session opens, never what it is.
+
+## Tasks
+
+What a person must do at a fleet stands in the task list of the module `tasks`. The module
+attaches a task to the **agent** or the **fleet** concerned while a reason holds, and takes it
+off when the last reason is gone. There is one task per agent and one per fleet; a session never
+carries one, what it needs stands at its agent. The named filter `flotte:fleetTasks` lists the
+module's open tasks.
+
+**The subject** is one English line of at most 200 characters: `Fleet <fleet>, agent <agent>: `
+or `Fleet <fleet>: `, then one piece per reason, joined by `; `. Times are UTC to the minute.
+
+```
+Fleet build, agent alice: waits at a trust prompt since 2026-12-20T10:15Z
+Fleet build, agent alice: account off; token ends 2027-01-03
+Fleet build: the drone does not answer since 2026-12-20T10:15Z
+```
+
+| At | Piece of the subject | When | It goes when |
+|---|---|---|---|
+| agent | `waits at a trust prompt since <time>` | the session has waited at a trust prompt for 60 s | someone answers in the pane, or the session is stopped |
+| agent | `waits for a sign-in since <time>` | the session has waited for a sign-in for 60 s | as above |
+| agent | `program ended <time>` | the program in the pane ended 60 s ago | the session is started or stopped |
+| agent | `start failed <time>` | the last start failed or the drone never took it | the next job of the session, or a day later |
+| agent | `pane not registered` | the session has run for 10 minutes and the agent's account has not registered its pane | the agent registers (it needs its token and a new start), or the session stops |
+| agent | `account off` | the agent's account is switched off | it is switched on again, or another account is bound |
+| agent | `enrolment failed` | a delivered code was not redeemed, or the token was written but joining failed | a new delivery |
+| agent | `waker stale` | the agent's waker is not the fleet's drone | the sponsor calls `linkAccount` again |
+| agent | `sponsor changed` | the sponsor of an account of another module is no longer whoever linked it | the new sponsor calls `linkAccount` |
+| agent | `code retried` | a used code of the account was tried again: it may have reached someone else | stop the agent, issue a new code, enroll again |
+| agent | `no token` | the account has no valid token, and the last code is older than 60 minutes | a code is redeemed, or a new code is issued |
+| agent | `token ends <date>` | the token ends within 14 days | a new code is redeemed |
+| agent | `profile ended` | the account's assignment of `flotte:agent` ended outside the module | `linkAccount` again |
+| agent being removed | `removal failed <time>` | wiping the agent's home failed for good | a fleet administrator removes the agent again |
+| fleet | `the drone does not answer since <time>` | a job of the fleet timed out because the drone never took it | the drone's next call |
+| fleet | `not started since <time>` (or `not started`) | the fleet was created more than 24 hours ago and its drone never registered | the drone registers, or the fleet is retired |
+
+`code retried`, `no token` and `token ends` exist only for accounts the module made
+(`createAccount`): the kernel answers an account's state only to the module that made it. A code
+a tenant administrator issues in the kernel, past `issueCode`, is not known to the module: `no
+token` may then appear while that code is still valid. With very long names and many reasons the
+names of fleet and agent are shortened in the subject (to 16, then to 8 characters); the pieces
+stay whole.
+
+**A subject carries** the names of fleet and agent, the reasons and their times, and nothing
+else: no input, no snapshot, no code, no token, no account's id. Everyone who reads tasks at the
+fleet's rooms reads these names, also holders of profiles of the tasks module who hold no
+profile of this module.
+
+**The role** of every such task is `flotte:fleetOperator`. **The assignee** is set when the task
+is attached:
+
+| Task at | Assignee |
+|---|---|
+| an agent, while a reason of its session holds (prompt, sign-in, ended program, failed start, pane not registered) | whoever started the session; without a starter as in the next line |
+| an agent, otherwise | the sponsor of the agent's account; if the module cannot read the sponsor, whoever linked the account |
+| a fleet | whoever bound the drone (`bindDrone`); none for a fleet bound before 0.5.0, until the drone is bound again |
+
+A task has one assignee for all its reasons: while a trust prompt is open, "account off" goes to
+the starter too. When the wished assignee changes (a session reason comes or goes, the sponsor
+changes), the module replaces the assignee only if the task names exactly one and that one is an
+account the module put there. What people entered (a second assignee, another one) stays. At a
+fleet the assignee is not changed later.
+
+**Who sees a task.** Being named as assignee gives no right. A task is read by holders of
+`fleetOperator` or `fleetAdmin` at that room, and by whoever reads tasks there through a profile
+of the tasks module. `operator` and the pane profiles give no right on tasks: **give
+`fleetOperator` to everyone who starts sessions and shall see the tasks that follow.**
+
+**Working on a task.** Nobody ticks it off: the tasks module refuses `done` and `cancelled` for a
+task with a role. It disappears when its reason is gone, so act on the fleet, not on the task.
+People may set it `in_progress` or `waiting`, name an editor or further assignees and write
+notes into `description`; the module leaves all of that and never writes `description`. A
+subject changed by hand is written anew at the next run. The module does not touch a task of
+another role (or of none) that someone else attached to an agent or fleet, a task with a parent
+or subtasks, or a recurring one; it then writes no task of its own there.
+
+**When they appear.** The pages show a state at once ("Needs attention", the warnings per
+agent). The task follows within about three minutes; `code retried`, `no token` and `token ends`
+within about three hours. The pages "Fleets" and "Manage fleets" show a mark "Task" with the
+subject at the agent or fleet, to whoever reads the task.
+
+## Schedules
+
+The module runs three schedules as its own account. The kernel lists them as generators named
+`schedule:<operation>`.
+
+| Schedule | When | Does |
+|---|---|---|
+| `tick` | every minute | ages jobs, closes what the drone never took or never reported, takes ended jobs off after a day, deletes removed agents, keeps the account marks on agents |
+| `syncTasks` | every minute | attaches, updates and takes off the tasks, from what the module itself keeps |
+| `syncAccountTasks` | every hour at minute 30 | the same for agents whose account the module made, with the account's state from the kernel (code tried again, tokens) |
+
+The two task schedules are apart from `tick` on purpose: when the tasks module refuses a write,
+only that run of a task schedule is lost, never the fleet's work. Every third run of a task
+schedule does nothing, the next writes up to 20 tasks, the third exactly one; so one task the
+tasks module keeps refusing does not hold up the others for long, and the schedule does not fail
+three times in a row.
+
+**A resting schedule.** After three failed runs in a row the kernel lets a schedule rest. Only a
+tenant administrator resumes it; the module cannot. While `tick` rests, jobs do not age and
+removed agents are not deleted; while a task schedule rests, tasks neither appear nor disappear.
+
+- **Seeing it:** the page "Manage fleets" shows a warning to fleet administrators, with the
+  schedule's name and the generator's id: `Schedule <op> is resting after repeated failures. A
+  tenant administrator resumes it (POST /v1/generators/<id>/resume).` A tenant administrator
+  without a profile of the module finds the kernel's notice with `GET /v1/generators/notices`.
+- **Resuming it:** a tenant administrator calls `POST /v1/generators/<id>/resume`, after the
+  cause is removed (for example the module's account was switched off).
+
+**"tasks too old".** The page "Manage fleets" shows `tasks too old: tasks 0.7.0-alpha.11 or newer
+is required` when the installed module `tasks` does not know the attribute `role`. The task
+schedules then write nothing; everything else works. Install `tasks` 0.7.0-alpha.11 or newer. A
+`tasks` that knows `role` but is older than that is not detected.
 
 ## Pages
 
 | Page | Level | Shown to |
 |---|---|---|
-| Fleets (`flotte/main`) | work | holders of any profile of the module |
+| Fleets (`flotte/main`) | work | holders of any profile for people of the module (`viewer`, `operator`, `fleetAdmin`, `fleetOperator`, the pane profiles) |
 | Manage fleets (`flotte/fleets`) | module administration | `fleetAdmin` and tenant administrators (whoever may create and retire fleets); the kernel's frame opens it under "Administration" |
 
 Who holds `viewer` and `operator` per fleet is managed on the kernel's generic page "Profiles of
@@ -141,8 +284,12 @@ own rights.
   `operator`, start sessions and type into the panes of the runs it started), but it cannot
   receive a share. An agent account another module made never starts a session
   (`flotte.bad_starter`).
-- **Agents a person invited** never type into a pane (the kernel refuses them), never start a
-  session and cannot be the agent of a fleet: the module cannot assign them its profiles.
+- **Agents a person invited** (delegated accounts) never type into a pane: the kernel's input
+  route refuses them with `rights.denied` (`reason: delegated`), whatever rights they hold. They
+  never start a session and cannot be the agent of a fleet: the module cannot assign them its
+  profiles. The module cannot tell such an account from another, so the page may still offer it
+  the command lines to type (`canWrite: true`) when it holds `write` on the session through
+  rights from outside the module. Only the display is wrong; the input is refused.
 - **Removing an agent** ends the tokens of an account the module made and **deletes** it; this
   cannot be undone, and a new agent gets a new account. An account a tenant administrator made, or
   one another module made, is only unbound: it stays active, with its token. For an account of

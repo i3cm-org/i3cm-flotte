@@ -1,6 +1,8 @@
 # The fleet drone (manual start)
 
-> **Version 0.4.3, before 1.0.** The drone needs kernel 0.12.7 or later.
+> **Version 0.5.0, before 1.0.** The drone needs kernel 0.12.8 or later and the module `flotte`
+> 0.5.0: drone and module change their job protocol together, so upgrade both in one go
+> ([../release-notes/0.5.0.md](../release-notes/0.5.0.md#upgrade-from-04)).
 > The drone is tested in CI between the kernel mock
 > (`tests/mock-kernel/`) and a real pane host.
 
@@ -36,6 +38,7 @@ i3cm-flotte-drone --server https://<kernel> --token-file /run/secrets/drone-toke
 | `--token-file` | argument | required; never the token itself on the command line |
 | `I3CM_FLOTTE_SOCKET` | environment | `/run/i3cm-flotte/panehost.sock` |
 | `I3CM_FLOTTE_FLEET` | environment | the one fleet the drone account is bound to |
+| `I3CM_FLOTTE_RECONCILE_S` | environment | `60`: seconds between two reconciles (below); a whole number above 0, anything else means the default. Meant for tests |
 
 Both containers share one tmpfs volume for the socket. In the images the drone runs as uid 10001
 and the pane host as uid 10020; they share only group 10030, and the socket has mode 0660.
@@ -50,7 +53,7 @@ and the pane host as uid 10020; they share only group 10030, and the socket has 
 `no-new-privileges`; it mounts only the socket volume and reaches the kernel over the network.
 It is not in the pane host's internal network: the pane host reaches only the relay, and through
 it only the kernel.
-After exit 3 or 4 it is restarted a few times only: both need a person. The service runs with
+After exit 3, 4 or 5 it is restarted a few times only: each needs a person. The service runs with
 `init: true`; the drone ends on SIGTERM itself as well, so a stop does not wait for SIGKILL.
 No password or token lies in the environment, where `docker inspect` would show it: the drone's
 token comes from a secret file.
@@ -64,26 +67,50 @@ token comes from a secret file.
    calls `registerDrone` with the pane host's profiles, its version and the public key, which the
    module keeps as the fleet's `sealKey`. A code sealed for an earlier start cannot be opened any
    more; the module then shows `stale_key`, and the sponsor issues a new code. Sessions that ran before
-   count as `exited` until it reports them again. Errors other than a refused token, an unbound
-   or a retired fleet are tried again.
-3. Takes the head of the event stream of the filter `flotte:jobs` without waiting, reads every
-   open job, then waits for new ones after that head (long poll, 30 s). So jobs ordered while the
-   drone was down or restarting are taken within seconds of its start, and none is missed between
-   reading and waiting. When reading the open jobs fails (a network or kernel error), it does not
-   wait after that head but sets up again 2 s later, until a read succeeds; after a refused token
-   it reads the token file at once and ends when there is no new one. It reads jobs with
-   `POST /v1/objects/batch`, claims each job and carries it to the pane host: start, stop, input
-   (only within 30 s of the request), snapshot, wiping an agent's home, and redeeming a delivered
-   code (`enroll`, below). Inputs reach it only from
-   `i3cm sendkeys` with a token of the caller's own; the page shows the snapshot only. Then it
-   reports the outcome; after an input it reads the screen a second later and reports it with the
-   job. When its cursor is too old (`events.gone`), it sets up again the same way (head, then all
-   open jobs). When the kernel has no event stream to spare
-   (`events.too_many`), it reads the open jobs every 5 s until it gets one.
-4. Reads the pane host's listing every 2 s and reports a session's state once it has held for 3 s,
+   count as `exited` until it reports them again. A module that takes no drone of this version
+   any more (`flotte.drone_outdated`) ends the drone with exit code 5. Errors other than that, a
+   refused token, an unbound or a retired fleet are tried again.
+3. Follows **two event streams**, one per filter, each on a thread of its own: `flotte:jobs` for
+   the sessions with an open job (start, stop, input, wiping an agent's home, redeeming a
+   delivered code) and `flotte:screenJobs` for the sessions with an open snapshot job. So a
+   snapshot never waits for a job. For each filter it takes the head of the event stream without
+   waiting, reads every session with open work, then waits for new ones after that head (long
+   poll, 30 s). So jobs ordered while the drone was down or restarting are taken within seconds
+   of its start, and none is missed between reading and waiting. When reading fails (a network or
+   kernel error), it does not wait after that head but sets up again 2 s later, until a read
+   succeeds; after a refused token it reads the token file at once and ends when there is no new
+   one. When its cursor is too old (`events.gone`), it sets up again the same way. When the kernel
+   has no event stream to spare (`events.too_many`), it reads the filter every 5 s until it gets
+   one. A fleet needs two of the kernel's event streams.
+4. Carries each job out. An event names a session; the drone reads the session with
+   `POST /v1/objects/batch` and finds the job in its part (`flotte:Job` or `flotte:ScreenJob`)
+   with its number (`jobSeq`, `screenSeq`). It claims the job with that number (`claimJob {job,
+   seq}`; a snapshot job is not claimed), carries it to the pane host, and reports the outcome
+   (`reportJob {job, part, seq, …}`). An input is typed only within 30 s of the request and
+   reaches the drone only from `i3cm sendkeys` with a token of the caller's own; after an input
+   the drone reads the screen a second later and reports it with the job. A snapshot is taken of
+   the pane the job names.
+   - **A job replaced meanwhile.** A session carries one job at a time, and a newer one (a stop
+     over a start, for example) takes the older one's place. The module then answers the claim
+     with `flotte.job_taken` or the report with `flotte.job_closed`. The drone reads the session
+     again and carries out what is open then, at most five times in a row per session; the count
+     starts anew once a claim or report at that session goes through.
+   - **A version conflict.** When the kernel answers `version.changed` (the session was written
+     between reading and claiming, by a state report for example), the drone reads the session
+     and tries again, up to three times per call.
+   - Everything the drone keeps of a job (an enrolment waiting for its turn, a wipe it tries
+     again) is kept by session, part and number. Before it tries such a job again it reads the
+     session, and drops the job without a report when the part carries another one by then.
+5. **Reconciles every 60 s** (`I3CM_FLOTTE_RECONCILE_S`), whatever the event streams said: it
+   reads both filters whole and carries out what is open and not in hand already, so a job it
+   missed waits a minute at most. Then it reads its fleet. When the fleet is marked `stopped`, it
+   calls `registerDrone` again with the values of its start. That happens after an upgrade of the
+   module, which stops every running fleet until its drone has registered again. A failure is
+   logged once per error id and tried again at the next reconcile.
+6. Reads the pane host's listing every 2 s and reports a session's state once it has held for 3 s,
    with a snapshot when the session waits for a person. The kernel limits reports per session; the
    drone keeps only the newest state while it waits.
-5. Reads the token file again every 60 s and at once after a refused token, so a replaced token is
+7. Reads the token file again every 60 s and at once after a refused token, so a replaced token is
    taken without a restart. Replace the file atomically (write aside, then rename).
 
 The pane host's answers are not trusted: every call has a 12 s deadline and a size limit (listing
@@ -100,8 +127,9 @@ drone's key, and the module leaves a job `enroll`. The drone:
 - takes at most one job `enroll` per 15 s for its fleet, and none while the previous redemption
   is still running; a job that comes earlier stays open and is taken in its turn (the module
   times an open one out after 10 minutes);
-- hands the claimed job to one worker thread, so the drone keeps taking other jobs (`keys`,
-  `screen`, `start`, `stop`) while a code is being redeemed;
+- hands the claimed job to one worker thread, so the drone keeps taking the other sessions' jobs
+  and every snapshot while a code is being redeemed. The agent's own session takes no other job
+  until the enrolment has ended (`flotte.job_pending`);
 - in the worker, opens the code with its private key and the agent's id, and calls the pane
   host's `redeem-code` with the agent's slot, the account's id, the code and `via` from the
   claimed job (`kernel`, or `gateway` for an account of the messaging module, which the pane host
@@ -131,7 +159,8 @@ home and slot; an agent the pane host does not know counts as wiped. When the pa
 it now (not reachable, held, failing with 5xx, or the drone waits 15 s after a failure of the pane
 host), the job stays claimed and the drone tries again every few seconds, for up to 9 minutes
 after the claim, within the time the module still takes a late report; then it reports
-`host_down`. A wipe is repeated safely: the pane host removes an agent under the same lock as a
+`host_down`. A wipe that failed for good stays on the agent's session and becomes a task
+(`removal failed`) until a fleet administrator removes the agent again. A wipe is repeated safely: the pane host removes an agent under the same lock as a
 redemption, so a token a redemption wrote just before is removed with the home, and a redemption
 made earlier is refused afterwards. The drone keeps such wipes only in memory: after a restart the
 job ages in the kernel (`unknown`).
@@ -147,6 +176,7 @@ ages in the kernel, and the pane host's enrolment tool still runs to its end (at
 | 2 | wrong arguments |
 | 3 | no fleet: the account is bound to none (or to several and `I3CM_FLOTTE_FLEET` is missing), the fleet is bound to another drone, or it is retired (also while running) |
 | 4 | no token accepted: missing or unreadable file, a file others can read, an account that is not a drone, or a token the kernel refuses (also while running, when reading the token file again brings no accepted token) |
+| 5 | the module takes no drone of this version any more: it answered `409 flotte.drone_outdated`, to `registerDrone` at the start or to any later call. The drone is older than the module; install the drone image of the module's version |
 
 ## Image
 
