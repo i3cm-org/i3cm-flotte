@@ -36,6 +36,23 @@
 //!   does outside the module: switch an agent account off, delete it, end an assignment, and
 //!   `POST /mock/fail-lists {"type", "times"}`: the next lists of objects of that type answer
 //!   `503 server.unavailable`).
+//! - `/mock/...` for the drone's job protocol:
+//!   - `POST /mock/before-op {"op", "times", "actions"}`: before each of the next `times` calls of
+//!     the operation `op` (through `POST /v1/modules/flotte/ops/{op}`), the actions run in turn:
+//!     `{"run": op, "as": account, "params"}` an operation, `{"pane": account, "as": account,
+//!     "body"}` the pane keys route, `{"write": [ops]}` an order as the module's carrier,
+//!     `{"mute": bool}` event delivery off or on. `times: 0` clears the hooks of `op`.
+//!   - `POST /mock/fail-ops {"op", "error_id", "status", "times"}`: the next calls of `op` are
+//!     refused with that error, without running.
+//!   - `POST /mock/delay-ops {"op", "ms", "times"}`: the next calls of `op` wait that long before
+//!     they run (outside the lock: other requests go on meanwhile).
+//!   - `POST /mock/mute-events {"on"}`: long polls answer no events (their cursor stays).
+//!   - `POST /mock/write {"ops"}`: an order as the module's carrier, past the rights.
+//!   - `GET /mock/ops`: every operation called through HTTP, in order, with caller, parameters,
+//!     `Idempotency-Key`, status and error id.
+//!
+//! As the kernel, only successful answers are kept for an `Idempotency-Key`: a refused call may
+//! be repeated with the same key.
 //!
 //! Where the mock is simpler than the kernel's event stream:
 //! - it does not check the token and the rights again while a long poll waits (the kernel
@@ -98,6 +115,79 @@ struct State {
     streams_full: bool,
     /// answer this many lists of objects of a type with `503 server.unavailable` (test control)
     fail_lists: Option<(String, u32)>,
+    /// actions before the next calls of an operation (test control)
+    hooks: Vec<Hook>,
+    /// refusals of the next calls of an operation: op → (error id, status, times)
+    fail_ops: BTreeMap<String, (String, u16, u32)>,
+    /// waits before the next calls of an operation: op → (ms, times)
+    delays: BTreeMap<String, (u64, u32)>,
+    /// long polls answer no events
+    mute_events: bool,
+    /// every operation called through HTTP
+    ops_log: Vec<Value>,
+}
+
+struct Hook {
+    op: String,
+    times: u32,
+    actions: Vec<Value>,
+}
+
+/// An order as the module's carrier, past the rights (test control).
+fn carrier_write(s: &mut State, ops: &Value) -> Result<Value, String> {
+    let carrier = s.k.w.borrow().carrier.clone();
+    let saved = s.k.w.borrow().clone();
+    let r = s.k.w.borrow_mut().apply(&carrier, ops);
+    match &r {
+        Ok(_) => s.k.w.borrow_mut().commit(),
+        Err(_) => *s.k.w.borrow_mut() = saved,
+    }
+    r
+}
+
+/// Runs the actions of a hook; their outcomes for the log.
+fn run_actions(s: &mut State, actions: &[Value]) -> Vec<Value> {
+    let empty = json!({});
+    let mut out = Vec::new();
+    for a in actions {
+        let who = a
+            .get("as")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let r = if let Some(on) = a.get("mute").and_then(Value::as_bool) {
+            s.mute_events = on;
+            Ok(json!({ "mute": on }))
+        } else if let Some(account) = a.get("pane").and_then(Value::as_str) {
+            s.k.pane_keys(&who, account, a.get("body").unwrap_or(&empty))
+        } else if let Some(op) = a.get("run").and_then(Value::as_str) {
+            let params = a.get("params").cloned().unwrap_or_else(|| json!({}));
+            s.k.call(&who, op, params, Via::Request)
+        } else if let Some(ops) = a.get("write") {
+            carrier_write(s, ops)
+        } else {
+            Err("unknown action".to_string())
+        };
+        out.push(match r {
+            Ok(v) => json!({ "ok": v }),
+            Err(e) => json!({ "error": e }),
+        });
+    }
+    out
+}
+
+/// Fires the hooks of an operation that are due.
+fn fire_hooks(s: &mut State, op: &str) -> Vec<Value> {
+    let mut actions = Vec::new();
+    for h in s.hooks.iter_mut().filter(|h| h.op == op && h.times > 0) {
+        h.times -= 1;
+        actions.extend(h.actions.iter().cloned());
+    }
+    s.hooks.retain(|h| h.times > 0);
+    if actions.is_empty() {
+        return Vec::new();
+    }
+    run_actions(s, &actions)
 }
 
 impl State {
@@ -351,6 +441,52 @@ fn control(s: &mut State, req: &Request, p: &[&str]) -> Response {
             s.fail_lists = Some((str_of("type"), times));
             ok(json!({ "type": str_of("type"), "times": times }))
         }
+        ("POST", "before-op") => {
+            let op = str_of("op");
+            let times = b.get("times").and_then(Value::as_u64).unwrap_or(1) as u32;
+            if times == 0 {
+                s.hooks.retain(|h| h.op != op);
+            } else {
+                let actions = b
+                    .get("actions")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                s.hooks.push(Hook {
+                    op: op.clone(),
+                    times,
+                    actions,
+                });
+            }
+            ok(json!({ "op": op, "times": times }))
+        }
+        ("POST", "fail-ops") => {
+            let op = str_of("op");
+            let times = b.get("times").and_then(Value::as_u64).unwrap_or(1) as u32;
+            let status = b.get("status").and_then(Value::as_u64).unwrap_or(409) as u16;
+            s.fail_ops
+                .insert(op.clone(), (str_of("error_id"), status, times));
+            ok(json!({ "op": op, "times": times }))
+        }
+        ("POST", "delay-ops") => {
+            let op = str_of("op");
+            let times = b.get("times").and_then(Value::as_u64).unwrap_or(1) as u32;
+            let ms = b.get("ms").and_then(Value::as_u64).unwrap_or(0);
+            s.delays.insert(op.clone(), (ms, times));
+            ok(json!({ "op": op, "ms": ms, "times": times }))
+        }
+        ("POST", "mute-events") => {
+            s.mute_events = b.get("on").and_then(Value::as_bool).unwrap_or(true);
+            ok(json!({ "on": s.mute_events }))
+        }
+        ("POST", "write") => {
+            let ops = b.get("ops").cloned().unwrap_or_else(|| json!([]));
+            match carrier_write(s, &ops) {
+                Ok(v) => ok(v),
+                Err(e) => fail(&e),
+            }
+        }
+        ("GET", "ops") => ok(json!({ "ops": s.ops_log.clone() })),
         ("POST", "streams-full") => {
             s.streams_full = b.get("on").and_then(Value::as_bool).unwrap_or(true);
             ok(json!({ "on": s.streams_full }))
@@ -440,45 +576,84 @@ fn handle(s: &mut State, req: &Request) -> Response {
     };
     match (req.method.as_str(), p.as_slice()) {
         ("POST", ["v1", "modules", "flotte", "ops", op]) => {
+            let op: &str = op;
             let key = req.headers.get("idempotency-key").cloned();
-            let secret = flotte_logic::op_def(op).is_some_and(|d| d.secret_result);
-            if let Some(k) = &key
-                && let Some((status, body)) = s.replay.get(&(who.clone(), k.clone()))
-            {
-                if secret {
-                    return refuse(
-                        409,
-                        "idempotency.secret_result",
-                        "the answer carried a secret and is not kept",
-                    );
-                }
-                return Response {
-                    status: *status,
-                    body: body.clone(),
-                    replay: true,
-                };
+            let hooks = fire_hooks(s, op);
+            let mut entry = json!({ "op": op, "caller": who, "params": req.body, "key": key });
+            if !hooks.is_empty() {
+                entry["hooks"] = json!(hooks);
             }
-            let params = if req.body.is_null() {
-                json!({})
-            } else {
-                req.body.clone()
-            };
-            let browser = token(req).is_some_and(|t| s.browser.contains(t));
-            let r = match s.k.call_as(&who, op, params, Via::Request, browser) {
-                Ok(v) => ok(v),
-                Err(e) => fail(&e),
-            };
-            if let Some(k) = key {
-                // a secret answer is never kept, only that the key was used
-                let kept = if secret { Value::Null } else { r.body.clone() };
-                s.replay.insert((who, k), (r.status, kept));
+            let r = run_op(s, req, &who, op, key);
+            entry["status"] = json!(r.status);
+            if r.status != 200 {
+                entry["error_id"] = r.body.get("error_id").cloned().unwrap_or(Value::Null);
             }
+            s.ops_log.push(entry);
             r
         }
         ("POST", ["v1", "orders"]) => match s.k.order(&who, &req.body) {
             Ok(v) => ok(json!({ "created": v })),
             Err(e) => fail(&e),
         },
+        _ => handle_rest(s, req, &who, &p),
+    }
+}
+
+/// A module operation through HTTP: an injected refusal, a replay, or the operation itself.
+fn run_op(s: &mut State, req: &Request, who: &str, op: &str, key: Option<String>) -> Response {
+    let who = who.to_string();
+    if let Some((error_id, status, times)) = s.fail_ops.get_mut(op)
+        && *times > 0
+    {
+        *times -= 1;
+        return refuse(
+            *status,
+            &error_id.clone(),
+            "refused by the mock (test control)",
+        );
+    }
+    let secret = flotte_logic::op_def(op).is_some_and(|d| d.secret_result);
+    if let Some(k) = &key
+        && let Some((status, body)) = s.replay.get(&(who.clone(), k.clone()))
+    {
+        if secret {
+            return refuse(
+                409,
+                "idempotency.secret_result",
+                "the answer carried a secret and is not kept",
+            );
+        }
+        return Response {
+            status: *status,
+            body: body.clone(),
+            replay: true,
+        };
+    }
+    let params = if req.body.is_null() {
+        json!({})
+    } else {
+        req.body.clone()
+    };
+    let browser = token(req).is_some_and(|t| s.browser.contains(t));
+    let r = match s.k.call_as(&who, op, params, Via::Request, browser) {
+        Ok(v) => ok(v),
+        Err(e) => fail(&e),
+    };
+    // as the kernel: only a successful answer is kept; a secret one never, only that the key
+    // was used
+    if let Some(k) = key
+        && r.status == 200
+    {
+        let kept = if secret { Value::Null } else { r.body.clone() };
+        s.replay.insert((who, k), (r.status, kept));
+    }
+    r
+}
+
+/// The kernel's other routes.
+fn handle_rest(s: &mut State, req: &Request, who: &str, p: &[&str]) -> Response {
+    let who = who.to_string();
+    match (req.method.as_str(), p) {
         ("POST", ["v1", "modules", _, "ops", _]) => {
             refuse(404, "module.unknown", "only the fleet module is mocked")
         }
@@ -685,11 +860,17 @@ fn events(shared: &Shared, req: &Request, name: &str) -> Response {
                     Err(e) => return fail(&e),
                 }
             }
-            s.k.events(&who, name, cursor)
+            (s.k.events(&who, name, cursor), s.mute_events)
         };
         match r {
-            Err(e) => return fail(&e),
-            Ok((list, next)) => {
+            (Err(e), _) => return fail(&e),
+            // muted: no events, and the cursor stays where it was
+            (Ok(_), true) => {
+                if Instant::now() >= until {
+                    return ok(json!({ "events": [], "next": cursor }));
+                }
+            }
+            (Ok((list, next)), false) => {
                 if !list.is_empty() || Instant::now() >= until {
                     return ok(json!({ "events": list, "next": next }));
                 }
@@ -709,6 +890,22 @@ fn serve(shared: Shared, mut stream: TcpStream) {
         return;
     };
     let p = split(&req.path);
+    if let ("POST", ["v1", "modules", "flotte", "ops", op]) = (req.method.as_str(), p.as_slice()) {
+        // a wait asked for by the test control, outside the lock
+        let ms = {
+            let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+            match s.delays.get_mut(*op) {
+                Some((ms, n)) if *n > 0 => {
+                    *n -= 1;
+                    *ms
+                }
+                _ => 0,
+            }
+        };
+        if ms > 0 {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+    }
     let r = match (req.method.as_str(), p.as_slice()) {
         ("GET", ["v1", "filters", name, "events"]) => events(&shared, &req, name),
         _ => handle(&mut shared.lock().unwrap_or_else(|e| e.into_inner()), &req),
@@ -738,6 +935,11 @@ fn main() {
         last_tick: start_clock,
         streams_full: false,
         fail_lists: None,
+        hooks: Vec::new(),
+        fail_ops: BTreeMap::new(),
+        delays: BTreeMap::new(),
+        mute_events: false,
+        ops_log: Vec::new(),
     }));
     let listener = TcpListener::bind(&listen).unwrap_or_else(|e| {
         eprintln!("cannot listen on {listen}: {e}");
