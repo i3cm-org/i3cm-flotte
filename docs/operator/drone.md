@@ -1,6 +1,6 @@
 # The fleet drone (manual start)
 
-> **Version 0.4.2, before 1.0.** The drone needs kernel 0.12.7 or later.
+> **Version 0.4.3, before 1.0.** The drone needs kernel 0.12.7 or later.
 > The drone is tested in CI between the kernel mock
 > (`tests/mock-kernel/`) and a real pane host.
 

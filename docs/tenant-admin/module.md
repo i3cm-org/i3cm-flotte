@@ -1,7 +1,7 @@
 # The module `flotte`: profiles and rights
 
-> **Version 0.4.2, before 1.0.** The module needs kernel 0.12.7 or later. What changed in this
-> version: [../release-notes/0.4.2.md](../release-notes/0.4.2.md).
+> **Version 0.4.3, before 1.0.** The module needs kernel 0.12.7 or later. What changed in this
+> version: [../release-notes/0.4.3.md](../release-notes/0.4.3.md).
 
 This page is for tenant administrators and fleet administrators: who sees fleets, who starts
 sessions, who sees a pane and types into it.

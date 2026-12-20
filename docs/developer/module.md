@@ -1,12 +1,12 @@
 # The module `flotte`: types, operations, profiles
 
-> **Version 0.4.2, before 1.0.** The module needs kernel 0.12.7 or later (WIT
+> **Version 0.4.3, before 1.0.** The module needs kernel 0.12.7 or later (WIT
 > `i3cm:module@0.11.0`: pane routes, `directOnly`, `humanOnly`, `secretResult`, agent accounts of
 > a module that its carrier can delete; the frame that opens pages by level; the command line
 > `i3cm op`). Its logic, the drone's control part and the pages are tested against
 > `tests/mock-kernel/`, a small stand-in for the kernel's HTTP API. The mock does not answer
 > `module.upgrade_pending` or `module.no_runtime`. Names and formats may still change before 1.0.
-> What changed in this version: [../release-notes/0.4.2.md](../release-notes/0.4.2.md).
+> What changed in this version: [../release-notes/0.4.3.md](../release-notes/0.4.3.md).
 
 The module keeps fleets of agent sessions as kernel objects. A pane is read and typed into only
 through the kernel, with the kernel's rights and audit; the fleet's drone types only what it read
