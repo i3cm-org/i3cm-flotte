@@ -1182,6 +1182,66 @@ class RedeemCode(unittest.TestCase):
         self.assertEqual(self.redeem(), (200, {"exit": 0}))
         self.assertTrue(os.path.isfile(os.path.join(self.ph.home("alpha"), ".config", "i3cm", "token")))
 
+    def trace(self) -> list[dict]:
+        lines = []
+        for line in self.ph.output().splitlines():
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(entry, dict):
+                lines.append(entry)
+        return lines
+
+    def test_a_client_that_left_gets_one_line_and_no_traceback(self):
+        self.kernel.redeem = (200, {"account": ACCOUNT_ID, "token": CANARY, "expires": "2027-03-01T00:00:00Z"})
+        reached, left = threading.Event(), threading.Event()
+
+        def wait_until_the_client_left():
+            reached.set()
+            left.wait(10)
+        self.kernel.on_redeem = wait_until_the_client_left
+        now = int(time.time() * 1000)
+        body = json.dumps({"slot": 0, "account": ACCOUNT_ID, "code": CODE, "via": "kernel",
+                           "issuedAt": now, "notAfter": now + 10_000}).encode("utf-8")
+        s = self.ph.connect()
+        s.sendall(b"PUT /v1/agents/alpha/redeem-code HTTP/1.0\r\nHost: panehost\r\n"
+                  b"Content-Type: application/json\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+        self.assertTrue(reached.wait(10), "the enroller reached the kernel")
+        # the client gives up while the pane host is still at work
+        s.close()
+        left.set()
+        gone = wait_for(lambda: [e for e in self.trace() if e.get("event") == "client gone"])
+        self.assertTrue(gone, self.ph.output())
+        self.assertEqual(len(gone), 1, gone)
+        self.assertEqual((gone[0]["method"], gone[0]["path"], gone[0]["status"]),
+                         ("PUT", "/v1/agents/alpha/redeem-code", 200))
+        out = self.ph.output()
+        self.assertNotIn("Traceback", out)
+        self.assertNotIn("BrokenPipeError", out)
+        self.assertNotIn("ConnectionResetError", out)
+        self.assertNotIn(CODE, out)
+        self.assertNotIn(CANARY, out)
+        # the pane host goes on answering
+        self.assertEqual(self.ph.call("GET", "/v1/health")[0], 200)
+
+    def test_a_refusal_names_its_reason_in_the_trace(self):
+        now = int(time.time() * 1000)
+        self.assertEqual(self.redeem(issuedAt=now - 20_000, notAfter=now - 10_000)[0], 409)
+        self.assertEqual(self.ph.call("DELETE", "/v1/agents/alpha")[0], 404)
+        time.sleep(0.01)
+        self.assertEqual(self.redeem(issuedAt=now, notAfter=now + 30_000)[0], 409)
+        lines = [(e.get("method"), e.get("path"), e.get("status"), e.get("error")) for e in self.trace()
+                 if "status" in e]
+        self.assertEqual(lines, [("PUT", "/v1/agents/alpha/redeem-code", 409, "stale"),
+                                 ("DELETE", "/v1/agents/alpha", 404, "not_found"),
+                                 ("PUT", "/v1/agents/alpha/redeem-code", 409, "removed")], self.ph.output())
+        out = self.ph.output()
+        self.assertNotIn("description", out)
+        self.assertNotIn("ran out of time", out)
+        self.assertNotIn("Traceback", out)
+        self.assertNotIn(CODE, out)
+
     def test_a_removal_waits_for_a_running_redemption_and_wipes_its_token(self):
         self.kernel.redeem = (200, {"account": ACCOUNT_ID, "token": CANARY, "expires": "2027-03-01T00:00:00Z"})
         answers: list = []

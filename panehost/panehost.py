@@ -522,6 +522,10 @@ def _known_path(parts: list[str]) -> bool:
     return len(parts) == 3 and parts[0] == "agents" and parts[2] in ("wake", "redeem-code")
 
 
+# A client that closed its end, or stopped reading, before it got its answer.
+CLIENT_GONE = (BrokenPipeError, ConnectionResetError, TimeoutError)
+
+
 class _Handler(BaseHTTPRequestHandler):
     host: PaneHost
     protocol_version = "HTTP/1.0"
@@ -535,13 +539,23 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
-    def send_response(self, code, message=None):
-        # The pane host's own trace of changing calls; never with a body.
-        if getattr(self, "command", None) not in ("GET", None, ""):
-            print(json.dumps({"ts": _now(),
-                              "method": self.command, "path": urlsplit(self.path).path[:120],
-                              "status": code}), flush=True)
-        super().send_response(code, message)
+    def handle(self) -> None:
+        try:
+            super().handle()
+        except CLIENT_GONE:
+            # The client closed the connection while its request was read: one line, no traceback.
+            self.close_connection = True
+            self._trace({"event": "client gone"})
+
+    def _trace(self, line: dict) -> None:
+        """Write one trace line: method, path, status and error code; never a body, never a description."""
+        out = {"ts": _now(), **{k: v for k, v in line.items() if k == "event"}}
+        command = getattr(self, "command", None)
+        if command:
+            out["method"] = command
+            out["path"] = urlsplit(getattr(self, "path", "")).path[:120]
+        out.update({k: v for k, v in line.items() if k != "event"})
+        print(json.dumps(out), flush=True)
 
     def send_error(self, code, message=None, explain=None):
         # Malformed request lines and headers: a JSON error like every other one.
@@ -555,11 +569,22 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _reply(self, status: int, body) -> None:
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        line: dict = {"status": status}
+        if isinstance(body, dict) and isinstance(body.get("error"), str):
+            line["error"] = body["error"][:40]
+        # The pane host's own trace of changing calls, written before the answer; GET calls are not traced.
+        if getattr(self, "command", None) not in ("GET", None, ""):
+            self._trace(line)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except CLIENT_GONE:
+            # The client gave up before the answer: nothing to send it, one line, no traceback.
+            self.close_connection = True
+            self._trace({"event": "client gone", **line})
 
     def _body(self) -> dict:
         if self.headers.get("Transfer-Encoding"):
@@ -611,6 +636,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._reply(400, {"error": "invalid", "description": str(exc)[:200]})
         except TmuxError as exc:
             self._reply(502, {"error": "tmux", "description": str(exc)[:200]})
+        except (BrokenPipeError, ConnectionResetError):
+            # The client closed while its body was read: no one to answer.
+            self.close_connection = True
+            self._trace({"event": "client gone"})
         except Exception:  # noqa: BLE001 - never leak a traceback to the client
             self._reply(500, {"error": "internal", "description": "internal error"})
 

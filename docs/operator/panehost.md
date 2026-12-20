@@ -1,7 +1,7 @@
 # Running the pane host of the flotte module
 
 > **Under development.** The pane host of the i3cm module `flotte`
-> (`i3cm-flotte-panehost`, version `0.4.2`) is released with the module. Its
+> (`i3cm-flotte-panehost`, version `0.4.3`) is released with the module. Its
 > only client is the fleet drone ([drone.md](drone.md)). In this stage all
 > sessions of a fleet run under one user id, so it serves test sessions only.
 > For `fleetd` 0.3.0 see [README.md](README.md).
@@ -130,8 +130,15 @@ Typing there bypasses every check of the module.
 ## Logs
 
 For every call that is not a `GET`, the pane host prints one JSON line with
-time, method, path and status to standard output, without the body. It says
-nothing about the caller, which is always the fleet's control program.
+time, method, path and status to standard output, without the body. A refused
+call also carries its error code (`"error": "stale"`, for example), never the
+description. It says nothing about the caller, which is always the fleet's
+control program.
+
+When the caller has closed the connection before the answer (for example a
+drone that gave up on a pane host that was held), the pane host prints one line
+with `"event": "client gone"`, the method, path, status and error code it could
+not send, and no traceback.
 
 ## Limits of this stage
 
