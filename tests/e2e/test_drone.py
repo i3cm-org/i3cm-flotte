@@ -358,8 +358,10 @@ class DroneTests(World):
         self.wait_state(self.op, session, "running", timeout=10)
 
     def test_a_failed_first_read_of_open_jobs_is_repeated(self):
-        """When reading the open jobs fails once at start, the drone reads them again soon,
-        instead of waiting for events after a head it never read up to."""
+        """When reading the open jobs fails at start, the drone reads them again soon, instead of
+        waiting a long poll (30 s) for events after a head it never read up to. The client tries
+        a read three times (pauses of 4 s and 8 s) before it gives up, so the list fails three
+        times; the drone then sets up again 2 s later."""
         p = self.running_drone()
         r = self.add_agent("theta", "shell")
         session, acct = r["session"], self.agent_account["id"]
@@ -371,7 +373,7 @@ class DroneTests(World):
                                    {"keys": "typed-before-a-failed-read", "enter": True}, token=self.op["token"])
         self.assertEqual(status, 200, v)
         job = v["job"]
-        self.ctl("fail-lists", {"type": "flotte:Job", "times": 1})
+        self.ctl("fail-lists", {"type": "flotte:Job", "times": 3})
         began = time.monotonic()
         p = self.start_drone()
 
@@ -379,8 +381,8 @@ class DroneTests(World):
             s, j = self.http.call("GET", f"/v1/objects/{job}", token=self.op["token"])
             return j["parts"][0]["attributes"]["state"] if s == 200 else None
 
-        self.assertTrue(wait_for(lambda: job_state() == "done", timeout=15), self.output(p))
-        self.assertLess(time.monotonic() - began, 15)
+        self.assertTrue(wait_for(lambda: job_state() == "done", timeout=25), self.output(p))
+        self.assertLess(time.monotonic() - began, 25)
         self.assertIn("open jobs:", self.output(p))
         self.assertTrue(wait_for(lambda: "typed-before-a-failed-read" in (self.pane(acct)[1].get("text") or ""),
                                  timeout=5), self.output(p))
