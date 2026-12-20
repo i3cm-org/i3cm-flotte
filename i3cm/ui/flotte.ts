@@ -238,7 +238,7 @@ export const DELIVER_AGAIN = ["host_down", "not_writable", "rate_limited", "reje
 /** Enrolment errors the page explains in its own words. */
 const ENROLL_ERRORS = [
   "stale_key", "code_expired", "host_down", "wrong_account", "not_writable", "token_lost",
-  "rate_limited", "rejected", "drone_timeout", "not_joined", "unknown",
+  "rate_limited", "rejected", "drone_timeout", "not_joined", "outcome_unknown",
 ];
 
 /** Whether a code can be delivered to an agent now: its session is stopped or exited, the fleet
@@ -288,7 +288,7 @@ const MODULE_ERRORS = [
 
 /** Reasons of `flotte.bad_account` with a text of their own. */
 const BAD_ACCOUNT_REASONS = [
-  "account", "notLinker", "notSponsorRequest", "notSponsor", "profileGrants", "foreignRoom", "admin",
+  "account", "notA2aAccount", "notSponsorRequest", "notSponsor", "profileGrants", "foreignRoom", "admin",
   "guardian", "reserved", "delegated", "assign",
 ];
 

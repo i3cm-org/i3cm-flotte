@@ -3814,14 +3814,22 @@ fn linking_again_and_after_the_assignment_ended() {
     let before = f.agent_assignments();
     let r = ok(f.link(&f.t.admin, json!({})));
     assert!(r.get("unchanged").is_none(), "the id is written again");
-    assert_eq!(f.agent_assignments(), before, "the kernel's state decides");
-    assert_eq!(f.attr("accountAssignment"), json!(before[0]));
-    // an assignment made outside the module for the same account counts as the binding's
-    let extra = f.t.k.assign("flotte:agent", &f.acc, &f.room());
-    f.t.k.unassign(&before[0]);
-    ok(f.link(&f.t.admin, json!({})));
-    assert_eq!(f.agent_assignments(), vec![extra.clone()]);
-    assert_eq!(f.attr("accountAssignment"), json!(extra));
+    // on an account of another module through a new assignment, which ends the earlier one
+    assert_eq!(r["relinked"], json!(true));
+    let after = f.agent_assignments();
+    assert_eq!(after.len(), 1, "the kernel's state decides");
+    assert_ne!(after, before);
+    assert_eq!(f.attr("accountAssignment"), json!(after[0]));
+    // an assignment made outside the module for the same account counts as standing: the
+    // binding moves to a new one, and exactly one remains
+    let _outside = f.t.k.assign("flotte:agent", &f.acc, &f.room());
+    f.t.k.unassign(&after[0]);
+    let r = ok(f.link(&f.t.admin, json!({})));
+    assert_eq!(r["relinked"], json!(true));
+    let one = f.agent_assignments();
+    assert_eq!(one.len(), 1);
+    assert_eq!(f.attr("accountAssignment"), json!(one[0]));
+    let extra = one[0].clone();
     // one for another account at the room ends when the account is bound anew
     let stray = f.t.k.agent_account("stray");
     let stray_asg = f.t.k.assign("flotte:agent", &stray, &f.room());
@@ -4149,26 +4157,59 @@ fn the_way_to_redeem_follows_the_origin() {
 }
 
 #[test]
-fn only_the_linker_changes_the_ids() {
+fn the_ids_change_only_through_the_sponsor() {
     let f = F::new();
     ok(f.link(
         &f.t.admin,
         json!({ "a2aAgent": A2A_AGENT, "a2aMember": MEMBER, "waker": f.t.drone }),
     ));
     let v = f.t.version(&f.agent);
-    for k in ["a2aAgent", "a2aMember", "waker"] {
-        let e = err_of(f.link(&f.admin2, json!({ k: MEMBER2 })));
+    let before = f.agent_assignments();
+    // someone who is not the sponsor: the kernel refuses, with or without other ids
+    for extra in [
+        json!({}),
+        json!({ "a2aMember": MEMBER2 }),
+        json!({ "waker": MEMBER2 }),
+    ] {
+        let e = err_of(f.link(&f.admin2, extra.clone()));
         assert_eq!(reason(&e).0, "flotte.bad_account");
-        assert_eq!(reason(&e).1, json!("notLinker"), "{k}");
+        assert_eq!(reason(&e).1, json!("notSponsorRequest"), "{extra}");
     }
     assert_eq!(f.t.version(&f.agent), v);
-    ok(f.link(
+    assert_eq!(f.agent_assignments(), before);
+    // the sponsor who linked it changes ids through a new assignment
+    let r = ok(f.link(
         &f.t.admin,
         json!({ "a2aAgent": MEMBER2, "a2aMember": MEMBER2, "waker": MEMBER2 }),
     ));
+    assert_eq!(r["relinked"], json!(true));
     assert_eq!(f.attr("a2aAgent"), json!(MEMBER2));
     assert_eq!(f.attr("a2aMember"), json!(MEMBER2));
     assert_eq!(f.attr("wakerDrone"), json!(MEMBER2));
+    assert_eq!(f.agent_assignments().len(), 1);
+    assert_ne!(f.agent_assignments(), before);
+    // the same call again changes nothing
+    let r = ok(f.link(
+        &f.t.admin,
+        json!({ "a2aAgent": MEMBER2, "a2aMember": MEMBER2, "waker": MEMBER2 }),
+    ));
+    assert_eq!(r["unchanged"], json!(true));
+}
+
+#[test]
+fn ids_of_the_messaging_module_only_for_accounts_of_another_module() {
+    let f = F::new();
+    // an account of a tenant administrator
+    let tenant = f.t.k.agent_account("tenant-made");
+    let v = f.t.version(&f.agent);
+    let e = err_of(f.t.k.call(
+        &f.t.admin,
+        "linkAccount",
+        json!({ "agent": f.agent, "account": tenant, "a2aMember": MEMBER }),
+        Via::Request,
+    ));
+    assert_eq!(reason(&e).1, json!("notA2aAccount"));
+    assert_eq!(f.t.version(&f.agent), v);
 }
 
 #[test]
@@ -4284,13 +4325,37 @@ fn a_claimed_enrolment_that_is_never_reported() {
     ok(f.t.k.schedule());
     assert_eq!(f.t.job_attr(&job, "state"), json!("unknown"));
     assert_eq!(f.attr("enroll"), json!("failed"));
-    assert_eq!(f.attr("enrollError"), json!("unknown"));
+    assert_eq!(f.attr("enrollError"), json!("outcome_unknown"));
     assert_eq!(f.attr("sealedCode"), Value::Null);
-    // an open one the drone never takes
-    let job = s(&ok(f.deliver(Some(SEALED))), "job");
-    let _ = job;
-    f.t.k.advance(crate::rules::LATE_REPORT_MS);
+    // a late report closes the job and writes the agent: it is the newest enrolment
+    ok(f.t.k.call(
+        &f.t.drone,
+        "reportJob",
+        json!({ "job": job, "outcome": "done" }),
+        Via::Request,
+    ));
+    assert_eq!(f.attr("enroll"), json!("enrolled"));
+    // a late report on an older job leaves a newer delivery alone
+    let older = s(&ok(f.deliver(Some(SEALED))), "job");
+    f.claim(&older);
+    f.t.k.advance(crate::rules::CLAIM_TIMEOUT_MS + 1_000);
     ok(f.t.k.schedule());
+    let newer = s(&ok(f.deliver(Some(SEALED))), "job");
+    assert_eq!(f.attr("enroll"), json!("delivered"));
+    ok(f.t.k.call(
+        &f.t.drone,
+        "reportJob",
+        json!({ "job": older, "outcome": "failed", "error": "code_expired" }),
+        Via::Request,
+    ));
+    assert_eq!(f.attr("enroll"), json!("delivered"));
+    assert_eq!(f.t.job_attr(&newer, "state"), json!("open"));
+    // an open one the drone never takes ends as drone_timeout, with the code dropped
+    f.t.k.advance(crate::rules::ENROLL_OPEN_TIMEOUT_MS + 1_000);
+    ok(f.t.k.schedule());
+    assert_eq!(f.t.job_attr(&newer, "state"), json!("failed"));
+    assert_eq!(f.attr("enrollError"), json!("drone_timeout"));
+    assert_eq!(f.attr("sealedCode"), Value::Null);
 }
 
 #[test]
@@ -4311,8 +4376,13 @@ fn a_new_sponsor_is_shown_and_takes_over() {
     assert_eq!(now.len(), 1);
     assert_ne!(now, old);
     // the old sponsor no longer changes the ids
+    let v = f.t.version(&f.agent);
     let e = err_of(f.link(&f.t.admin, json!({ "a2aMember": MEMBER2 })));
-    assert_eq!(reason(&e).1, json!("notLinker"));
+    assert_eq!(reason(&e).1, json!("notSponsorRequest"));
+    let e = err_of(f.link(&f.t.admin, json!({})));
+    assert_eq!(reason(&e).1, json!("notSponsorRequest"));
+    assert_eq!(f.t.version(&f.agent), v);
+    assert_eq!(f.agent_assignments(), now);
     // the carrier that cannot read the sponsor writes nothing
     f.t.k.w.borrow_mut().hide_sponsor = true;
     f.t.k.set_sponsor(&f.acc, &f.t.admin);

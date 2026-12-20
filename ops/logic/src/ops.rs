@@ -983,8 +983,8 @@ fn bad_account(account: &str, reason: &str, kernel_error: Option<&str>) -> Strin
         "account" => {
             "Name an active agent account (not a drone, not one a person invited, not one this module made) that you can see and that no other agent of a fleet uses."
         }
-        "notLinker" => {
-            "Only whoever linked this account changes its ids; the account's sponsor takes the binding over by calling linkAccount with their own token."
+        "notA2aAccount" => {
+            "Ids of the a2a module (a2aAgent, a2aMember, waker) belong to accounts another module made; leave them out for this account."
         }
         "notSponsorRequest" => {
             "Only the account's sponsor binds an account another module made, from the command line (`i3cm op`) with a token of their own, not from a browser session."
@@ -1044,12 +1044,12 @@ fn assign_agent_profile(sys: &dyn Host, ctx: &Ctx, account: &str) -> Result<Stri
 /// itself, with its own token.
 ///
 /// The ids `a2aAgent`, `a2aMember` and `waker` (of the messaging module, as the sponsor got them)
-/// are kept as given, never checked against that module. Whoever made the current assignment
-/// (`linkedBy`) changes them on the same binding. Anyone else is the account's sponsor only if
-/// the kernel says so: for an account of another module the call assigns anew, and when the
-/// kernel takes it, the caller becomes `linkedBy` (a new sponsor takes the binding over) and the
-/// earlier assignment ends; when it refuses, nothing changes (`notLinker` when the caller asked to
-/// change an id, `unchanged` otherwise).
+/// are kept as given, never checked against that module, and only for an account another module
+/// made (`notA2aAccount` otherwise). On such an account every change goes through a new
+/// assignment, which the kernel takes only at the request of the account's sponsor of today:
+/// the caller becomes `linkedBy` (a new sponsor takes the binding over, `relinked`), and the
+/// earlier assignment ends; when the kernel refuses, nothing changes and the answer is its
+/// reason. Whether the assignment stands is read from the kernel, not from the id the agent keeps.
 pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
     let agent_id = param(p, "agent")?;
     let account = param(p, "account")?;
@@ -1086,6 +1086,11 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
                 ));
             }
         }
+    }
+    // the ids of the messaging module belong to accounts another module made
+    if !foreign_origin(&origin) && (a2a_agent.is_some() || a2a_member.is_some() || waker.is_some())
+    {
+        return Err(bad_account(account, "notA2aAccount", None));
     }
     let stored_origin = if origin.is_empty() {
         "tenant".to_string()
@@ -1125,48 +1130,28 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
             held[0].clone()
         };
         let kept = attr_str(&ctx.agent, AGENT, "accountAssignment") == current;
-        if linker == me {
-            if differs.is_empty() && kept {
-                let mut r = answer(&current);
-                r["unchanged"] = json!(true);
-                return Ok(r);
-            }
-            let mut attrs = Map::new();
-            attrs.insert("accountAssignment".into(), json!(current));
-            for (k, v) in &differs {
-                attrs.insert((*k).into(), json!(v));
-            }
-            sys.order(&json!([update(agent_id, AGENT, Value::Object(attrs))]))?;
-            return Ok(answer(&current));
-        }
-        // someone else: for an account of another module, the kernel tells whether it is the
-        // sponsor; for any other account a new assignment would prove nothing
-        if !foreign_origin(&origin) && differs.is_empty() {
+        let foreign = foreign_origin(&origin);
+        // nothing to change for whoever linked it; nothing to take over for anyone else on an
+        // account whose sponsor the kernel does not check
+        if differs.is_empty() && kept && (linker == me || !foreign) {
             let mut r = answer(&current);
             r["unchanged"] = json!(true);
             return Ok(r);
         }
-        if !foreign_origin(&origin) {
-            return Err(bad_account(account, "notLinker", None));
+        if !foreign {
+            // an account of a tenant administrator carries no ids: only the id of its
+            // assignment, if the agent lost it
+            sys.order(&json!([update(
+                agent_id,
+                AGENT,
+                json!({ "accountAssignment": current })
+            )]))?;
+            return Ok(answer(&current));
         }
-        let asg = match assign_agent_profile(sys, &ctx, account) {
-            Ok(a) => a,
-            // the kernel's refusal is the operation's error: a failed order of the module's
-            // code is never taken as an answer
-            Err(e) if error_id(&e) == "flotte.bad_account" => {
-                if differs.is_empty() {
-                    return Err(e);
-                }
-                let kernel = serde_json::from_str::<Value>(&e)
-                    .ok()
-                    .and_then(|v| v.pointer("/params/reason").cloned());
-                let mut err: Value = serde_json::from_str(&bad_account(account, "notLinker", None))
-                    .unwrap_or_default();
-                err["params"]["kernelReason"] = kernel.unwrap_or(Value::Null);
-                return Err(err.to_string());
-            }
-            Err(e) => return Err(e),
-        };
+        // an account of another module: every change goes through a new assignment, which the
+        // kernel takes only at the request of the account's sponsor of today; its refusal is the
+        // operation's error, and the earlier assignment stands
+        let asg = assign_agent_profile(sys, &ctx, account)?;
         let mut ops: Vec<Value> = at_room
             .iter()
             .filter(|x| **x != asg)
@@ -1188,6 +1173,16 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
         r["relinked"] = json!(true);
         return Ok(r);
     }
+    // another account: a code being redeemed for the earlier one is waited for, an open one is
+    // closed (it was sealed for the earlier account)
+    let enrolments = if same {
+        Vec::new()
+    } else {
+        pending_enrolments(sys, &ctx.session_id)?
+    };
+    if let Some(j) = enrolments.iter().find(|j| job_state(j) != JobState::Open) {
+        return Err(enroll_pending(agent_id, &id_of(j)));
+    }
     // a new assignment: first the assignment, then the binding, last an old account the module
     // made is deleted
     let asg = assign_agent_profile(sys, &ctx, account)?;
@@ -1199,6 +1194,16 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
         .map(|x| json!({ "op": "delete", "id": x }))
         .collect();
     ops.extend(bind_account_ops(&ctx, account));
+    if !enrolments.is_empty() {
+        let t = now(sys)?;
+        for j in &enrolments {
+            ops.push(update(
+                &id_of(j),
+                JOB,
+                json!({ "state": "failed", "error": "rejected", "closedAt": time::iso(t) }),
+            ));
+        }
+    }
     let mut attrs = json!({
         "accountAssignment": asg, "linkedBy": me, "accountOrigin": stored_origin,
         "accountActive": true, "sponsorChanged": false,
@@ -1308,7 +1313,17 @@ pub fn deliver_code(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
         }
     }
     let mut ops = vec![update(agent_id, AGENT, attrs)];
-    ops.extend(job_ops("job", &ctx, "enroll", &caller.me(), t, json!({})));
+    let account = first_ref(&ctx.agent, "account").unwrap_or_default();
+    // the job keeps the account it is for (an id, no secret): a report on it writes the agent
+    // only while that account is still bound
+    ops.extend(job_ops(
+        "job",
+        &ctx,
+        "enroll",
+        &caller.me(),
+        t,
+        json!({ "payload": account }),
+    ));
     let r = sys.order(&json!(ops))?;
     Ok(json!({ "agent": agent_id, "job": created(&r, "job"), "enroll": "delivered" }))
 }
@@ -1978,7 +1993,13 @@ pub fn report_job(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
             .unwrap_or_else(|| attr_str(&ctx.session, SESSION, "paneRef"));
         ops.extend(screen_ops(&ctx, text, &r, t));
     }
-    if kind == "enroll" && attr_str(&ctx.agent, AGENT, "state") == "active" {
+    if kind == "enroll" && writes_agent(sys, &job, &ctx)? {
+        // a code redeemed for an account of the messaging module without a word on joining was
+        // not redeemed at its gateway: the agent is no member
+        let joined = match joined {
+            None if attr_str(&ctx.agent, AGENT, "accountOrigin") == "module:a2a" => Some(false),
+            j => j,
+        };
         ops.push(update(
             &ctx.agent_id,
             AGENT,
@@ -1989,6 +2010,26 @@ pub fn report_job(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
     Ok(
         json!({ "job": job_id, "state": to.as_str(), "session": ctx.session_id, "sessionState": new_state.unwrap_or(old) }),
     )
+}
+
+/// Whether the report on a job `enroll` writes the agent: only while it is active, still bound to
+/// the account the job was for, and this is its newest job `enroll`. A late report on a job the
+/// schedule set `unknown` closes the job and leaves a newer delivery alone.
+fn writes_agent(sys: &dyn Host, job: &Value, ctx: &Ctx) -> Result<bool, String> {
+    if attr_str(&ctx.agent, AGENT, "state") != "active" {
+        return Ok(false);
+    }
+    let for_account = attr_str(job, JOB, "payload");
+    if !for_account.is_empty()
+        && first_ref(&ctx.agent, "account").as_deref() != Some(for_account.as_str())
+    {
+        return Ok(false);
+    }
+    let key = |j: &Value| (job_times(j).requested, id_of(j));
+    let mine = key(job);
+    Ok(!session_jobs(sys, &ctx.session_id)?
+        .iter()
+        .any(|j| attr_str(j, JOB, "kind") == "enroll" && key(j) > mine))
 }
 
 /// The agent's enrolment after its job: enrolled (with `not_joined` when the gateway redeemed the
@@ -2323,7 +2364,7 @@ pub fn tick(h: &dyn Host, _p: &Value) -> Result<Value, String> {
                         .and_then(|s| first_ref(&s, "agent"))
                 {
                     let e = err.unwrap_or(match to {
-                        JobState::Unknown => "unknown",
+                        JobState::Unknown => "outcome_unknown",
                         _ => "drone_timeout",
                     });
                     let m = agents.entry(agent).or_default();
