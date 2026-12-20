@@ -23,6 +23,14 @@ type Assign = "person" | "account" | "data";
  * `delete` or `freeze`; the snapshot (`Screen`) and the jobs with the wording of inputs (`Job`)
  * are read only by holders of a pane profile at the agent's room. */
 export const profiles: (ProfileDef & { assign?: Assign })[] = [
+  /** At a fleet's room or at `flotte`: sees the fleet, its agents and their sessions' states, and
+   * reads and works on the module's tasks (`tasks:Task` with the role `flotte:fleetOperator` at
+   * agents and fleets): the role responsible for what people must do at a fleet. It starts and
+   * types nothing; give it with `operator` or `fleetAdmin`. */
+  { name: "fleetOperator", assign: "person", rights: [
+    { sign: "+", art: ["read"], types: ["flotte:Fleet", "flotte:Agent", "flotte:Session"], room: "flotte" },
+    { sign: "+", art: ["read", "write"], types: ["tasks:Task"], room: "flotte" },
+  ] },
   /** At a fleet's room: sees the fleet, its agents and their sessions' states. */
   { name: "viewer", assign: "person", rights: [
     { sign: "+", art: ["read"], types: ["flotte:Fleet", "flotte:Agent", "flotte:Session"], room: "flotte" },
@@ -39,28 +47,31 @@ export const profiles: (ProfileDef & { assign?: Assign })[] = [
   { name: "fleetAdmin", assign: "person", rights: [
     { sign: "+", art: ["read"], types: ["flotte:Fleet", "flotte:Agent", "flotte:Session"], room: "flotte" },
     { sign: "+", art: ["create"], types: ["flotte:AdminRight"], room: "flotte" },
+    { sign: "+", art: ["read", "write"], types: ["tasks:Task"], room: "flotte" },
   ] },
   /** At an agent's room, assigned by `sharePane` (mode read): reads the snapshot. */
   { name: "paneViewer", assign: "data", rights: [
     { sign: "+", art: ["read"], types: ["flotte:Session", "flotte:Screen"], room: "flotte" },
   ] },
   /** At an agent's room, assigned by `sharePane` (mode write): reads the snapshot and the jobs,
-   * types into the pane (`write` on the session). */
+   * types into the pane. The kernel's input route asks `write` on every type the session carries,
+   * so the profile writes the job parts too; `guard` refuses every write of them but the
+   * carrier's. */
   { name: "paneWriter", assign: "data", rights: [
-    { sign: "+", art: ["read"], types: ["flotte:Session", "flotte:Screen", "flotte:Job"], room: "flotte" },
-    { sign: "+", art: ["write"], types: ["flotte:Session"], room: "flotte" },
+    { sign: "+", art: ["read"], types: ["flotte:Session", "flotte:Screen", "flotte:Job", "flotte:ScreenJob"], room: "flotte" },
+    { sign: "+", art: ["write"], types: ["flotte:Session", "flotte:Job", "flotte:ScreenJob"], room: "flotte" },
   ] },
   /** At an agent's room, assigned by `startSession` to whoever started the run: as paneWriter;
    * stops the session and passes the right on to people. */
   { name: "paneOwner", assign: "data", rights: [
-    { sign: "+", art: ["read"], types: ["flotte:Session", "flotte:Screen", "flotte:Job"], room: "flotte" },
-    { sign: "+", art: ["write"], types: ["flotte:Session"], room: "flotte" },
+    { sign: "+", art: ["read"], types: ["flotte:Session", "flotte:Screen", "flotte:Job", "flotte:ScreenJob"], room: "flotte" },
+    { sign: "+", art: ["write"], types: ["flotte:Session", "flotte:Job", "flotte:ScreenJob"], room: "flotte" },
     { sign: "+", art: ["create"], types: ["flotte:ShareRight"], room: "flotte" },
   ] },
   /** At a fleet's room, assigned by `bindDrone` to the fleet's drone account: reads the fleet's
    * objects, claims and reports jobs, reports states. */
   { name: "drone", assign: "account", rights: [
-    { sign: "+", art: ["read"], types: ["flotte:Fleet", "flotte:Agent", "flotte:Session", "flotte:Screen", "flotte:Job"], room: "flotte" },
+    { sign: "+", art: ["read"], types: ["flotte:Fleet", "flotte:Agent", "flotte:Session", "flotte:Screen", "flotte:Job", "flotte:ScreenJob"], room: "flotte" },
     { sign: "+", art: ["create"], types: ["flotte:DroneRight"], room: "flotte" },
   ] },
   /** At an agent's room, assigned by the module to the agent's own account (`createAccount`,
@@ -78,7 +89,7 @@ export const profiles: (ProfileDef & { assign?: Assign })[] = [
    * `account-info` that an account is one of them: the right reaches every agent account below
    * the room `flotte`. */
   { name: "system", assign: "account", selfService: "Only the module's own account holds it: it writes sessions, jobs and assignments inside the module's operations, which check who asks.", rights: [
-    { sign: "+", art: ["read", "write", "create", "delete"], types: ["flotte:Fleet", "flotte:Agent", "flotte:Session", "flotte:Screen", "flotte:Job"], room: "flotte" },
+    { sign: "+", art: ["read", "write", "create", "delete"], types: ["flotte:Fleet", "flotte:Agent", "flotte:Session", "flotte:Screen", "flotte:Job", "flotte:ScreenJob", "tasks:Task"], room: "flotte" },
     { sign: "+", art: ["read", "create", "delete"], types: ["base:Room"], room: "flotte" },
     { sign: "+", art: ["read", "grant", "delete"], types: ["base:Assignment"], room: "flotte" },
     { sign: "+", art: ["delete"], types: ["base:AgentAccount"], room: "flotte" },
@@ -127,8 +138,16 @@ export const operations: Op[] = [
   { name: "jobs", dataSource: true },
   /** Hook handler: refuses every write to the module's objects not made by its carrier. */
   { name: "guard", impersonates: ["system"], hookOnly: true },
-  /** Schedule: ages jobs, resets failed starts, deletes old jobs and removed agents. */
+  /** Schedule: ages jobs, resets failed starts, detaches old jobs, deletes removed agents. */
   { name: "tick" },
+  /** Schedules: bring the module's tasks (`tasks:Task` at agents and fleets) in step with what
+   * people must do; minutely from the module's own attributes, hourly with the state of the agent
+   * accounts the module made. They act only when the module's carrier runs them. */
+  { name: "syncTasks" },
+  { name: "syncAccountTasks" },
+  /** Upgrade hook (runs as the module's carrier): deletes the jobs of versions before 0.5.0 and
+   * settles what they left. */
+  { name: "migrate", hookOnly: true },
 ];
 
 /** The kernel finds the session of an agent account by `Session.account` and calls these two
@@ -138,13 +157,21 @@ export const operations: Op[] = [
  * type. */
 export const pane = { type: "flotte:Session", show: "showPane", keys: "sendKeys" };
 
-/** `jobs`: what the drone works on. `attention`: sessions that wait for a person. */
+/** `jobs` and `screenJobs`: sessions with a job for the drone (the attributes of the job parts,
+ * named bare as the kernel resolves them on the session). `attention`: sessions that wait for a
+ * person. `fleetTasks`: the module's open tasks, for the task list. */
 export const filters: Record<string, FilterDef> = {
-  jobs: { type: "flotte:Job", where: "state = 'open'" },
+  jobs: { type: "flotte:Session", where: "jobState = 'open'" },
+  screenJobs: { type: "flotte:Session", where: "screenState = 'open'" },
   attention: { type: "flotte:Session", where: "state in ('trust_prompt', 'auth_prompt')" },
+  fleetTasks: { type: "tasks:Task", where: "role = 'flotte:fleetOperator' and @tasks:open" },
 };
 
-export const schedules: ScheduleDef[] = [ { op: "tick", rrule: "FREQ=MINUTELY" } ];
+export const schedules: ScheduleDef[] = [
+  { op: "tick", rrule: "FREQ=MINUTELY" },
+  { op: "syncTasks", rrule: "FREQ=MINUTELY" },
+  { op: "syncAccountTasks", rrule: "FREQ=HOURLY;BYMINUTE=30" },
+];
 
 /** Pages of the module, listed in the order declared here. `main` for whoever holds a profile of
  * the module at any room (visibility only; the operations check every call). `fleets` for whoever
@@ -152,7 +179,7 @@ export const schedules: ScheduleDef[] = [ { op: "tick", rrule: "FREQ=MINUTELY" }
  * `create` on the marker `flotte:AdminRight` at the module's room (tenant administrators pass it). */
 export const pages: PageDef[] = [
   { name: "main", level: "work", title: "Fleets", titleKey: "flotte-page-main",
-    requires: { profiles: ["viewer", "operator", "fleetAdmin", "paneViewer", "paneWriter", "paneOwner"] } },
+    requires: { profiles: ["viewer", "operator", "fleetAdmin", "fleetOperator", "paneViewer", "paneWriter", "paneOwner"] } },
   { name: "fleets", level: "moduleadmin", title: "Manage fleets", titleKey: "flotte-page-fleets",
     requires: { may: { art: "create", type: "flotte:AdminRight", room: "flotte" } } },
 ];
@@ -179,6 +206,9 @@ export const hooks: HookDef[] = [
   { type: "flotte:Job", on: "create", phase: "before", op: "guard" },
   { type: "flotte:Job", on: "update", phase: "before", op: "guard" },
   { type: "flotte:Job", on: "delete", phase: "before", op: "guard" },
+  { type: "flotte:ScreenJob", on: "create", phase: "before", op: "guard" },
+  { type: "flotte:ScreenJob", on: "update", phase: "before", op: "guard" },
+  { type: "flotte:ScreenJob", on: "delete", phase: "before", op: "guard" },
   { type: "flotte:Screen", on: "text", phase: "before", op: "guard" },
   // no object of a marker type is ever created
   { type: "flotte:AdminRight", on: "create", phase: "before", op: "guard" },
@@ -204,4 +234,10 @@ export const hooks: HookDef[] = [
   { type: "flotte:Job", on: "unlink", end: "session", phase: "before", op: "guard" },
   { type: "flotte:Job", on: "link", end: "requestedBy", phase: "before", op: "guard" },
   { type: "flotte:Job", on: "unlink", end: "requestedBy", phase: "before", op: "guard" },
+  { type: "flotte:Job", on: "link", end: "jobRequestedBy", phase: "before", op: "guard" },
+  { type: "flotte:Job", on: "unlink", end: "jobRequestedBy", phase: "before", op: "guard" },
+  { type: "flotte:ScreenJob", on: "link", end: "screenRequestedBy", phase: "before", op: "guard" },
+  { type: "flotte:ScreenJob", on: "unlink", end: "screenRequestedBy", phase: "before", op: "guard" },
+  // lifecycle
+  { on: "upgrade", op: "migrate" },
 ];

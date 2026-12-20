@@ -200,6 +200,11 @@ impl State {
         if self.k.now() - self.last_tick >= 60_000 {
             self.last_tick = self.k.now();
             let _ = self.k.schedule();
+            let _ = self.k.run_schedule("syncTasks");
+            // hourly at minute 30
+            if (self.k.now() / 60_000) % 60 == 30 {
+                let _ = self.k.run_schedule("syncAccountTasks");
+            }
         }
     }
 }
@@ -428,7 +433,11 @@ fn control(s: &mut State, req: &Request, p: &[&str]) -> Response {
             s.sync_clock();
             ok(json!({ "now": flotte_logic::time::iso(s.k.now()) }))
         }
-        ("POST", "schedule") => match s.k.schedule() {
+        // the schedule named by `op` (default `tick`), as the kernel runs it
+        ("POST", "schedule") => match s
+            .k
+            .run_schedule(b.get("op").and_then(Value::as_str).unwrap_or("tick"))
+        {
             Ok(v) => ok(v),
             Err(e) => fail(&e),
         },

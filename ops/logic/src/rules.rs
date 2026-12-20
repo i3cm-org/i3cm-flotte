@@ -182,9 +182,10 @@ pub const OPEN_TIMEOUT_MS: i64 = 5 * 60_000;
 pub const CLAIM_TIMEOUT_MS: i64 = 2 * 60_000;
 /// A report on an `unknown` job is taken up to this time after the claim.
 pub const LATE_REPORT_MS: i64 = 10 * 60_000;
-/// Closed jobs are kept this long (`keys` longer, as the record of inputs on the page).
+/// A job that ended stays on its session this long, then the schedule detaches it.
 pub const KEEP_MS: i64 = time::DAY_MS;
-pub const KEEP_KEYS_MS: i64 = 7 * time::DAY_MS;
+/// A session `starting` this long without a start under way is set `stopped`.
+pub const STARTING_ORPHAN_MS: i64 = OPEN_TIMEOUT_MS + CLAIM_TIMEOUT_MS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobState {
@@ -221,7 +222,7 @@ impl JobState {
 }
 
 /// What a job's times are, as far as the rules need them.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct JobTimes {
     pub requested: i64,
     pub claimed: Option<i64>,
@@ -235,8 +236,6 @@ pub enum JobRefusal {
     Taken,
     /// a `keys` job older than [`KEYS_TTL_MS`]
     Expired,
-    /// this kind is never claimed (`screen`)
-    NotClaimable,
     /// a report on an open job of a kind that must be claimed first
     NotClaimed,
     /// the job is in an end state
@@ -248,7 +247,6 @@ impl JobRefusal {
         match self {
             JobRefusal::Taken => "flotte.job_taken",
             JobRefusal::Expired => "flotte.job_expired",
-            JobRefusal::NotClaimable => "flotte.job_not_claimable",
             JobRefusal::NotClaimed => "flotte.job_not_claimed",
             JobRefusal::Closed => "flotte.job_closed",
         }
@@ -265,13 +263,61 @@ pub fn closed(state: JobState, t: JobTimes, now: i64) -> bool {
     }
 }
 
-/// `claimJob`: open → claimed. Only kinds other than `screen`; a `keys` job only while it is at
-/// most [`KEYS_TTL_MS`] old by the kernel's clock. An expired `keys` job is refused here and set
-/// `expired` by the schedule (a refused order writes nothing).
-pub fn claim(kind: &str, state: JobState, t: JobTimes, now: i64) -> Result<JobState, JobRefusal> {
-    if kind == "screen" {
-        return Err(JobRefusal::NotClaimable);
+/// How long an open job of `kind` waits for the drone before it is closed.
+pub fn open_timeout(kind: &str) -> i64 {
+    match kind {
+        "keys" => KEYS_TTL_MS,
+        "enroll" => ENROLL_OPEN_TIMEOUT_MS,
+        _ => OPEN_TIMEOUT_MS,
     }
+}
+
+/// Where a job stands for a new job at the same part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// claimed, or open within its time; runs until the given time
+    Running(i64),
+    /// an enrolment `unknown` within the time for a late report (until the given time): its
+    /// redemption may still work in the agent's home
+    Hovering(i64),
+    /// done, failed, expired, unknown, or open beyond its time (also before the schedule set it)
+    Ended,
+}
+
+pub fn standing(kind: &str, state: JobState, t: JobTimes, now: i64) -> Standing {
+    match state {
+        JobState::Open => {
+            let until = t.requested + open_timeout(kind);
+            if now <= until {
+                Standing::Running(until)
+            } else {
+                Standing::Ended
+            }
+        }
+        JobState::Claimed => {
+            Standing::Running((t.claimed.unwrap_or(t.requested) + CLAIM_TIMEOUT_MS).max(now))
+        }
+        JobState::Unknown if kind == "enroll" => {
+            let until = t.claimed.unwrap_or(t.requested) + LATE_REPORT_MS;
+            if now <= until {
+                Standing::Hovering(until)
+            } else {
+                Standing::Ended
+            }
+        }
+        _ => Standing::Ended,
+    }
+}
+
+/// Whole seconds until `until`, at least 1.
+pub fn retry_after(until: i64, now: i64) -> i64 {
+    ((until - now + 999) / 1000).max(1)
+}
+
+/// `claimJob`: open → claimed; a `keys` job only while it is at most [`KEYS_TTL_MS`] old by the
+/// kernel's clock. An expired `keys` job is refused here and set `expired` by the schedule (a
+/// refused order writes nothing).
+pub fn claim(kind: &str, state: JobState, t: JobTimes, now: i64) -> Result<JobState, JobRefusal> {
     match state {
         JobState::Open if kind == "keys" && now - t.requested > KEYS_TTL_MS => {
             Err(JobRefusal::Expired)
@@ -282,7 +328,8 @@ pub fn claim(kind: &str, state: JobState, t: JobTimes, now: i64) -> Result<JobSt
     }
 }
 
-/// `reportJob`: the end state for `done` (true) or `failed` (false).
+/// `reportJob`: the end state for `done` (true) or `failed` (false). `screen`: a snapshot job,
+/// reported without a claim.
 pub fn report(
     kind: &str,
     state: JobState,
@@ -298,8 +345,8 @@ pub fn report(
     match state {
         JobState::Open if kind == "screen" => Ok(to),
         JobState::Open => Err(JobRefusal::NotClaimed),
-        JobState::Claimed => Ok(to),
-        JobState::Unknown if !closed(state, t, now) => Ok(to),
+        JobState::Claimed if kind != "screen" => Ok(to),
+        JobState::Unknown if kind != "screen" && !closed(state, t, now) => Ok(to),
         _ => Err(JobRefusal::Closed),
     }
 }
@@ -310,8 +357,8 @@ pub enum Tick {
     Keep,
     /// set the state, with an error for `failed`
     Set(JobState, Option<&'static str>),
-    /// closed long enough: delete
-    Delete,
+    /// ended long enough ago: detach the part
+    Detach,
 }
 
 pub fn tick(kind: &str, state: JobState, t: JobTimes, now: i64) -> Tick {
@@ -319,12 +366,7 @@ pub fn tick(kind: &str, state: JobState, t: JobTimes, now: i64) -> Tick {
         JobState::Open if kind == "keys" && now - t.requested > KEYS_TTL_MS => {
             Tick::Set(JobState::Expired, None)
         }
-        JobState::Open if kind == "enroll" && now - t.requested > ENROLL_OPEN_TIMEOUT_MS => {
-            Tick::Set(JobState::Failed, Some("drone_timeout"))
-        }
-        JobState::Open
-            if kind != "keys" && kind != "enroll" && now - t.requested > OPEN_TIMEOUT_MS =>
-        {
+        JobState::Open if now - t.requested > open_timeout(kind) => {
             Tick::Set(JobState::Failed, Some("drone_timeout"))
         }
         JobState::Claimed if now - t.claimed.unwrap_or(t.requested) > CLAIM_TIMEOUT_MS => {
@@ -335,18 +377,27 @@ pub fn tick(kind: &str, state: JobState, t: JobTimes, now: i64) -> Tick {
                 JobState::Unknown => t.claimed.unwrap_or(t.requested) + LATE_REPORT_MS,
                 _ => t.closed.or(t.claimed).unwrap_or(t.requested),
             };
-            let keep = if kind == "keys" {
-                KEEP_KEYS_MS
-            } else {
-                KEEP_MS
-            };
-            if now - since > keep {
-                Tick::Delete
+            if now - since > KEEP_MS {
+                Tick::Detach
             } else {
                 Tick::Keep
             }
         }
         _ => Tick::Keep,
+    }
+}
+
+/// Whether a drone of `version` speaks the jobs of this module version: its MAJOR.MINOR.PATCH
+/// (anything after it ignored) is at least `module`'s. A missing or unreadable version is older.
+pub fn drone_current(version: &str, module: &str) -> bool {
+    fn parse(v: &str) -> Option<(u64, u64, u64)> {
+        let core = v.split(['-', '+']).next()?;
+        let mut it = core.split('.').map(|x| x.parse::<u64>().ok());
+        Some((it.next()??, it.next()??, it.next()??))
+    }
+    match (parse(version), parse(module)) {
+        (Some(d), Some(m)) => d >= m,
+        _ => false,
     }
 }
 
@@ -610,10 +661,6 @@ mod tests {
             claim("keys", JobState::Expired, t, 1),
             Err(JobRefusal::Expired)
         );
-        assert_eq!(
-            claim("screen", JobState::Open, t, 1),
-            Err(JobRefusal::NotClaimable)
-        );
     }
 
     #[test]
@@ -626,6 +673,10 @@ mod tests {
         assert_eq!(
             report("screen", JobState::Open, at(0), 5, true),
             Ok(JobState::Done)
+        );
+        assert_eq!(
+            report("screen", JobState::Done, at(0), 5, true),
+            Err(JobRefusal::Closed)
         );
         assert_eq!(
             report("keys", JobState::Open, at(0), 5, true),
@@ -692,22 +743,90 @@ mod tests {
         assert_eq!(tick("start", JobState::Done, done, KEEP_MS), Tick::Keep);
         assert_eq!(
             tick("start", JobState::Done, done, KEEP_MS + 11),
-            Tick::Delete
+            Tick::Detach
         );
-        assert_eq!(tick("keys", JobState::Done, done, KEEP_MS + 11), Tick::Keep);
+        // inputs are kept no longer than other jobs
         assert_eq!(
-            tick("keys", JobState::Done, done, KEEP_KEYS_MS + 11),
-            Tick::Delete
+            tick("keys", JobState::Done, done, KEEP_MS + 11),
+            Tick::Detach
         );
         assert_eq!(
             tick(
                 "keys",
                 JobState::Unknown,
                 claimed,
-                LATE_REPORT_MS + KEEP_KEYS_MS + 1
+                LATE_REPORT_MS + KEEP_MS + 1
             ),
-            Tick::Delete
+            Tick::Detach
         );
+        assert_eq!(
+            tick("screen", JobState::Open, at(0), OPEN_TIMEOUT_MS + 1),
+            Tick::Set(JobState::Failed, Some("drone_timeout"))
+        );
+    }
+
+    #[test]
+    fn standing_of_jobs() {
+        let claimed = JobTimes {
+            requested: 0,
+            claimed: Some(60_000),
+            closed: None,
+        };
+        assert_eq!(
+            standing("keys", JobState::Open, at(0), 29_000),
+            Standing::Running(KEYS_TTL_MS)
+        );
+        // an input older than its time no longer counts, before the schedule sets it
+        assert_eq!(
+            standing("keys", JobState::Open, at(0), 31_000),
+            Standing::Ended
+        );
+        assert_eq!(
+            standing("start", JobState::Open, at(0), OPEN_TIMEOUT_MS + 1),
+            Standing::Ended
+        );
+        assert_eq!(
+            standing("enroll", JobState::Open, at(0), OPEN_TIMEOUT_MS + 1),
+            Standing::Running(ENROLL_OPEN_TIMEOUT_MS)
+        );
+        assert_eq!(
+            standing("stop", JobState::Claimed, claimed, 70_000),
+            Standing::Running(60_000 + CLAIM_TIMEOUT_MS)
+        );
+        // an enrolment unknown three minutes after its claim hovers seven more
+        let s = standing("enroll", JobState::Unknown, claimed, 60_000 + 3 * 60_000);
+        assert_eq!(s, Standing::Hovering(60_000 + LATE_REPORT_MS));
+        if let Standing::Hovering(u) = s {
+            assert_eq!(retry_after(u, 60_000 + 3 * 60_000), 420);
+        }
+        assert_eq!(
+            standing(
+                "enroll",
+                JobState::Unknown,
+                claimed,
+                60_000 + LATE_REPORT_MS + 1
+            ),
+            Standing::Ended
+        );
+        assert_eq!(
+            standing("keys", JobState::Unknown, claimed, 61_000),
+            Standing::Ended
+        );
+        for s in [JobState::Done, JobState::Failed, JobState::Expired] {
+            assert_eq!(standing("start", s, claimed, 61_000), Standing::Ended);
+        }
+        assert_eq!(retry_after(1_000, 1_000), 1);
+        assert_eq!(retry_after(1_001, 0), 2);
+    }
+
+    #[test]
+    fn drone_versions() {
+        assert!(drone_current("0.5.0", "0.5.0"));
+        assert!(drone_current("0.5.1", "0.5.0"));
+        assert!(drone_current("1.0.0-rc.1", "0.5.0"));
+        assert!(!drone_current("0.4.3", "0.5.0"));
+        assert!(!drone_current("", "0.5.0"));
+        assert!(!drone_current("dev", "0.5.0"));
     }
 
     #[test]

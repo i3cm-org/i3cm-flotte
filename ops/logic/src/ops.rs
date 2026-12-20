@@ -6,13 +6,14 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::rules::{self, Fetch, JobState, JobTimes, Report};
+use crate::job::{self, Job, Part};
+use crate::rules::{self, Fetch, JobState, Report, Standing};
 use crate::{
     ACCOUNTS_ROOM, ADMIN_RIGHT, AGENT, AGENT_PROFILE, CODE_MINUTES, DRONE, DRONE_RIGHT, FLEET,
     Host, JOB, MARKERS, MODULE_ORIGIN_PREFIX, MODULE_ROOM, OPERATOR, ORIGIN, PANE_OWNER,
-    PANE_VIEWER, PANE_WRITER, SCREEN, SCREEN_TEXT, SESSION, SHARE_RIGHT, START_RIGHT, all_ends,
-    attr, attr_i64, attr_list, attr_str, attr_time, denied, error, error_id, first_ref, has_type,
-    id_of, query_all, refs, rooms_of, screen, time, version_of,
+    PANE_VIEWER, PANE_WRITER, SCREEN, SCREEN_JOB, SCREEN_TEXT, SESSION, SHARE_RIGHT, START_RIGHT,
+    TASK, all_ends, attr, attr_i64, attr_list, attr_str, attr_time, denied, error, error_id,
+    first_ref, has_type, id_of, query_all, refs, rooms_of, screen, time, version_of,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -217,26 +218,106 @@ fn agent_assignments_at(sys: &dyn Host, room: &str) -> Result<Vec<String>, Strin
     .collect())
 }
 
-/// Jobs `enroll` of a session that are open or claimed. One claimed and never reported becomes
-/// `unknown` after two minutes (the schedule), and the agent's enrolment `failed`.
-fn pending_enrolments(sys: &dyn Host, session_id: &str) -> Result<Vec<Value>, String> {
-    Ok(session_jobs(sys, session_id)?
-        .into_iter()
-        .filter(|j| {
-            attr_str(j, JOB, "kind") == "enroll"
-                && matches!(job_state(j), JobState::Open | JobState::Claimed)
-        })
-        .collect())
-}
-
-fn enroll_pending(agent_id: &str, job: &str) -> String {
+fn enroll_pending(agent_id: &str, session: &str, j: &Job) -> String {
     error(
         "flotte.enroll_pending",
         409,
         "a code is being redeemed for the agent",
         "Wait until the job has finished; it ends at the latest when the drone times out.",
-        json!({ "agent": agent_id, "job": job }),
+        json!({ "agent": agent_id, "job": session, "seq": j.seq }),
     )
+}
+
+/// 409 `flotte.job_pending`: another job of the session is under way, with its kind and the
+/// seconds until it ends at the latest.
+fn job_pending(session: &str, j: &Job, until: i64, now: i64) -> String {
+    let after = rules::retry_after(until, now);
+    error(
+        "flotte.job_pending",
+        409,
+        "another job of the session is under way",
+        &format!(
+            "Try again in about {after} seconds, once the job `{}` has ended.",
+            j.kind
+        ),
+        json!({ "job": session, "seq": j.seq, "kind": j.kind, "retryAfter": after }),
+    )
+}
+
+/// What a new job of `kind` does with the session's job part.
+enum Over {
+    /// write the new job
+    Write,
+    /// the job under way already does what is asked: answer it, write nothing
+    Same(Job),
+}
+
+/// Whether a new job of `kind` may overwrite the job part of the session at `now`: an ended job
+/// is overwritten; a running one blocks, except that a stop displaces a start or an input, and a
+/// wipe displaces anything but a claimed enrolment; an enrolment that hovers (unknown, its
+/// redemption may still run) blocks start, input and stop, not a new delivery or a wipe.
+fn over_run(ctx: &Ctx, kind: &str, now: i64) -> Result<Over, String> {
+    let Some(j) = job::read(&ctx.session, Part::Run) else {
+        return Ok(Over::Write);
+    };
+    let sid = ctx.session_id.as_str();
+    match j.standing(now) {
+        Standing::Ended => Ok(Over::Write),
+        Standing::Hovering(until) => match kind {
+            "enroll" | "wipe" => Ok(Over::Write),
+            _ => Err(job_pending(sid, &j, until, now)),
+        },
+        Standing::Running(until) => match (kind, j.kind.as_str()) {
+            ("keys", "keys") => Err(input_pending(sid, &j)),
+            ("enroll", "enroll") => Err(enroll_pending(&ctx.agent_id, sid, &j)),
+            ("stop", "start" | "keys") => Ok(Over::Write),
+            ("stop", "stop") => Ok(Over::Same(j)),
+            ("wipe", "wipe") => Ok(Over::Same(j)),
+            ("wipe", "enroll") if j.state == JobState::Claimed => {
+                Err(enroll_pending(&ctx.agent_id, sid, &j))
+            }
+            ("wipe", _) => Ok(Over::Write),
+            _ => Err(job_pending(sid, &j, until, now)),
+        },
+    }
+}
+
+fn input_pending(session: &str, j: &Job) -> String {
+    error(
+        "flotte.input_pending",
+        409,
+        "an earlier input to this pane is not finished",
+        "Wait until it is done or has expired (30 seconds).",
+        json!({ "job": session, "seq": j.seq }),
+    )
+}
+
+/// Order operations that write a new job into a part of the agent's session, with the session's
+/// pane; and the job's number.
+fn write_job(
+    ctx: &Ctx,
+    part: Part,
+    kind: &str,
+    requested_by: &str,
+    now: i64,
+    extra: Map<String, Value>,
+) -> (Vec<Value>, i64) {
+    job::write(
+        &ctx.session_id,
+        &ctx.session,
+        part,
+        kind,
+        requested_by,
+        now,
+        extra,
+    )
+}
+
+/// The update that empties `droneSilentSince` of the fleet, when it is set: the drone answered.
+fn drone_heard(ctx: &Ctx) -> Option<Value> {
+    attr(&ctx.fleet, FLEET, "droneSilentSince")
+        .is_some()
+        .then(|| update(&ctx.fleet_id, FLEET, json!({ "droneSilentSince": null })))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -343,38 +424,6 @@ fn drone_ctx(caller: &dyn Host, sys: &dyn Host, ctx: Ctx) -> Result<Ctx, String>
     Ok(ctx)
 }
 
-fn job_times(job: &Value) -> JobTimes {
-    JobTimes {
-        requested: attr_time(job, JOB, "requestedAt").unwrap_or(0),
-        claimed: attr_time(job, JOB, "claimedAt"),
-        closed: attr_time(job, JOB, "closedAt"),
-    }
-}
-
-fn job_state(job: &Value) -> JobState {
-    JobState::parse(&attr_str(job, JOB, "state")).unwrap_or(JobState::Failed)
-}
-
-/// Order operations that create a job of `kind` for a session.
-fn job_ops(
-    local: &str,
-    ctx: &Ctx,
-    kind: &str,
-    requested_by: &str,
-    now: i64,
-    extra: Value,
-) -> Vec<Value> {
-    let mut attrs = json!({ "kind": kind, "state": "open", "requestedAt": time::iso(now), "paneRef": attr_str(&ctx.session, SESSION, "paneRef") });
-    if let (Some(a), Some(e)) = (attrs.as_object_mut(), extra.as_object()) {
-        a.extend(e.clone());
-    }
-    vec![
-        json!({ "op": "create", "ref": local, "room": ctx.agent_room, "types": { JOB: attrs } }),
-        json!({ "op": "link", "reference": "flotte:Job.session", "from": local, "to": ctx.session_id }),
-        json!({ "op": "link", "reference": "flotte:Job.requestedBy", "from": local, "to": requested_by }),
-    ]
-}
-
 fn created(r: &Value, local: &str) -> String {
     r.get(local)
         .and_then(Value::as_str)
@@ -384,17 +433,6 @@ fn created(r: &Value, local: &str) -> String {
 
 fn update(id: &str, t: &str, attrs: Value) -> Value {
     json!({ "op": "update", "id": id, "types": { t: attrs } })
-}
-
-/// The jobs of a session as the given handle reads them.
-fn session_jobs(h: &dyn Host, session_id: &str) -> Result<Vec<Value>, String> {
-    let mut out = Vec::new();
-    for id in all_ends(h, session_id, "jobs")? {
-        if let Ok(j) = h.get(&id) {
-            out.push(j);
-        }
-    }
-    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -420,6 +458,7 @@ pub fn create_fleet(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     };
     let room = module_room(sys)?;
     require(caller, &room, ADMIN_RIGHT)?;
+    let t = now(sys)?;
     let taken = sys.query(FLEET, &json!({ "equals": { "name": name } }))?;
     if taken.as_array().is_some_and(|a| !a.is_empty()) {
         return Err(error(
@@ -432,7 +471,7 @@ pub fn create_fleet(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     }
     let mut ops = vec![
         json!({ "op": "create", "ref": "room", "room": room, "types": { "base:Room": { "name": name } } }),
-        json!({ "op": "create", "ref": "fleet", "room": "room", "types": { FLEET: { "name": name, "state": "requested", "maxAgents": max, "profiles": [] } } }),
+        json!({ "op": "create", "ref": "fleet", "room": "room", "types": { FLEET: { "name": name, "state": "requested", "maxAgents": max, "profiles": [], "requestedAt": time::iso(t) } } }),
     ];
     ops.extend(assignment_ops("operator", OPERATOR, &caller.me(), "room"));
     // the agent accounts the module makes for the fleet lie in a room of their own: the kernel
@@ -516,9 +555,14 @@ pub fn bind_drone(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
         return Err(bad());
     }
     let (stale, marks) = stale_wakers(sys, fleet_id, drone)?;
+    let me = caller.me();
     if first_ref(&fleet, "drone").as_deref() == Some(drone) {
-        if !marks.is_empty() {
-            sys.order(&json!(marks))?;
+        let mut ops = marks;
+        if attr_str(&fleet, FLEET, "boundBy") != me {
+            ops.push(update(fleet_id, FLEET, json!({ "boundBy": me })));
+        }
+        if !ops.is_empty() {
+            sys.order(&json!(ops))?;
         }
         return Ok(
             json!({ "fleet": fleet_id, "drone": drone, "unchanged": true, "staleWakers": stale }),
@@ -540,7 +584,7 @@ pub fn bind_drone(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
     sys.order(&json!([update(
         fleet_id,
         FLEET,
-        json!({ "droneAssignment": asg })
+        json!({ "droneAssignment": asg, "boundBy": me })
     )]))?;
     Ok(json!({ "fleet": fleet_id, "drone": drone, "staleWakers": stale }))
 }
@@ -611,6 +655,17 @@ pub fn retire_fleet(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     Ok(json!({ "fleet": fleet_id, "state": "retired" }))
 }
 
+/// 409 `flotte.drone_outdated`: the drone is older than the module's jobs.
+fn drone_outdated(version: Option<&str>) -> String {
+    error(
+        "flotte.drone_outdated",
+        409,
+        "the drone is older than the module and cannot carry its jobs",
+        "Update the fleet's drone to the module's version.",
+        json!({ "droneVersion": version, "needs": crate::VERSION }),
+    )
+}
+
 pub fn register_drone(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
     let fleet_id = param(p, "fleet")?;
     let fleet = readable(caller, fleet_id, FLEET).and_then(|_| object(sys, fleet_id, FLEET))?;
@@ -667,12 +722,16 @@ pub fn register_drone(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Va
             "Give a version of at most 64 visible characters.",
         ));
     }
+    // an older drone would read jobs it cannot claim
+    if !rules::drone_current(version, crate::VERSION) {
+        return Err(drone_outdated(Some(version)));
+    }
     let t = now(sys)?;
-    let mut ops = vec![update(
-        fleet_id,
-        FLEET,
-        json!({ "state": "running", "startedAt": time::iso(t), "profiles": profiles, "sealKey": seal_key, "droneVersion": version }),
-    )];
+    let mut f = json!({ "state": "running", "startedAt": time::iso(t), "profiles": profiles, "sealKey": seal_key, "droneVersion": version });
+    if attr(&fleet, FLEET, "droneSilentSince").is_some() {
+        f["droneSilentSince"] = Value::Null;
+    }
+    let mut ops = vec![update(fleet_id, FLEET, f)];
     let mut sessions = Vec::new();
     for agent_id in all_ends(sys, fleet_id, "agents")? {
         let ctx = ctx_of_agent(sys, &agent_id)?;
@@ -894,7 +953,7 @@ pub fn create_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Va
             "sponsorChanged": false, "enroll": "none", "enrollError": null,
             "sealedCode": null, "sealedAt": null,
             "a2aAgent": null, "a2aMember": null, "wakerDrone": null, "wakerStale": null,
-            "linkedBy": null,
+            "linkedBy": null, "codeAt": time::iso(now(sys)?),
         }),
     ));
     sys.order(&json!(ops))?;
@@ -994,6 +1053,12 @@ pub fn issue_code(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
     }
     let revoked = sys.revoke_tokens(&account)?;
     let code = sys.issue_redeem_code(&account, CODE_MINUTES)?;
+    // until this code's time is over, no token is what is expected of the account
+    sys.order(&json!([update(
+        agent_id,
+        AGENT,
+        json!({ "codeAt": time::iso(now(sys)?) })
+    )]))?;
     Ok(json!({
         "agent": agent_id, "agentName": attr_str(&ctx.agent, AGENT, "name"), "account": account,
         "code": code.get("secret").cloned().unwrap_or(Value::Null),
@@ -1203,13 +1268,14 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     }
     // another account: a code being redeemed for the earlier one is waited for, an open one is
     // closed (it was sealed for the earlier account)
-    let enrolments = if same {
-        Vec::new()
+    let enrolment = if same {
+        None
     } else {
-        pending_enrolments(sys, &ctx.session_id)?
+        job::read(&ctx.session, Part::Run)
+            .filter(|j| j.kind == "enroll" && matches!(j.state, JobState::Open | JobState::Claimed))
     };
-    if let Some(j) = enrolments.iter().find(|j| job_state(j) != JobState::Open) {
-        return Err(enroll_pending(agent_id, &id_of(j)));
+    if let Some(j) = enrolment.as_ref().filter(|j| j.state != JobState::Open) {
+        return Err(enroll_pending(agent_id, &ctx.session_id, j));
     }
     // a new assignment: first the assignment, then the binding, last an old account the module
     // made is deleted
@@ -1222,15 +1288,13 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
         .map(|x| json!({ "op": "delete", "id": x }))
         .collect();
     ops.extend(bind_account_ops(&ctx, account));
-    if !enrolments.is_empty() {
+    if enrolment.is_some() {
         let t = now(sys)?;
-        for j in &enrolments {
-            ops.push(update(
-                &id_of(j),
-                JOB,
-                json!({ "state": "failed", "error": "rejected", "closedAt": time::iso(t) }),
-            ));
-        }
+        ops.push(job::update(
+            &ctx.session_id,
+            Part::Run,
+            json!({ "state": "failed", "error": "rejected", "closedAt": time::iso(t) }),
+        ));
     }
     let mut attrs = json!({
         "accountAssignment": asg, "linkedBy": me, "accountOrigin": stored_origin,
@@ -1327,9 +1391,10 @@ pub fn deliver_code(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
             json!({ "agent": agent_id, "sessionState": state }),
         ));
     }
-    if let Some(j) = pending_enrolments(sys, &ctx.session_id)?.first() {
-        return Err(enroll_pending(agent_id, &id_of(j)));
-    }
+    // a delivery under way blocks, one that hovers is overtaken (its late report comes too late)
+    let Over::Write = over_run(&ctx, "enroll", t)? else {
+        return Err(inconsistent("job", &ctx.session_id, &[]));
+    };
     let waiting = attr_str(&ctx.agent, AGENT, "sealedCode");
     let fresh =
         attr_time(&ctx.agent, AGENT, "sealedAt").is_some_and(|at| t - at <= rules::SEALED_TTL_MS);
@@ -1354,16 +1419,12 @@ pub fn deliver_code(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     let account = first_ref(&ctx.agent, "account").unwrap_or_default();
     // the job keeps the account it is for (an id, no secret): a report on it writes the agent
     // only while that account is still bound
-    ops.extend(job_ops(
-        "job",
-        &ctx,
-        "enroll",
-        &caller.me(),
-        t,
-        json!({ "payload": account }),
-    ));
-    let r = sys.order(&json!(ops))?;
-    Ok(json!({ "agent": agent_id, "job": created(&r, "job"), "enroll": "delivered" }))
+    let mut extra = Map::new();
+    extra.insert("payload".into(), json!(account));
+    let (w, seq) = write_job(&ctx, Part::Run, "enroll", &caller.me(), t, extra);
+    ops.extend(w);
+    sys.order(&json!(ops))?;
+    Ok(json!({ "agent": agent_id, "job": ctx.session_id, "seq": seq, "enroll": "delivered" }))
 }
 
 fn agent_removed(agent_id: &str) -> String {
@@ -1388,33 +1449,30 @@ pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     require(caller, &room, ADMIN_RIGHT)?;
     readable(caller, agent_id, AGENT)?;
     let ctx = ctx_of_agent(sys, agent_id)?;
-    if attr_str(&ctx.agent, AGENT, "state") == "removing" {
-        // a wipe that has not failed is still under way
-        let pending = session_jobs(sys, &ctx.session_id)?
-            .into_iter()
-            .find(|j| attr_str(j, JOB, "kind") == "wipe" && attr_str(j, JOB, "state") != "failed");
-        if let Some(j) = pending {
+    let t = now(sys)?;
+    if attr_str(&ctx.agent, AGENT, "state") == "removing"
+        && let Some(j) = job::read(&ctx.session, Part::Run).filter(|j| j.kind == "wipe")
+    {
+        // a wipe the drone may still carry out, or one that is done, is the answer; only a
+        // failed one (or one that was never taken) is written anew
+        let under_way = match j.state {
+            JobState::Claimed | JobState::Unknown | JobState::Done => true,
+            JobState::Open => j.running(t),
+            _ => false,
+        };
+        if under_way {
             return Ok(
-                json!({ "agent": agent_id, "job": id_of(&j), "state": attr_str(&j, JOB, "state"), "foreignAccount": null }),
+                json!({ "agent": agent_id, "job": ctx.session_id, "seq": j.seq, "state": j.state.as_str(), "foreignAccount": null }),
             );
         }
     }
-    let t = now(sys)?;
     // a code being redeemed would leave a token in a home that is about to go: refused before
-    // anything is written; an open job is closed
-    let pending = pending_enrolments(sys, &ctx.session_id)?;
-    if let Some(j) = pending.iter().find(|j| job_state(j) != JobState::Open) {
-        return Err(enroll_pending(agent_id, &id_of(j)));
-    }
+    // anything is written; any other job is displaced
+    let Over::Write = over_run(&ctx, "wipe", t)? else {
+        return Err(inconsistent("job", &ctx.session_id, &[]));
+    };
     let hs = holders(&ctx.session);
     let mut ops = end_assignments(sys, &hs);
-    for j in &pending {
-        ops.push(update(
-            &id_of(j),
-            JOB,
-            json!({ "state": "failed", "error": "rejected", "closedAt": time::iso(t) }),
-        ));
-    }
     // every assignment of `flotte:agent` at the agent's room ends, also one whose id the agent
     // no longer keeps
     let asg = attr_str(&ctx.agent, AGENT, "accountAssignment");
@@ -1452,15 +1510,16 @@ pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
         json!({ "state": "removing", "accountAssignment": null, "sealedCode": null, "sealedAt": null }),
     ));
     ops.push(update(&ctx.session_id, SESSION, json!({ "holders": [] })));
-    ops.extend(job_ops("job", &ctx, "wipe", &caller.me(), t, json!({})));
-    let r = sys.order(&json!(ops))?;
+    let (w, seq) = write_job(&ctx, Part::Run, "wipe", &caller.me(), t, Map::new());
+    ops.extend(w);
+    sys.order(&json!(ops))?;
     // an account the module made ends its tokens and is deleted: it no longer counts against
     // its sponsor's limit
     if let Some(a) = account {
         delete_module_account(sys, &a)?;
     }
     Ok(
-        json!({ "agent": agent_id, "job": created(&r, "job"), "state": "open", "foreignAccount": foreign }),
+        json!({ "agent": agent_id, "job": ctx.session_id, "seq": seq, "state": "open", "foreignAccount": foreign }),
     )
 }
 
@@ -1510,6 +1569,9 @@ pub fn start_session(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Val
         ));
     }
     let t = now(sys)?;
+    let Over::Write = over_run(&ctx, "start", t)? else {
+        return Err(inconsistent("job", &ctx.session_id, &[]));
+    };
     // rights of an earlier run end with the new one
     let mut ops = end_assignments(sys, &holders(&ctx.session));
     if !ops.is_empty() {
@@ -1527,9 +1589,10 @@ pub fn start_session(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Val
     }
     ops.push(json!({ "op": "link", "reference": "flotte:Session.startedBy", "from": ctx.session_id, "to": me }));
     ops.push(update(&ctx.session_id, SESSION, json!({ "state": "starting", "stateSince": time::iso(t), "startedAt": time::iso(t), "holders": holder_strings(&hs) })));
-    ops.extend(job_ops("job", &ctx, "start", &me, t, json!({})));
-    let r = sys.order(&json!(ops))?;
-    Ok(json!({ "session": ctx.session_id, "state": "starting", "job": created(&r, "job") }))
+    let (w, seq) = write_job(&ctx, Part::Run, "start", &me, t, Map::new());
+    ops.extend(w);
+    sys.order(&json!(ops))?;
+    Ok(json!({ "session": ctx.session_id, "state": "starting", "job": ctx.session_id, "seq": seq }))
 }
 
 pub fn stop_session(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
@@ -1551,11 +1614,16 @@ pub fn stop_session(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
         ));
     }
     let t = now(sys)?;
+    // a stop under way already does what is asked
+    if let Over::Same(j) = over_run(&ctx, "stop", t)? {
+        return Ok(json!({ "session": ctx.session_id, "job": ctx.session_id, "seq": j.seq }));
+    }
     let mut ops = end_assignments(sys, &holders(&ctx.session));
     ops.push(update(&ctx.session_id, SESSION, json!({ "holders": [] })));
-    ops.extend(job_ops("job", &ctx, "stop", &caller.me(), t, json!({})));
-    let r = sys.order(&json!(ops))?;
-    Ok(json!({ "session": ctx.session_id, "job": created(&r, "job") }))
+    let (w, seq) = write_job(&ctx, Part::Run, "stop", &caller.me(), t, Map::new());
+    ops.extend(w);
+    sys.order(&json!(ops))?;
+    Ok(json!({ "session": ctx.session_id, "job": ctx.session_id, "seq": seq }))
 }
 
 fn share_check(caller: &dyn Host, sys: &dyn Host, agent_id: &str) -> Result<Ctx, String> {
@@ -1639,11 +1707,22 @@ pub fn unshare_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     Ok(json!({ "agent": agent_id, "to": to }))
 }
 
-/// Screen jobs created today, for the session and for its whole fleet.
+/// Snapshot jobs written today, for the session and for its whole fleet (the day's counters on
+/// each session's snapshot part), and whether the session's snapshot job is under way.
 fn screen_jobs_today(sys: &dyn Host, ctx: &Ctx, now: i64) -> Result<(usize, usize, bool), String> {
     let today = time::day(now);
-    let (mut mine, mut fleet, mut open) = (0, 0, false);
-    // counted per session over its own jobs, never across the tenant
+    let count = |s: &Value| -> usize {
+        let day = job::value(s, Part::Screen, "day").and_then(Value::as_str);
+        if day == Some(today.as_str()) {
+            job::value(s, Part::Screen, "count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize
+        } else {
+            0
+        }
+    };
+    let mine = count(&ctx.session);
+    let mut fleet = 0;
     for a in all_ends(sys, &ctx.fleet_id, "agents")? {
         let Some(sid) = sys
             .get(&a)
@@ -1652,25 +1731,14 @@ fn screen_jobs_today(sys: &dyn Host, ctx: &Ctx, now: i64) -> Result<(usize, usiz
         else {
             continue;
         };
-        for j in session_jobs(sys, &sid)? {
-            if attr_str(&j, JOB, "kind") != "screen" {
-                continue;
-            }
-            let is_today =
-                attr_time(&j, JOB, "requestedAt").map(time::day).as_deref() == Some(today.as_str());
-            if is_today {
-                fleet += 1;
-            }
-            if sid == ctx.session_id {
-                if is_today {
-                    mine += 1;
-                }
-                if job_state(&j) == JobState::Open {
-                    open = true;
-                }
-            }
+        if sid == ctx.session_id {
+            fleet += mine;
+        } else if let Ok(s) = sys.get(&sid) {
+            fleet += count(&s);
         }
     }
+    let open = job::read(&ctx.session, Part::Screen)
+        .is_some_and(|j| j.state == JobState::Open && j.running(now));
     Ok((mine, fleet, open))
 }
 
@@ -1734,15 +1802,13 @@ pub fn show_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, 
     });
     match rules::fetch(&state, at, open, mine, fleet, t) {
         Fetch::Yes => {
-            let r = sys.order(&json!(job_ops(
-                "job",
-                &ctx,
-                "screen",
-                &caller.me(),
-                t,
-                json!({})
-            )))?;
-            out["job"] = json!(created(&r, "job"));
+            let mut extra = Map::new();
+            extra.insert("day".into(), json!(time::day(t)));
+            extra.insert("count".into(), json!(mine + 1));
+            let (w, seq) = write_job(&ctx, Part::Screen, "screen", &caller.me(), t, extra);
+            sys.order(&json!(w))?;
+            out["job"] = json!(session_id);
+            out["seq"] = json!(seq);
         }
         Fetch::Budget => out["budget"] = json!(true),
         Fetch::No => {}
@@ -1810,59 +1876,54 @@ pub fn send_keys(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, 
         ));
     }
     let t = now(sys)?;
-    let pending = session_jobs(sys, session_id)?.into_iter().find(|j| {
-        attr_str(j, JOB, "kind") == "keys"
-            && match job_state(j) {
-                JobState::Claimed => true,
-                JobState::Open => t - job_times(j).requested <= rules::KEYS_TTL_MS,
-                _ => false,
-            }
-    });
-    if let Some(j) = pending {
-        return Err(error(
-            "flotte.input_pending",
-            409,
-            "an earlier input to this pane is not finished",
-            "Wait until it is done or has expired (30 seconds).",
-            json!({ "job": id_of(&j) }),
-        ));
-    }
-    let r = sys.order(&json!(job_ops(
-        "job",
+    let Over::Write = over_run(&ctx, "keys", t)? else {
+        return Err(inconsistent("job", session_id, &[]));
+    };
+    let (w, seq) = write_job(
         &ctx,
+        Part::Run,
         "keys",
         &caller.me(),
         t,
-        json!({ "payload": keys, "enter": enter })
-    )))?;
-    Ok(json!({ "job": created(&r, "job"), "state": "open" }))
+        job::input(keys, enter, t),
+    );
+    sys.order(&json!(w))?;
+    Ok(json!({ "job": session_id, "seq": seq, "state": "open" }))
 }
 
 // ---------------------------------------------------------------------------------------------
 // The drone
 
-fn job_ctx(caller: &dyn Host, sys: &dyn Host, job_id: &str) -> Result<(Value, Ctx), String> {
-    readable(caller, job_id, JOB)?;
-    let job = object(sys, job_id, JOB)?;
-    let session = first_ref(&job, "session")
-        .ok_or_else(|| inconsistent("job without session", job_id, &[]))?;
-    let ctx = drone_ctx(caller, sys, ctx_of_session(sys, &session)?)?;
-    Ok((job, ctx))
+/// The drone's job: the session named by `job`, with the part's job of number `seq`. Without
+/// `seq` the drone is older than the module's jobs.
+fn job_ctx(
+    caller: &dyn Host,
+    sys: &dyn Host,
+    p: &Value,
+    part: Part,
+) -> Result<(Ctx, Option<Job>, i64), String> {
+    let session_id = param(p, "job")?;
+    let seq = match p.get("seq") {
+        None | Some(Value::Null) => return Err(drone_outdated(None)),
+        Some(v) => v.as_i64().filter(|n| *n >= 1).ok_or_else(|| {
+            bad_parameters("seq", "Give the job's number as read from the session.")
+        })?,
+    };
+    readable(caller, session_id, SESSION)?;
+    let ctx = drone_ctx(caller, sys, ctx_of_session(sys, session_id)?)?;
+    let j = job::read(&ctx.session, part).filter(|j| j.seq == seq);
+    Ok((ctx, j, seq))
 }
 
-fn refusal(r: rules::JobRefusal, job: &str) -> String {
+fn refusal(r: rules::JobRefusal, job: &str, seq: i64) -> String {
     let (desc, hint) = match r {
         rules::JobRefusal::Taken => (
-            "the job is no longer open",
-            "Another drone took it; do nothing.",
+            "the job is no longer open, or another job took its place",
+            "Read the session again and carry out what is open there.",
         ),
         rules::JobRefusal::Expired => (
             "the input came too long ago and is not typed",
             "Do nothing; the caller sees it as expired.",
-        ),
-        rules::JobRefusal::NotClaimable => (
-            "jobs of this kind are reported without a claim",
-            "Report it with reportJob.",
         ),
         rules::JobRefusal::NotClaimed => (
             "the job must be claimed before it is reported",
@@ -1870,21 +1931,37 @@ fn refusal(r: rules::JobRefusal, job: &str) -> String {
         ),
         rules::JobRefusal::Closed => ("the job is closed", "Do nothing."),
     };
-    error(r.error_id(), 409, desc, hint, json!({ "job": job }))
+    error(
+        r.error_id(),
+        409,
+        desc,
+        hint,
+        json!({ "job": job, "seq": seq }),
+    )
 }
 
 pub fn claim_job(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
-    let job_id = param(p, "job")?;
-    let (job, ctx) = job_ctx(caller, sys, job_id)?;
-    let kind = attr_str(&job, JOB, "kind");
+    let (ctx, j, seq) = job_ctx(caller, sys, p, Part::Run)?;
+    let sid = ctx.session_id.clone();
+    let j = j.ok_or_else(|| refusal(rules::JobRefusal::Taken, &sid, seq))?;
     let t = now(sys)?;
-    rules::claim(&kind, job_state(&job), job_times(&job), t).map_err(|r| refusal(r, job_id))?;
+    rules::claim(&j.kind, j.state, j.times, t).map_err(|r| refusal(r, &sid, seq))?;
+    // the answer carries the input; the part keeps it no longer than this order
+    let input = job::input_of(&ctx.session);
+    let mut claimed = json!({ "state": "claimed", "claimedAt": time::iso(t) });
+    if j.kind == "keys"
+        && let Some(c) = claimed.as_object_mut()
+    {
+        c.extend(job::input_taken());
+    }
+    let mut ops = vec![job::update(&sid, Part::Run, claimed)];
+    ops.extend(drone_heard(&ctx));
     sys.order(&json!({
-        "ops": [update(job_id, JOB, json!({ "state": "claimed", "claimedAt": time::iso(t) }))],
-        "expectVersions": { job_id: version_of(&job) },
+        "ops": ops,
+        "expectVersions": { sid.as_str(): version_of(&ctx.session) },
     }))?;
     let mut extra = json!({});
-    if kind == "enroll" {
+    if j.kind == "enroll" {
         // the sealed code and the way to redeem it; the drone alone can open it
         extra = json!({
             "sealed": attr_str(&ctx.agent, AGENT, "sealedCode"),
@@ -1892,17 +1969,17 @@ pub fn claim_job(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, 
         });
     }
     // the account an enrolment is for is the agent's; every other job keeps the session's copy
-    let account = match kind.as_str() {
+    let account = match j.kind.as_str() {
         "enroll" => first_ref(&ctx.agent, "account")
             .unwrap_or_else(|| attr_str(&ctx.session, SESSION, "accountId")),
         _ => attr_str(&ctx.session, SESSION, "accountId"),
     };
     let mut out = json!({
-        "job": job_id, "kind": kind, "state": "claimed", "session": ctx.session_id,
+        "job": sid, "seq": seq, "kind": j.kind, "state": "claimed", "session": sid,
         "account": account,
-        "paneRef": attr_str(&job, JOB, "paneRef"),
-        "payload": attr(&job, JOB, "payload").cloned().unwrap_or(Value::Null),
-        "enter": attr(&job, JOB, "enter").and_then(Value::as_bool).unwrap_or(false),
+        "paneRef": j.pane_ref,
+        "payload": if j.kind == "keys" { input } else { Value::Null },
+        "enter": job::value(&ctx.session, Part::Run, "enter").and_then(Value::as_bool).unwrap_or(false),
         "agent": { "id": ctx.agent_id, "name": attr_str(&ctx.agent, AGENT, "name"), "slot": attr_i64(&ctx.agent, AGENT, "slot"), "profile": attr_str(&ctx.agent, AGENT, "profile") },
     });
     if let (Some(o), Some(e)) = (out.as_object_mut(), extra.as_object()) {
@@ -1969,15 +2046,20 @@ fn screen_ops(ctx: &Ctx, text: &str, pane_ref: &str, t: i64) -> Vec<Value> {
 }
 
 pub fn report_job(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
-    let job_id = param(p, "job")?;
-    let (job, ctx) = job_ctx(caller, sys, job_id)?;
+    let part = match opt_str(p, "part").map_err(|_| bad_report("part", json!({})))? {
+        None => Part::Run,
+        Some(x) => Part::parse(x).ok_or_else(|| bad_report("part", json!({ "part": x })))?,
+    };
+    let (ctx, j, seq) = job_ctx(caller, sys, p, part)?;
+    let sid = ctx.session_id.clone();
+    let j = j.ok_or_else(|| refusal(rules::JobRefusal::Closed, &sid, seq))?;
     let done = match param(p, "outcome").map_err(|_| bad_report("outcome", json!({})))? {
         "done" => true,
         "failed" => false,
         o => return Err(bad_report("outcome", json!({ "outcome": o }))),
     };
     let err = opt_str(p, "error").map_err(|_| bad_report("error", json!({})))?;
-    let kind = attr_str(&job, JOB, "kind");
+    let kind = j.kind.as_str();
     let known = if kind == "enroll" {
         rules::ENROLL_ERRORS
     } else {
@@ -1997,17 +2079,20 @@ pub fn report_job(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
     let pane_ref = check_pane_ref(p)?;
     let shot = check_screen(p)?;
     let t = now(sys)?;
-    let to = rules::report(&kind, job_state(&job), job_times(&job), t, done)
-        .map_err(|r| refusal(r, job_id))?;
-    let mut ops = vec![update(
-        job_id,
-        JOB,
-        json!({ "state": to.as_str(), "closedAt": time::iso(t), "error": err }),
-    )];
+    let to = rules::report(kind, j.state, j.times, t, done).map_err(|r| refusal(r, &sid, seq))?;
+    let mut closed = json!({ "state": to.as_str(), "closedAt": time::iso(t), "error": err });
+    if part == Part::Run
+        && kind == "keys"
+        && let Some(c) = closed.as_object_mut()
+    {
+        c.extend(job::input_taken());
+    }
+    let mut ops = vec![job::update(&sid, part, closed)];
+    ops.extend(drone_heard(&ctx));
     let old = ctx.session_state();
     let mut new_state = state.clone();
     let mut new_ref = pane_ref.clone();
-    match (kind.as_str(), done) {
+    match (kind, done) {
         ("start", true) if new_state.is_none() => new_state = Some("running".into()),
         ("start", false) if old == "starting" && new_state.is_none() => {
             new_state = Some("stopped".into())
@@ -2029,7 +2114,7 @@ pub fn report_job(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
         s.insert("paneRef".into(), json!(r));
     }
     if !s.is_empty() {
-        ops.push(update(&ctx.session_id, SESSION, Value::Object(s)));
+        ops.push(update(&sid, SESSION, Value::Object(s)));
     }
     if let Some(text) = &shot {
         let r = new_ref
@@ -2037,7 +2122,7 @@ pub fn report_job(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
             .unwrap_or_else(|| attr_str(&ctx.session, SESSION, "paneRef"));
         ops.extend(screen_ops(&ctx, text, &r, t));
     }
-    if kind == "enroll" && writes_agent(sys, &job, &ctx)? {
+    if kind == "enroll" && writes_agent(&ctx) {
         // a code redeemed for an account of the messaging module without a word on joining was
         // not redeemed at its gateway: the agent is no member
         let joined = match joined {
@@ -2047,33 +2132,27 @@ pub fn report_job(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
         ops.push(update(
             &ctx.agent_id,
             AGENT,
-            enroll_outcome(done, err, joined, job_state(&job) == JobState::Unknown),
+            enroll_outcome(done, err, joined, j.state == JobState::Unknown),
         ));
     }
-    sys.order(&json!({ "ops": ops, "expectVersions": { job_id: version_of(&job) } }))?;
+    sys.order(
+        &json!({ "ops": ops, "expectVersions": { sid.as_str(): version_of(&ctx.session) } }),
+    )?;
     Ok(
-        json!({ "job": job_id, "state": to.as_str(), "session": ctx.session_id, "sessionState": new_state.unwrap_or(old) }),
+        json!({ "job": sid, "part": part.name(), "seq": seq, "state": to.as_str(), "session": sid, "sessionState": new_state.unwrap_or(old) }),
     )
 }
 
-/// Whether the report on a job `enroll` writes the agent: only while it is active, still bound to
-/// the account the job was for, and this is its newest job `enroll`. A late report on a job the
-/// schedule set `unknown` closes the job and leaves a newer delivery alone.
-fn writes_agent(sys: &dyn Host, job: &Value, ctx: &Ctx) -> Result<bool, String> {
+/// Whether the report on the session's job `enroll` writes the agent: only while it is active and
+/// still bound to the account the job was for. A report on an older delivery never comes this far:
+/// its number is no longer the part's (`flotte.job_closed`).
+fn writes_agent(ctx: &Ctx) -> bool {
     if attr_str(&ctx.agent, AGENT, "state") != "active" {
-        return Ok(false);
+        return false;
     }
-    let for_account = attr_str(job, JOB, "payload");
-    if !for_account.is_empty()
-        && first_ref(&ctx.agent, "account").as_deref() != Some(for_account.as_str())
-    {
-        return Ok(false);
-    }
-    let key = |j: &Value| (job_times(j).requested, id_of(j));
-    let mine = key(job);
-    Ok(!session_jobs(sys, &ctx.session_id)?
-        .iter()
-        .any(|j| attr_str(j, JOB, "kind") == "enroll" && key(j) > mine))
+    let for_account = job::enroll_account(&ctx.session);
+    for_account.is_empty()
+        || first_ref(&ctx.agent, "account").as_deref() == Some(for_account.as_str())
 }
 
 /// The agent's enrolment after its job: enrolled (with `not_joined` when the gateway redeemed the
@@ -2107,6 +2186,10 @@ pub fn report_state(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     let pane_ref = check_pane_ref(p)?.unwrap_or_default();
     if pane_ref.is_empty() != (state == "stopped") {
         return Err(bad_report("paneRef", json!({ "state": state })));
+    }
+    // the drone answers: a fleet marked silent is no longer, whatever comes of the report
+    if let Some(heard) = drone_heard(&ctx) {
+        sys.order(&json!([heard]))?;
     }
     let old_mail = attr(&ctx.session, SESSION, "mailSince")
         .and_then(Value::as_str)
@@ -2199,8 +2282,63 @@ fn session_entry(caller: &dyn Host, entry: &mut Value, sid: &str, s: &Value, t: 
     };
     entry["canStart"] = json!(holds(caller, &room, START_RIGHT).unwrap_or(false));
     entry["canShare"] = json!(can_share);
-    entry["canWrite"] = json!(caller.may(sid, "write").unwrap_or(false));
+    // asked as the kernel's input route asks: `write` on every type the session carries
+    let can_write = caller.may(sid, "write").unwrap_or(false);
+    entry["canWrite"] = json!(can_write);
+    // a part of another type on the session blocks typing for whoever does not write it: the
+    // types the caller sees, besides the module's own
+    entry["writeBlockedBy"] = if can_write {
+        json!([])
+    } else {
+        json!(
+            s.get("types")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|t| t.get("type").and_then(Value::as_str).or(t.as_str()))
+                .filter(|t| ![SESSION, JOB, SCREEN_JOB].contains(t))
+                .collect::<Vec<_>>()
+        )
+    };
     entry["canScreen"] = json!(screen_ok);
+    // the job under way or the last one, for readers of the session's job part
+    entry["job"] = match job::read(s, Part::Run) {
+        Some(j) => json!({
+            "kind": j.kind, "state": j.state.as_str(), "seq": j.seq,
+            "requestedAt": j.requested_at,
+            "closedAt": j.times.closed.map(time::iso),
+            "error": if j.error.is_empty() { Value::Null } else { json!(j.error) },
+            "inputLength": job::value(s, Part::Run, "inputLength"),
+        }),
+        None => Value::Null,
+    };
+}
+
+/// The module's task at an object (agent or fleet), for a caller who reads it: `{subject,
+/// status}`, else `null`.
+fn task_of(obj: &Value) -> Value {
+    if !has_type(obj, TASK) || attr_str(obj, TASK, "role") != crate::TASK_ROLE {
+        return Value::Null;
+    }
+    json!({ "subject": attr(obj, TASK, "subject"), "status": attr(obj, TASK, "status") })
+}
+
+/// The state of the module's schedules and of the tasks module, for fleet administrators.
+fn health(caller: &dyn Host) -> Value {
+    let mut schedules = Vec::new();
+    if let Ok(list) = caller.generator(&json!({ "action": "list" })) {
+        for g in list.as_array().into_iter().flatten() {
+            let name = g.get("name").and_then(Value::as_str).unwrap_or_default();
+            let Some(op) = name.strip_prefix("schedule:") else {
+                continue;
+            };
+            schedules.push(json!({
+                "op": op, "id": g.get("id"), "state": g.get("state"), "failures": g.get("failures"),
+            }));
+        }
+    }
+    schedules.sort_by(|a, b| a["op"].as_str().cmp(&b["op"].as_str()));
+    json!({ "schedules": schedules, "tasksOutdated": crate::tasks::outdated(caller) })
 }
 
 pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
@@ -2242,6 +2380,7 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
                 // kept by the carrier, which reads the fleet's drone: the same for every caller
                 "wakerStale": marked_stale(&a),
                 "linkedByMe": attr_str(&a, AGENT, "linkedBy") == caller.me(),
+                "task": task_of(&a),
             });
             // the state of an account the module made, for its sponsor (token expiry, use of
             // the code); never a code or a token. The sponsor does not read the account itself,
@@ -2276,6 +2415,8 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
             "maxAgents": attr_i64(&f, FLEET, "maxAgents"), "profiles": attr_list(&f, FLEET, "profiles"),
             "drone": first_ref(&f, "drone"), "sealKey": attr_str(&f, FLEET, "sealKey"),
             "droneVersion": attr_str(&f, FLEET, "droneVersion"), "startedAt": attr(&f, FLEET, "startedAt"),
+            "droneSilentSince": attr(&f, FLEET, "droneSilentSince"),
+            "task": task_of(&f),
             "agents": agents,
         }));
     }
@@ -2296,32 +2437,29 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
         }
         shared.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     }
-    Ok(json!({ "fleets": fleets, "shared": shared, "canAdmin": can_admin, "now": time::iso(t) }))
+    let health = if can_admin {
+        health(caller)
+    } else {
+        Value::Null
+    };
+    Ok(
+        json!({ "fleets": fleets, "shared": shared, "canAdmin": can_admin, "health": health, "now": time::iso(t) }),
+    )
 }
 
-/// The last jobs of a session (inputs with their outcome), for readers of the session's jobs.
+/// The jobs of a session, for readers of its job parts: `{session, job, screen}`, each the part
+/// with its attributes, or `null`.
 pub fn jobs(caller: &dyn Host, p: &Value) -> Result<Value, String> {
     let session = param(p, "session")?;
-    readable(caller, session, SESSION)?;
-    let limit = p
-        .get("limit")
-        .and_then(Value::as_u64)
-        .unwrap_or(20)
-        .clamp(1, 50) as usize;
-    let mut items: Vec<Value> = session_jobs(caller, session)?
-        .iter()
-        .map(|j| {
-            json!({
-                "id": id_of(j), "kind": attr_str(j, JOB, "kind"), "state": attr_str(j, JOB, "state"),
-                "error": attr(j, JOB, "error"), "payload": attr(j, JOB, "payload"), "enter": attr(j, JOB, "enter"),
-                "requestedAt": attr(j, JOB, "requestedAt"), "requestedBy": first_ref(j, "requestedBy"),
-                "closedAt": attr(j, JOB, "closedAt"),
-            })
-        })
-        .collect();
-    items.sort_by(|a, b| b["requestedAt"].as_str().cmp(&a["requestedAt"].as_str()));
-    items.truncate(limit);
-    Ok(json!({ "session": session, "jobs": items }))
+    let s = readable(caller, session, SESSION)?;
+    if !caller.may(session, &format!("read@{JOB}"))? {
+        return Err(denied(JOB));
+    }
+    Ok(json!({
+        "session": session,
+        "job": job::shown(&s, Part::Run),
+        "screen": job::shown(&s, Part::Screen),
+    }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2371,61 +2509,109 @@ pub fn tick(h: &dyn Host, _p: &Value) -> Result<Value, String> {
     let t = now(h)?;
     let mut ops = Vec::new();
     let mut changed = 0;
-    let mut deleted = Vec::<String>::new();
+    let mut detached = 0;
     let mut wiped = Vec::new();
     // changes to agents, one update per agent
     let mut agents: std::collections::BTreeMap<String, Map<String, Value>> = Default::default();
-    for j in query_all(h, JOB, json!({ "references": true, "limit": 500 }))? {
-        let id = id_of(&j);
-        let kind = attr_str(&j, JOB, "kind");
-        let state = job_state(&j);
-        let times = job_times(&j);
-        if kind == "wipe" && state == JobState::Done {
-            wiped.extend(first_ref(&j, "session"));
-            continue;
+    // the fleet of each agent, and whether its drone is already marked silent
+    let mut fleet_of = std::collections::BTreeMap::new();
+    let mut removing = std::collections::BTreeSet::new();
+    for a in query_all(h, AGENT, json!({ "references": true, "limit": 500 }))? {
+        if attr_str(&a, AGENT, "state") == "removing" {
+            removing.insert(id_of(&a));
         }
-        match rules::tick(&kind, state, times, t) {
-            rules::Tick::Keep => {}
-            rules::Tick::Set(to, err) => {
-                changed += 1;
-                ops.push(update(
-                    &id,
-                    JOB,
-                    json!({ "state": to.as_str(), "error": err, "closedAt": time::iso(t) }),
-                ));
-                if kind == "start"
-                    && matches!(to, JobState::Failed | JobState::Expired)
-                    && let Some(s) = first_ref(&j, "session").and_then(|s| h.get(&s).ok())
-                    && attr_str(&s, SESSION, "state") == "starting"
-                {
-                    ops.push(update(
-                        &id_of(&s),
-                        SESSION,
-                        json!({ "state": "stopped", "stateSince": time::iso(t) }),
-                    ));
+        if let Some(f) = first_ref(&a, "fleet") {
+            fleet_of.insert(id_of(&a), f);
+        }
+    }
+    let mut silent = std::collections::BTreeSet::new();
+    for f in query_all(h, FLEET, json!({ "limit": 500 }))? {
+        if attr(&f, FLEET, "droneSilentSince").is_some() {
+            silent.insert(id_of(&f));
+        }
+    }
+    for s in query_all(h, SESSION, json!({ "references": true, "limit": 500 }))? {
+        let sid = id_of(&s);
+        let agent = first_ref(&s, "agent").unwrap_or_default();
+        let mut session_set = Map::new();
+        for part in [Part::Run, Part::Screen] {
+            let Some(j) = job::read(&s, part) else {
+                continue;
+            };
+            let kind = j.kind.as_str();
+            if kind == "wipe" && j.state == JobState::Done {
+                wiped.push(sid.clone());
+                continue;
+            }
+            match rules::tick(kind, j.state, j.times, t) {
+                rules::Tick::Keep => {}
+                rules::Tick::Set(to, err) => {
+                    changed += 1;
+                    let mut set =
+                        json!({ "state": to.as_str(), "error": err, "closedAt": time::iso(t) });
+                    if kind == "keys"
+                        && let Some(m) = set.as_object_mut()
+                    {
+                        m.extend(job::input_taken());
+                    }
+                    ops.push(job::update(&sid, part, set));
+                    // a job the drone never took: the fleet's drone is silent since now
+                    if err == Some("drone_timeout")
+                        && let Some(f) = fleet_of.get(&agent)
+                        && silent.insert(f.clone())
+                    {
+                        ops.push(update(
+                            f,
+                            FLEET,
+                            json!({ "droneSilentSince": time::iso(t) }),
+                        ));
+                    }
+                    if kind == "start"
+                        && matches!(to, JobState::Failed | JobState::Expired)
+                        && attr_str(&s, SESSION, "state") == "starting"
+                    {
+                        session_set.insert("state".into(), json!("stopped"));
+                        session_set.insert("stateSince".into(), json!(time::iso(t)));
+                    }
+                    // an enrolment the drone never took, or never reported: nobody knows whether
+                    // the code was used, so it goes
+                    if kind == "enroll" && !agent.is_empty() {
+                        let e = err.unwrap_or(match to {
+                            JobState::Unknown => "outcome_unknown",
+                            _ => "drone_timeout",
+                        });
+                        let m = agents.entry(agent.clone()).or_default();
+                        m.insert("enroll".into(), json!("failed"));
+                        m.insert("enrollError".into(), json!(e));
+                        m.insert("sealedCode".into(), Value::Null);
+                        m.insert("sealedAt".into(), Value::Null);
+                    }
                 }
-                // an enrolment the drone never took, or never reported: nobody knows whether
-                // the code was used, so it goes
-                if kind == "enroll"
-                    && let Some(agent) = first_ref(&j, "session")
-                        .and_then(|s| h.get(&s).ok())
-                        .and_then(|s| first_ref(&s, "agent"))
-                {
-                    let e = err.unwrap_or(match to {
-                        JobState::Unknown => "outcome_unknown",
-                        _ => "drone_timeout",
-                    });
-                    let m = agents.entry(agent).or_default();
-                    m.insert("enroll".into(), json!("failed"));
-                    m.insert("enrollError".into(), json!(e));
-                    m.insert("sealedCode".into(), Value::Null);
-                    m.insert("sealedAt".into(), Value::Null);
+                rules::Tick::Detach => {
+                    // a failed wipe stays on an agent being removed: it is what asks for help
+                    if kind == "wipe" && removing.contains(&agent) {
+                        continue;
+                    }
+                    detached += 1;
+                    ops.extend(job::detach(&sid, &s, part));
                 }
             }
-            rules::Tick::Delete => {
-                deleted.push(id.clone());
-                ops.push(json!({ "op": "delete", "id": id }));
-            }
+        }
+        // a session starting with no start under way (a stop displaced it and was never
+        // reported): nothing dates it any more
+        let start_running = job::read(&s, Part::Run).is_some_and(|j| {
+            j.kind == "start" && matches!(j.state, JobState::Open | JobState::Claimed)
+        });
+        if attr_str(&s, SESSION, "state") == "starting"
+            && !start_running
+            && attr_time(&s, SESSION, "stateSince")
+                .is_none_or(|since| t - since > rules::STARTING_ORPHAN_MS)
+        {
+            session_set.insert("state".into(), json!("stopped"));
+            session_set.insert("stateSince".into(), json!(time::iso(t)));
+        }
+        if !session_set.is_empty() {
+            ops.push(update(&sid, SESSION, Value::Object(session_set)));
         }
     }
     let mut cleared = 0;
@@ -2542,12 +2728,7 @@ pub fn tick(h: &dyn Host, _p: &Value) -> Result<Value, String> {
             continue;
         }
         removed += 1;
-        for j in all_ends(h, &session_id, "jobs")? {
-            if !deleted.contains(&j) {
-                deleted.push(j.clone());
-                ops.push(json!({ "op": "delete", "id": j }));
-            }
-        }
+        // the session's parts go with it, the agent's task with the agent
         if let Some(s) = &ctx.screen_id {
             ops.push(json!({ "op": "delete", "id": s }));
         }
@@ -2559,6 +2740,100 @@ pub fn tick(h: &dyn Host, _p: &Value) -> Result<Value, String> {
         h.order(&json!(ops))?;
     }
     Ok(
-        json!({ "changed": changed, "deleted": deleted.len(), "removedAgents": removed, "accountsGone": cleared, "agentsShown": shown }),
+        json!({ "changed": changed, "detached": detached, "removedAgents": removed, "accountsGone": cleared, "agentsShown": shown }),
     )
+}
+
+// ---------------------------------------------------------------------------------------------
+// Upgrade
+
+/// Orders one section of the upgrade hook writes at most; the kernel calls the hook again for
+/// the rest.
+const MIGRATE_ORDERS: usize = 10;
+
+/// The upgrade hook, as the module's carrier, in sections: deletes the jobs of versions before
+/// 0.5.0 (objects of their own, which the job part's host requirement no longer allows), settles
+/// what they left as the schedule would have (a start under way stops, a delivery under way
+/// fails, an agent being removed gets its wipe again), and stops every running fleet until its
+/// drone, which must be as new as the module, registers again. Each step finds its work afresh,
+/// so a section may run twice and a second run writes nothing.
+pub fn migrate(h: &dyn Host, _p: &Value) -> Result<Value, String> {
+    let t = now(h)?;
+    let mut work: Vec<Vec<Value>> = Vec::new();
+    // 1. old jobs: objects of the job type that are not sessions
+    let mut deleted = 0;
+    for j in query_all(h, JOB, json!({ "limit": 500 }))? {
+        if !has_type(&j, SESSION) {
+            deleted += 1;
+            work.push(vec![json!({ "op": "delete", "id": id_of(&j) })]);
+        }
+    }
+    // 2. what the old jobs under way leave: only where no job part of this version stands
+    // (so that a later upgrade touches nothing that runs)
+    let mut stopped = 0;
+    let mut wipes = 0;
+    let mut failed = 0;
+    let sessions: std::collections::BTreeMap<String, Value> =
+        query_all(h, SESSION, json!({ "references": true, "limit": 500 }))?
+            .into_iter()
+            .map(|s| (id_of(&s), s))
+            .collect();
+    for s in sessions.values() {
+        if attr_str(s, SESSION, "state") == "starting" && job::read(s, Part::Run).is_none() {
+            stopped += 1;
+            work.push(vec![update(
+                &id_of(s),
+                SESSION,
+                json!({ "state": "stopped", "stateSince": time::iso(t) }),
+            )]);
+        }
+    }
+    for a in query_all(h, AGENT, json!({ "references": true, "limit": 500 }))? {
+        let aid = id_of(&a);
+        let part = first_ref(&a, "session")
+            .and_then(|s| sessions.get(&s))
+            .and_then(|s| job::read(s, Part::Run));
+        if attr_str(&a, AGENT, "enroll") == "delivered" && part.is_none() {
+            failed += 1;
+            work.push(vec![update(
+                &aid,
+                AGENT,
+                json!({ "enroll": "failed", "enrollError": "drone_timeout", "sealedCode": null, "sealedAt": null }),
+            )]);
+        }
+        if attr_str(&a, AGENT, "state") == "removing"
+            && let Some(sid) = first_ref(&a, "session")
+            && let Ok(s) = h.get(&sid)
+            && job::read(&s, Part::Run).is_none()
+        {
+            wipes += 1;
+            let (w, _) = job::write(&sid, &s, Part::Run, "wipe", &h.me(), t, Map::new());
+            work.push(w);
+        }
+    }
+    // 3. running fleets whose drone is older than this version wait for their new drone
+    let mut fleets = 0;
+    for f in query_all(h, FLEET, json!({ "limit": 500 }))? {
+        if attr_str(&f, FLEET, "state") == "running"
+            && !rules::drone_current(&attr_str(&f, FLEET, "droneVersion"), crate::VERSION)
+        {
+            fleets += 1;
+            work.push(vec![update(
+                &id_of(&f),
+                FLEET,
+                json!({ "state": "stopped" }),
+            )]);
+        }
+    }
+    let more = work.len() > MIGRATE_ORDERS;
+    for w in work.into_iter().take(MIGRATE_ORDERS) {
+        h.order(&json!(w))?;
+    }
+    if more {
+        return Ok(json!({ "more": true, "state": {} }));
+    }
+    Ok(json!({
+        "deletedJobs": deleted, "sessionsStopped": stopped, "enrolmentsFailed": failed,
+        "wipes": wipes, "fleetsStopped": fleets,
+    }))
 }

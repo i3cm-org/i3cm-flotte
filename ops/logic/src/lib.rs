@@ -5,14 +5,17 @@
 //! connection, and [`sim`] (feature `sim`) on an in-memory tenant for the tests.
 //!
 //! Rights come from rooms: the module's room `flotte`, below it one room per fleet, below that
-//! one room per agent. `Fleet` and `Agent` lie in the fleet's room; `Session`, `Screen` and
-//! `Job` in the agent's room. Every write goes through the module's carrier.
+//! one room per agent. `Fleet` and `Agent` lie in the fleet's room; `Session` and `Screen` in the
+//! agent's room. A session carries its jobs as parts (`Job`, `ScreenJob`); agents and fleets carry
+//! the module's tasks as parts (`tasks:Task`). Every write goes through the module's carrier.
 
+pub mod job;
 pub mod ops;
 pub mod rules;
 pub mod screen;
 #[cfg(any(test, feature = "sim"))]
 pub mod sim;
+pub mod tasks;
 pub mod time;
 
 use serde_json::{Value, json};
@@ -50,19 +53,31 @@ pub trait Host {
     /// The state of an agent account of the module: `{"account", "active", "sponsor",
     /// "redeemedAt", "attemptsAfterUse", "tokens", "tokenExpires", "lastUsed"}`. Never aborts.
     fn account_info(&self, account: &str) -> Result<Value, String>;
+    /// The module's generators (`{"action": "list"}`: its schedules as `schedule:<op>` with
+    /// `identity`, `state` and `failures`).
+    fn generator(&self, request: &Value) -> Result<Value, String>;
 }
 
 // ---------------------------------------------------------------------------------------------
 // Names
 
 pub const NS: &str = "flotte";
+/// The module's version: a drone older than this cannot carry its jobs.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MODULE_ROOM: &str = "flotte";
 
 pub const FLEET: &str = "flotte:Fleet";
 pub const AGENT: &str = "flotte:Agent";
 pub const SESSION: &str = "flotte:Session";
 pub const SCREEN: &str = "flotte:Screen";
+/// The part of a session that carries its job for the drone (start, stop, keys, enroll, wipe).
 pub const JOB: &str = "flotte:Job";
+/// The part of a session that carries its snapshot job.
+pub const SCREEN_JOB: &str = "flotte:ScreenJob";
+/// The task type of the tasks module, attached by the module's schedules to agents and fleets.
+pub const TASK: &str = "tasks:Task";
+/// The role of the module's tasks.
+pub const TASK_ROLE: &str = "flotte:fleetOperator";
 /// The text of a `Screen` that holds the snapshot.
 pub const SCREEN_TEXT: &str = "flotte:screen";
 
@@ -74,8 +89,8 @@ pub const START_RIGHT: &str = "flotte:StartRight";
 pub const SHARE_RIGHT: &str = "flotte:ShareRight";
 pub const DRONE_RIGHT: &str = "flotte:DroneRight";
 pub const MARKERS: &[&str] = &[ADMIN_RIGHT, START_RIGHT, SHARE_RIGHT, DRONE_RIGHT];
-/// The five types of the module with objects.
-pub const TYPES: &[&str] = &[FLEET, AGENT, SESSION, SCREEN, JOB];
+/// The types of the module that objects carry (the last two as parts of a session).
+pub const TYPES: &[&str] = &[FLEET, AGENT, SESSION, SCREEN, JOB, SCREEN_JOB];
 
 pub const VIEWER: &str = "flotte:viewer";
 pub const OPERATOR: &str = "flotte:operator";
@@ -84,6 +99,7 @@ pub const PANE_VIEWER: &str = "flotte:paneViewer";
 pub const PANE_WRITER: &str = "flotte:paneWriter";
 pub const PANE_OWNER: &str = "flotte:paneOwner";
 pub const DRONE: &str = "flotte:drone";
+pub const FLEET_OPERATOR: &str = "flotte:fleetOperator";
 /// The profile of an agent's own account at its agent's room: registers the pane.
 pub const AGENT_PROFILE: &str = "flotte:agent";
 
@@ -176,6 +192,12 @@ pub const OPERATIONS: &[OpDef] = &[
         secret_result: false,
     },
     op("tick", false, false, false),
+    op("syncTasks", false, false, false),
+    op("syncAccountTasks", false, false, false),
+    OpDef {
+        hook_only: true,
+        ..op("migrate", false, false, false)
+    },
 ];
 
 /// The operations the kernel calls only from its pane routes (`pane` in `i3cm/module.ts`): `show`
@@ -228,6 +250,9 @@ pub fn dispatch(
         "jobs" => ops::jobs(caller, p),
         "guard" => ops::guard(caller, need()?, p),
         "tick" => ops::tick(caller, p),
+        "syncTasks" => tasks::sync_tasks(caller, p),
+        "syncAccountTasks" => tasks::sync_account_tasks(caller, p),
+        "migrate" => ops::migrate(caller, p),
         other => Err(error(
             "flotte.unknown_operation",
             404,

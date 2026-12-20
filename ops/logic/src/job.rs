@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The jobs of a session as parts of it. A session carries at most one `flotte:Job` (start, stop,
+//! keys, enroll, wipe) and at most one `flotte:ScreenJob` (snapshots). A new job overwrites a part
+//! whose job ended and counts its number (`jobSeq`, `screenSeq`) up; while the part stays
+//! attached, a job is the pair of session and number, and over time the triple with its
+//! `requestedAt`. Every attribute of a part carries its prefix (`job`, `screen`): filters on the
+//! session name part attributes by their bare name.
+
+use serde_json::{Map, Value, json};
+
+use crate::rules::{self, JobState, JobTimes, Standing};
+use crate::{
+    JOB, SCREEN_JOB, SESSION, attr, attr_i64, attr_str, attr_time, first_ref, has_type, time,
+};
+
+/// Which part of a session a job lives in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    /// `flotte:Job`
+    Run,
+    /// `flotte:ScreenJob`
+    Screen,
+}
+
+impl Part {
+    pub fn parse(s: &str) -> Option<Part> {
+        match s {
+            "run" => Some(Part::Run),
+            "screen" => Some(Part::Screen),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Part::Run => "run",
+            Part::Screen => "screen",
+        }
+    }
+    pub fn ty(self) -> &'static str {
+        match self {
+            Part::Run => JOB,
+            Part::Screen => SCREEN_JOB,
+        }
+    }
+    fn prefix(self) -> &'static str {
+        match self {
+            Part::Run => "job",
+            Part::Screen => "screen",
+        }
+    }
+    /// The attribute `name` (`state`, `seq`, …) of this part, with its prefix.
+    pub fn key(self, name: &str) -> String {
+        let mut c = name.chars();
+        let first = c.next().map(|f| f.to_ascii_uppercase()).unwrap_or_default();
+        format!("{}{first}{}", self.prefix(), c.as_str())
+    }
+    /// The end that names who asked for the job.
+    pub fn requested_by(self) -> String {
+        self.key("requestedBy")
+    }
+    /// The reference of that end, as orders name it.
+    pub fn requested_by_reference(self) -> String {
+        format!("{}.{}", self.ty(), self.requested_by())
+    }
+}
+
+/// A job as its part carries it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Job {
+    pub part: Part,
+    /// `screen` for a snapshot job
+    pub kind: String,
+    pub state: JobState,
+    pub seq: i64,
+    pub times: JobTimes,
+    /// `jobRequestedAt` as written, for the drone's retry keys
+    pub requested_at: String,
+    pub pane_ref: String,
+    pub error: String,
+}
+
+impl Job {
+    pub fn standing(&self, now: i64) -> Standing {
+        rules::standing(&self.kind, self.state, self.times, now)
+    }
+    pub fn running(&self, now: i64) -> bool {
+        matches!(self.standing(now), Standing::Running(_))
+    }
+}
+
+/// The job of a part of the session (as the handle reads it), if the part is attached.
+pub fn read(session: &Value, part: Part) -> Option<Job> {
+    if !has_type(session, part.ty()) {
+        return None;
+    }
+    let t = part.ty();
+    let get = |n: &str| attr_str(session, t, &part.key(n));
+    Some(Job {
+        part,
+        kind: match part {
+            Part::Run => get("kind"),
+            Part::Screen => "screen".into(),
+        },
+        state: JobState::parse(&get("state")).unwrap_or(JobState::Failed),
+        seq: attr_i64(session, t, &part.key("seq")).unwrap_or(0),
+        times: JobTimes {
+            requested: attr_time(session, t, &part.key("requestedAt")).unwrap_or(0),
+            claimed: attr_time(session, t, &part.key("claimedAt")),
+            closed: attr_time(session, t, &part.key("closedAt")),
+        },
+        requested_at: get("requestedAt"),
+        pane_ref: get("paneRef"),
+        error: get("error"),
+    })
+}
+
+/// An attribute of a part as the handle reads it.
+pub fn value<'a>(session: &'a Value, part: Part, name: &str) -> Option<&'a Value> {
+    attr(session, part.ty(), &part.key(name))
+}
+
+/// The attributes of a new job: every attribute of the part (those not used as `null`), so that
+/// nothing of the job before stays. `extra` names attributes by their bare name.
+fn fresh(
+    part: Part,
+    kind: &str,
+    seq: i64,
+    now: i64,
+    pane_ref: &str,
+    extra: &Map<String, Value>,
+) -> Value {
+    let mut a = Map::new();
+    let names: &[&str] = match part {
+        Part::Run => &[
+            "claimedAt",
+            "closedAt",
+            "payload",
+            "enter",
+            "error",
+            "inputLength",
+            "inputAt",
+        ],
+        Part::Screen => &["closedAt", "error"],
+    };
+    for n in names {
+        a.insert(part.key(n), Value::Null);
+    }
+    if part == Part::Run {
+        a.insert(part.key("kind"), json!(kind));
+    }
+    a.insert(part.key("state"), json!("open"));
+    a.insert(part.key("seq"), json!(seq));
+    a.insert(part.key("requestedAt"), json!(time::iso(now)));
+    a.insert(part.key("paneRef"), json!(pane_ref));
+    for (k, v) in extra {
+        a.insert(part.key(k), v.clone());
+    }
+    Value::Object(a)
+}
+
+/// Order operations that write a new job into a part of the session: attached with number 1 when
+/// the part is missing, else overwritten with the next number; the end `…RequestedBy` names the
+/// caller; the job keeps the session's pane. The caller has checked that the part's job may be overwritten. Answers the operations
+/// and the new job's number.
+pub fn write(
+    session_id: &str,
+    session: &Value,
+    part: Part,
+    kind: &str,
+    requested_by: &str,
+    now: i64,
+    extra: Map<String, Value>,
+) -> (Vec<Value>, i64) {
+    let t = part.ty();
+    let pane_ref = attr_str(session, SESSION, "paneRef");
+    let pane_ref = pane_ref.as_str();
+    let mut ops = Vec::new();
+    let seq = match read(session, part) {
+        Some(old) => {
+            let seq = old.seq.max(0) + 1;
+            if first_ref(session, &part.requested_by()).is_some() {
+                ops.push(json!({ "op": "unlink", "id": session_id, "end": part.requested_by() }));
+            }
+            ops.push(json!({ "op": "update", "id": session_id, "types": { t: fresh(part, kind, seq, now, pane_ref, &extra) } }));
+            seq
+        }
+        None => {
+            ops.push(json!({ "op": "attach", "id": session_id, "type": t, "values": fresh(part, kind, 1, now, pane_ref, &extra) }));
+            1
+        }
+    };
+    ops.push(json!({ "op": "link", "reference": part.requested_by_reference(), "from": session_id, "to": requested_by }));
+    (ops, seq)
+}
+
+/// An update of attributes of a part, named by their bare names.
+pub fn update(session_id: &str, part: Part, attrs: Value) -> Value {
+    let mut a = Map::new();
+    if let Some(m) = attrs.as_object() {
+        for (k, v) in m {
+            a.insert(part.key(k), v.clone());
+        }
+    }
+    json!({ "op": "update", "id": session_id, "types": { part.ty(): a } })
+}
+
+/// Order operations that take a part off the session: the end that names the caller first.
+pub fn detach(session_id: &str, session: &Value, part: Part) -> Vec<Value> {
+    let mut ops = Vec::new();
+    if first_ref(session, &part.requested_by()).is_some() {
+        ops.push(json!({ "op": "unlink", "id": session_id, "end": part.requested_by() }));
+    }
+    ops.push(json!({ "op": "detach", "id": session_id, "type": part.ty() }));
+    ops
+}
+
+// ---------------------------------------------------------------------------------------------
+// The input of a `keys` job. It passes through the job part only from the call that types until
+// the drone takes it: the claim empties it in its own order, and so does every end of the job.
+// What stays on the part is the input's length and time. Kept behind these functions so that the
+// way the input reaches the drone can change without touching the operations.
+
+/// The attributes (bare names) that carry an input to the drone.
+pub fn input(keys: &str, enter: bool, now: i64) -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("payload".into(), json!(keys));
+    m.insert("enter".into(), json!(enter));
+    m.insert("inputLength".into(), json!(keys.chars().count()));
+    m.insert("inputAt".into(), json!(time::iso(now)));
+    m
+}
+
+/// The input waiting for the drone, as the handle reads it.
+pub fn input_of(session: &Value) -> Value {
+    value(session, Part::Run, "payload")
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+/// The attributes (bare names) that drop an input once the drone took it or the job ended.
+pub fn input_taken() -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("payload".into(), Value::Null);
+    m
+}
+
+/// The account an `enroll` job is for (an id, no secret), as the handle reads it.
+pub fn enroll_account(session: &Value) -> String {
+    value(session, Part::Run, "payload")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The part as a data source shows it: its attributes by their names, or `null`.
+pub fn shown(session: &Value, part: Part) -> Value {
+    if !has_type(session, part.ty()) {
+        return Value::Null;
+    }
+    let mut out = session
+        .get("parts")
+        .and_then(Value::as_array)
+        .and_then(|ps| {
+            ps.iter()
+                .find(|p| p.get("type").and_then(Value::as_str) == Some(part.ty()))
+        })
+        .and_then(|p| p.get("attributes"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if let Some(by) = first_ref(session, &part.requested_by()) {
+        out[part.requested_by()] = json!(by);
+    }
+    out
+}

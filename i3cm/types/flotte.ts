@@ -1,4 +1,4 @@
-import { ns, indexed, unique, uniqueIn, texts, noFreeze, Ref, DateTime, LocalDate, Enum, Int } from "@i3cm/lib";
+import { ns, indexed, unique, uniqueIn, texts, noFreeze, requires, Ref, DateTime, LocalDate, Enum, Int } from "@i3cm/lib";
 import { Account, AgentAccount, DroneAccount } from "@i3cm/base";
 
 /** A fleet: one fleet drone and its pane host, with a number of slots for agents. Lies in its own
@@ -23,6 +23,13 @@ export class Fleet {
   /** The room `_accounts` below the fleet's room, which holds the agent accounts the module makes. */
   accountsRoom?: string;
   drone?: Ref<DroneAccount, "flotteFleet">;
+  /** Since when a job of the fleet stayed unanswered (a job the schedule ended with
+   * `drone_timeout`); emptied by the drone's next call. */
+  droneSilentSince?: DateTime;
+  /** The account (an id) whose call of `bindDrone` bound the drone; a text, never a reference. */
+  boundBy?: string;
+  /** When the fleet was created; empty for fleets made before 0.5.0. */
+  requestedAt?: DateTime;
 }
 
 /** An agent of a fleet: a name, a slot, a fixed start profile, and the agent account its pane is
@@ -70,6 +77,9 @@ export class Agent {
    * emptied once used, refused or expired. */
   sealedCode?: string;
   sealedAt?: DateTime;
+  /** When a code for the agent's account could last have been issued: `createAccount`, then
+   * each `issueCode`. Empty for agents made before 0.5.0. */
+  codeAt?: DateTime;
 }
 
 /** The one session of an agent, the same object across runs. Lies in the agent's room. The
@@ -108,26 +118,64 @@ export class Screen {
   session!: Ref<Session, "screen", "0..1">;
 }
 
-/** A job for the fleet's drone: a snapshot, a start, a stop, an input, or wiping an agent's home.
- * The caller creates it through an operation; the drone claims and closes it. Lies in the
- * agent's room; read only by holders of a pane profile and by the drone. */
-@ns("flotte") @noFreeze
+/** The job of a session for the fleet's drone: a start, a stop, an input, an enrolment or wiping
+ * the agent's home. A part of the session, at most one per session: a new job overwrites the one
+ * that ended and counts `jobSeq` up. The caller writes it through an operation; the drone claims
+ * and closes it. Read only by holders of `paneWriter` or `paneOwner`, the drone and the carrier.
+ * Every attribute carries the prefix `job`, as filters on the session name a part's attributes
+ * by their bare name. The attributes without the prefix and the ends `session` and `requestedBy`
+ * are what jobs were before 0.5.0 (objects of their own): declared for one more version so that
+ * the upgrade can read and delete them, never written. */
+@ns("flotte") @requires(Session)
 export class Job {
-  @indexed kind!: Enum<"screen" | "start" | "stop" | "keys" | "enroll" | "wipe">;
-  @indexed state!: Enum<"open" | "claimed" | "done" | "failed" | "expired" | "unknown">;
-  requestedAt!: DateTime;
+  @indexed jobKind!: Enum<"start" | "stop" | "keys" | "enroll" | "wipe">;
+  @indexed jobState!: Enum<"open" | "claimed" | "done" | "failed" | "expired" | "unknown">;
+  /** The number of the job at this session, from 1. */
+  jobSeq!: Int;
+  jobRequestedAt!: DateTime;
+  jobClaimedAt?: DateTime;
+  jobClosedAt?: DateTime;
+  /** The session's pane when the job was written. */
+  jobPaneRef?: string;
+  /** The input of `keys` while it waits for the drone (emptied once the drone took it), or the
+   * account an `enroll` is for. */
+  jobPayload?: string;
+  jobEnter?: boolean;
+  /** Characters of the input of `keys`, and when it was given: what stays of an input. */
+  jobInputLength?: Int;
+  jobInputAt?: DateTime;
+  jobError?: Enum<"pane_changed" | "host_down" | "rejected" | "not_running" | "drone_timeout" | "stale_key" | "code_expired" | "wrong_account" | "not_writable" | "token_lost" | "rate_limited" | "redeem_timeout">;
+  /** Whoever asked for the job. Optional: the reference ends when that account is deleted. */
+  jobRequestedBy?: Ref<Account, "flotteJobRequested">;
+  // before 0.5.0, never written
+  @indexed kind?: Enum<"screen" | "start" | "stop" | "keys" | "enroll" | "wipe">;
+  @indexed state?: Enum<"open" | "claimed" | "done" | "failed" | "expired" | "unknown">;
+  requestedAt?: DateTime;
   claimedAt?: DateTime;
   closedAt?: DateTime;
-  /** The session's pane when the job was created. */
   paneRef?: string;
-  /** The input, at most 1,024 characters (`keys` only). */
   payload?: string;
   enter?: boolean;
   error?: Enum<"pane_changed" | "host_down" | "rejected" | "not_running" | "drone_timeout" | "stale_key" | "code_expired" | "wrong_account" | "not_writable" | "token_lost" | "rate_limited" | "redeem_timeout">;
-  session!: Ref<Session, "jobs">;
-  /** Whoever asked for the job. Optional: the reference ends when that account is deleted, and
-   * a job never stops the deletion of a person or an account. */
+  session?: Ref<Session, "jobs">;
   requestedBy?: Ref<Account, "flotteRequested">;
+}
+
+/** The snapshot job of a session: a part beside `flotte:Job`, so that a snapshot never waits for
+ * an input or a start. Written by `showPane`, reported by the drone without a claim. The day's
+ * count of snapshots of the session stays on it (`screenDay`, `screenCount`). */
+@ns("flotte") @requires(Session)
+export class ScreenJob {
+  @indexed screenState!: Enum<"open" | "done" | "failed">;
+  screenSeq!: Int;
+  screenRequestedAt!: DateTime;
+  screenClosedAt?: DateTime;
+  /** The session's pane when the job was written: the drone takes the snapshot of this pane. */
+  screenPaneRef?: string;
+  screenError?: Enum<"pane_changed" | "host_down" | "rejected" | "not_running" | "drone_timeout" | "stale_key" | "code_expired" | "wrong_account" | "not_writable" | "token_lost" | "rate_limited" | "redeem_timeout">;
+  screenRequestedBy?: Ref<Account, "flotteScreenRequested">;
+  screenDay?: LocalDate;
+  screenCount?: Int;
 }
 
 /** Marker types: no object of them ever exists. `create` on one in a profile means "may call

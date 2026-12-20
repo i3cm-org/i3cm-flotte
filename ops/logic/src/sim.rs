@@ -21,12 +21,21 @@
 //! accounts by a tenant administrator included. A module's error reaches the caller with the
 //! status the module set only if it is 400, 404, 409 or 422; any other becomes 400.
 //!
+//! Objects carry parts: a type attached to an object (`attach`, `detach`) has attributes and ends
+//! of its own. A reader sees the parts whose types it reads; `may(id, "write")` without a type
+//! asks `write` on every type the object carries, `write@ns:Type` only on that one. Filters name
+//! part attributes by their bare name: the object's own attribute wins, a name two attachable
+//! types declare is `path.ambiguous`. The tasks module is modelled as far as the module meets it
+//! (`tasks:Task` as a part, its reserved status and role, its ends, the read probe on `role`), and
+//! a detached part's values come back when it is attached again. Schedules count their failures
+//! as the kernel does (three in a row: `resting`), and `generator {"action": "list"}` lists them.
+//!
 //! It knows only what the module uses, and decides rights the way the kernel's rules describe
 //! them: a right of a profile assigned at room R covers what lies in R or below; `write`
-//! includes `read`. What is not modelled (groups, blocks, `profileRooms`, parts) is not used by
-//! the module.
+//! includes `read`. What is not modelled (groups, blocks, `profileRooms`) is not used by the
+//! module.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
@@ -39,6 +48,7 @@ pub fn profile_rights(name: &str) -> Vec<(&'static [&'static str], &'static [&'s
     const R: &[&str] = &["read"];
     const RW: &[&str] = &["read", "write"];
     const C: &[&str] = &["create"];
+    const ALL: &[&str] = &["read", "write", "create", "delete"];
     match name {
         "flotte:viewer" => vec![(R, &["flotte:Fleet", "flotte:Agent", "flotte:Session"])],
         "flotte:operator" => vec![
@@ -48,15 +58,20 @@ pub fn profile_rights(name: &str) -> Vec<(&'static [&'static str], &'static [&'s
         "flotte:fleetAdmin" => vec![
             (R, &["flotte:Fleet", "flotte:Agent", "flotte:Session"]),
             (C, &["flotte:AdminRight"]),
+            (RW, &["tasks:Task"]),
+        ],
+        "flotte:fleetOperator" => vec![
+            (R, &["flotte:Fleet", "flotte:Agent", "flotte:Session"]),
+            (RW, &["tasks:Task"]),
         ],
         "flotte:paneViewer" => vec![(R, &["flotte:Session", "flotte:Screen"])],
         "flotte:paneWriter" => vec![
-            (R, &["flotte:Screen", "flotte:Job"]),
-            (RW, &["flotte:Session"]),
+            (R, &["flotte:Screen"]),
+            (RW, &["flotte:Session", "flotte:Job", "flotte:ScreenJob"]),
         ],
         "flotte:paneOwner" => vec![
-            (R, &["flotte:Screen", "flotte:Job"]),
-            (RW, &["flotte:Session"]),
+            (R, &["flotte:Screen"]),
+            (RW, &["flotte:Session", "flotte:Job", "flotte:ScreenJob"]),
             (C, &["flotte:ShareRight"]),
         ],
         "flotte:agent" => vec![(RW, &["flotte:Session"])],
@@ -69,6 +84,7 @@ pub fn profile_rights(name: &str) -> Vec<(&'static [&'static str], &'static [&'s
                     "flotte:Session",
                     "flotte:Screen",
                     "flotte:Job",
+                    "flotte:ScreenJob",
                 ],
             ),
             (C, &["flotte:DroneRight"]),
@@ -77,13 +93,15 @@ pub fn profile_rights(name: &str) -> Vec<(&'static [&'static str], &'static [&'s
         // at the root)
         "flotte:system" => vec![
             (
-                &["read", "write", "create", "delete"],
+                ALL,
                 &[
                     "flotte:Fleet",
                     "flotte:Agent",
                     "flotte:Session",
                     "flotte:Screen",
                     "flotte:Job",
+                    "flotte:ScreenJob",
+                    "tasks:Task",
                 ],
             ),
             (&["read", "create", "delete"], &["base:Room"]),
@@ -111,26 +129,23 @@ pub fn profile_rights(name: &str) -> Vec<(&'static [&'static str], &'static [&'s
         // not of the module: what a tenant administrator may do with the module's objects
         "test:tenantAdmin" => vec![
             (
-                RW,
+                ALL,
                 &[
                     "flotte:Fleet",
                     "flotte:Agent",
                     "flotte:Session",
                     "flotte:Screen",
                     "flotte:Job",
-                    "base:PersonAccount",
-                    "base:AgentAccount",
-                    "base:DroneAccount",
+                    "flotte:ScreenJob",
+                    "tasks:Task",
                 ],
             ),
             (
-                C,
+                RW,
                 &[
-                    "flotte:Fleet",
-                    "flotte:Agent",
-                    "flotte:Session",
-                    "flotte:Screen",
-                    "flotte:Job",
+                    "base:PersonAccount",
+                    "base:AgentAccount",
+                    "base:DroneAccount",
                 ],
             ),
         ],
@@ -143,6 +158,9 @@ pub fn profile_rights(name: &str) -> Vec<(&'static [&'static str], &'static [&'s
                 "base:DroneAccount",
             ],
         )],
+        // the tasks module's own profiles, as far as tasks are concerned
+        "tasks:reader" => vec![(R, &["tasks:Task"])],
+        "tasks:worker" => vec![(RW, &["tasks:Task"]), (C, &["tasks:Task"])],
         _ => vec![],
     }
 }
@@ -151,6 +169,7 @@ pub const PROFILES: &[&str] = &[
     "flotte:viewer",
     "flotte:operator",
     "flotte:fleetAdmin",
+    "flotte:fleetOperator",
     "flotte:paneViewer",
     "flotte:paneWriter",
     "flotte:paneOwner",
@@ -158,17 +177,147 @@ pub const PROFILES: &[&str] = &[
     "flotte:agent",
     "test:accountReader",
     "test:tenantAdmin",
+    "tasks:reader",
+    "tasks:worker",
 ];
 
 /// Named filters of the module, as `i3cm/module.ts` declares them.
 pub const FILTERS: &[(&str, &str, &str)] = &[
-    ("flotte:jobs", "flotte:Job", "state = 'open'"),
+    ("flotte:jobs", "flotte:Session", "jobState = 'open'"),
+    (
+        "flotte:screenJobs",
+        "flotte:Session",
+        "screenState = 'open'",
+    ),
     (
         "flotte:attention",
         "flotte:Session",
         "state in ('trust_prompt', 'auth_prompt')",
     ),
+    (
+        "flotte:fleetTasks",
+        "tasks:Task",
+        "role = 'flotte:fleetOperator' and @tasks:open",
+    ),
 ];
+
+/// The tasks module's named filter `tasks:open`, written out.
+pub const TASKS_OPEN: &str = "status in ('open', 'in_progress', 'waiting')";
+
+/// The attributes of `flotte:Session` (`i3cm/types/flotte.ts`): a filter on a session names its
+/// own attribute first. A test reads them from the file.
+pub const SESSION_ATTRS: &[&str] = &[
+    "state",
+    "stateSince",
+    "paneRef",
+    "startedAt",
+    "mailSince",
+    "reportDay",
+    "reportCount",
+    "lastReportAt",
+    "holders",
+    "agentName",
+    "accountId",
+];
+
+/// Types that can be attached to a session (`@requires(flotte:Session)`), with their attributes
+/// and ends: a filter on the session resolves a bare name among them. A test reads them from the
+/// file.
+pub const SESSION_PARTS: &[(&str, &[&str])] = &[
+    (
+        "flotte:Job",
+        &[
+            "jobKind",
+            "jobState",
+            "jobSeq",
+            "jobRequestedAt",
+            "jobClaimedAt",
+            "jobClosedAt",
+            "jobPaneRef",
+            "jobPayload",
+            "jobEnter",
+            "jobInputLength",
+            "jobInputAt",
+            "jobError",
+            "jobRequestedBy",
+            "kind",
+            "state",
+            "requestedAt",
+            "claimedAt",
+            "closedAt",
+            "paneRef",
+            "payload",
+            "enter",
+            "error",
+            "session",
+            "requestedBy",
+        ],
+    ),
+    (
+        "flotte:ScreenJob",
+        &[
+            "screenState",
+            "screenSeq",
+            "screenRequestedAt",
+            "screenClosedAt",
+            "screenPaneRef",
+            "screenError",
+            "screenRequestedBy",
+            "screenDay",
+            "screenCount",
+        ],
+    ),
+];
+
+/// Where a bare name in a filter on a host type points: the host's own attribute, the one part
+/// type that declares it, or `path.ambiguous` when two do.
+pub fn resolve(
+    host: &str,
+    name: &str,
+    own: &[&str],
+    parts: &[(&str, &[&str])],
+) -> Result<Option<String>, String> {
+    if host != "flotte:Session" || own.contains(&name) {
+        return Ok(None);
+    }
+    let found: Vec<&str> = parts
+        .iter()
+        .filter(|(_, names)| names.contains(&name))
+        .map(|(t, _)| *t)
+        .collect();
+    match found.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(one.to_string())),
+        _ => Err(error(
+            "path.ambiguous",
+            400,
+            "a name in the filter is declared by more than one attachable type",
+            "",
+            json!({ "name": name, "types": found }),
+        )),
+    }
+}
+
+/// Checks a filter on a host type against the catalog: every bare name resolves to one place.
+pub fn check_filter(host: &str, expr: &str, parts: &[(&str, &[&str])]) -> Result<(), String> {
+    for name in names_in(expr) {
+        resolve(host, &name, SESSION_ATTRS, parts)?;
+    }
+    Ok(())
+}
+
+fn names_in(expr: &str) -> Vec<String> {
+    expr.split(" and ")
+        .filter_map(|c| {
+            let c = c.trim();
+            if c.starts_with('@') {
+                return None;
+            }
+            let end = c.find([' ', '.']).unwrap_or(c.len());
+            Some(c[..end].to_string())
+        })
+        .collect()
+}
 
 /// The required references of the module's types (`!` in `i3cm/types/flotte.ts`), as (type,
 /// end): at the end of an order each object of the type has one. A test reads them from the file.
@@ -176,19 +325,58 @@ pub const REQUIRED: &[(&str, &str)] = &[
     ("flotte:Agent", "fleet"),
     ("flotte:Session", "agent"),
     ("flotte:Screen", "session"),
-    ("flotte:Job", "session"),
 ];
+
+/// Milliseconds an operation of module code may take (the kernel's limit for a run).
+pub const OP_LIMIT_MS: i64 = 10_000;
 
 /// Characters an input through the pane route may have at most.
 pub const PANE_KEYS_LIMIT: usize = 1024;
 
 #[derive(Clone, Debug, Default)]
 pub struct Obj {
+    /// the object's type first, then the types attached to it
     pub types: Vec<String>,
+    /// the attributes of the object's type
     pub attrs: Map<String, Value>,
+    /// the attributes of each attached type
+    pub parts: BTreeMap<String, Map<String, Value>>,
+    /// the values of a detached part, which come back when it is attached again (kernel 0.12.8)
+    pub ghosts: BTreeMap<String, Map<String, Value>>,
     pub rooms: Vec<String>,
     pub version: u64,
     pub texts: BTreeMap<String, String>,
+}
+
+impl Obj {
+    /// The attributes of one of the object's types.
+    pub fn of(&self, t: &str) -> Option<&Map<String, Value>> {
+        if self.types.first().map(String::as_str) == Some(t) {
+            Some(&self.attrs)
+        } else {
+            self.parts.get(t)
+        }
+    }
+    fn of_mut(&mut self, t: &str) -> Option<&mut Map<String, Value>> {
+        if self.types.first().map(String::as_str) == Some(t) {
+            Some(&mut self.attrs)
+        } else {
+            self.parts.get_mut(t)
+        }
+    }
+    pub fn carries(&self, t: &str) -> bool {
+        self.types.iter().any(|x| x == t)
+    }
+}
+
+/// A generator of the module (its schedules), as the kernel keeps it.
+#[derive(Clone, Debug)]
+pub struct Generator {
+    pub id: String,
+    pub op: String,
+    pub rrule: String,
+    pub state: String,
+    pub failures: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -282,6 +470,20 @@ pub struct World {
     pub refuse_grant: Option<String>,
     /// tests: the carrier does not see the reference `sponsor` of an agent account
     pub hide_sponsor: bool,
+    /// the module's schedules by operation
+    pub generators: BTreeMap<String, Generator>,
+    /// tests: the tasks module knows `role` (0.7.0-alpha.11 and later); without it a query that
+    /// names `role` fails, as the read probe expects of tasks 0.6.0
+    pub tasks_role: bool,
+    /// tests: objects at which the tasks module refuses every write of a task
+    pub poison: BTreeSet<String>,
+    /// tests: milliseconds each read (and each `account-info`) of module code takes
+    pub read_delay: i64,
+    pub info_delay: i64,
+    /// time spent by reads in the running operation, added to the clock at its end
+    pub lag: Cell<i64>,
+    /// tests: every order as it was asked for, with the account that asked, refused ones too
+    pub orders: Vec<(String, Value)>,
     /// objects written in the open order
     touched: BTreeSet<String>,
     /// filter membership of touched objects when the order first touched them
@@ -322,10 +524,47 @@ fn reverse(reference: &str) -> &'static str {
         "flotte:Screen.session" => "screen",
         "flotte:Job.session" => "jobs",
         "flotte:Job.requestedBy" => "flotteRequested",
+        "flotte:Job.jobRequestedBy" => "flotteJobRequested",
+        "flotte:ScreenJob.screenRequestedBy" => "flotteScreenRequested",
         "base:Assignment.holder" => "assignments",
+        "tasks:Task.assignees" => "tasksAssigned",
+        "tasks:Task.editor" => "tasksEdited",
+        "tasks:Task.parent" => "subtasks",
+        "tasks:Task.series" => "occurrences",
+        "tasks:Task.current" => "currentOf",
+        "tasks:Task.concerns" => "tasksConcerning",
+        "tasks:Task.escalateTo" => "tasksEscalated",
         other => panic!("unknown reference {other}"),
     }
 }
+
+/// The type that declares a reference.
+fn ref_type(reference: &str) -> &str {
+    reference.rsplit_once('.').map(|(t, _)| t).unwrap_or("")
+}
+
+/// Every reference the simulation knows, for finding the one an end of an object belongs to.
+const REFERENCES: &[&str] = &[
+    "flotte:Agent.fleet",
+    "flotte:Fleet.drone",
+    "flotte:Agent.account",
+    "flotte:Session.agent",
+    "flotte:Session.account",
+    "flotte:Session.startedBy",
+    "flotte:Screen.session",
+    "flotte:Job.session",
+    "flotte:Job.requestedBy",
+    "flotte:Job.jobRequestedBy",
+    "flotte:ScreenJob.screenRequestedBy",
+    "base:Assignment.holder",
+    "tasks:Task.assignees",
+    "tasks:Task.editor",
+    "tasks:Task.parent",
+    "tasks:Task.series",
+    "tasks:Task.current",
+    "tasks:Task.concerns",
+    "tasks:Task.escalateTo",
+];
 
 /// Whether the catalog defines a reference (an assignment has none to a profile).
 fn known(reference: &str) -> bool {
@@ -340,26 +579,42 @@ fn known(reference: &str) -> bool {
             | "flotte:Screen.session"
             | "flotte:Job.session"
             | "flotte:Job.requestedBy"
+            | "flotte:Job.jobRequestedBy"
+            | "flotte:ScreenJob.screenRequestedBy"
             | "base:Assignment.holder"
-    )
+    ) || (reference.starts_with("tasks:Task.") && REFERENCES.contains(&reference))
 }
 
 fn forward(reference: &str) -> &str {
     reference.rsplit('.').next().unwrap_or(reference)
 }
 
-/// A tiny evaluator for the filter expressions the module uses: `a = 'v'`, `a in ('v', 'w')`,
-/// joined by `and`.
-pub fn matches(o: &Obj, expr: &str) -> bool {
-    let expr = expr.trim();
+/// A tiny evaluator for the filter expressions the module uses on objects of (or carrying) type
+/// `host`: `a = 'v'`, `a in ('v', 'w')`, `a.exists()` and `@tasks:open`, joined by `and`. A bare
+/// name on a session is its own attribute, else the attribute of the one part type that declares
+/// it (missing while that part is not attached).
+pub fn matches(o: &Obj, host: &str, expr: &str) -> bool {
+    let expr = expr.trim().replace("@tasks:open", TASKS_OPEN);
     if expr.is_empty() {
         return true;
     }
+    let get = |name: &str| -> Option<Value> {
+        let t = resolve(host, name, SESSION_ATTRS, SESSION_PARTS)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .unwrap_or_else(|| host.to_string());
+        o.of(&t)
+            .and_then(|m| m.get(name))
+            .filter(|v| !v.is_null())
+            .cloned()
+    };
     expr.split(" and ").all(|clause| {
         let c = clause.trim();
         let val = |s: &str| s.trim().trim_matches('\'').to_string();
+        if let Some(a) = c.strip_suffix(".exists()") {
+            return get(a.trim()).is_some();
+        }
         if let Some((a, v)) = c.split_once(" = ") {
-            return o.attrs.get(a.trim()).and_then(Value::as_str) == Some(val(v).as_str());
+            return get(a.trim()).as_ref().and_then(Value::as_str) == Some(val(v).as_str());
         }
         if let Some((a, vs)) = c.split_once(" in ") {
             let list: Vec<String> = vs
@@ -369,9 +624,8 @@ pub fn matches(o: &Obj, expr: &str) -> bool {
                 .split(',')
                 .map(val)
                 .collect();
-            return o
-                .attrs
-                .get(a.trim())
+            return get(a.trim())
+                .as_ref()
                 .and_then(Value::as_str)
                 .is_some_and(|x| list.iter().any(|v| v == x));
         }
@@ -383,8 +637,26 @@ impl World {
     pub fn new() -> World {
         let mut w = World {
             clock: 1_796_342_400_000,
+            tasks_role: true,
             ..World::default()
         }; // 2026-12-04T00:00:00Z
+        for (op, rrule) in [
+            ("tick", "FREQ=MINUTELY"),
+            ("syncTasks", "FREQ=MINUTELY"),
+            ("syncAccountTasks", "FREQ=HOURLY;BYMINUTE=30"),
+        ] {
+            let id = w.id();
+            w.generators.insert(
+                op.into(),
+                Generator {
+                    id,
+                    op: op.into(),
+                    rrule: rrule.into(),
+                    state: "active".into(),
+                    failures: 0,
+                },
+            );
+        }
         w.root = w.add("base:Room", json!({ "name": "root" }), &[]);
         let root = w.root.clone();
         w.flotte = w.add("base:Room", json!({ "name": "flotte" }), &[&root]);
@@ -410,10 +682,34 @@ impl World {
                 attrs: attrs.as_object().cloned().unwrap_or_default(),
                 rooms: rooms.iter().map(|r| r.to_string()).collect(),
                 version: 1,
-                texts: BTreeMap::new(),
+                ..Obj::default()
             },
         );
         id
+    }
+
+    /// The clock as module code reads it: with the time its reads took so far.
+    pub fn now(&self) -> i64 {
+        self.clock + self.lag.get()
+    }
+
+    fn slow(&self, ms: i64) {
+        self.lag.set(self.lag.get() + ms);
+    }
+
+    /// The reference an end of an object belongs to (from it, or to it from another object).
+    fn end_reference(&self, id: &str, end: &str) -> Option<&'static str> {
+        let o = self.objs.get(id)?;
+        REFERENCES
+            .iter()
+            .find(|r| forward(r) == end && o.carries(ref_type(r)))
+            .copied()
+            .or_else(|| {
+                REFERENCES
+                    .iter()
+                    .find(|r| reverse(r) == end && !end.is_empty())
+                    .copied()
+            })
     }
 
     pub fn link(&mut self, reference: &str, from: &str, to: &str) {
@@ -464,9 +760,7 @@ impl World {
     }
 
     pub fn is(&self, id: &str, t: &str) -> bool {
-        self.objs
-            .get(id)
-            .is_some_and(|o| o.types.iter().any(|x| x == t))
+        self.objs.get(id).is_some_and(|o| o.carries(t))
     }
 
     pub fn targets(&self, id: &str, end: &str) -> Vec<String> {
@@ -562,18 +856,35 @@ impl World {
                 o.rooms.clone()
             };
             if account == self.carrier {
-                return t.starts_with("flotte:") || t == "base:Room";
+                return t.starts_with("flotte:") || t == "base:Room" || t == "tasks:Task";
             }
             return self.right(account, "create", t, &places);
         }
         if account == self.carrier {
             return true;
         }
+        if let Some((a, t)) = art.split_once('@') {
+            return o.carries(t) && self.right(account, a, t, &o.rooms);
+        }
         match art {
             "read" => self.reads(account, id),
-            "write" => self.right(account, "write", &o.types[0], &o.rooms),
+            // every type the object carries, whether the caller reads it or not
+            "write" => o
+                .types
+                .iter()
+                .all(|t| self.right(account, "write", t, &o.rooms)),
             _ => false,
         }
+    }
+
+    /// Whether `account` reads the part of type `t` of an object it reads.
+    pub fn reads_part(&self, account: &str, id: &str, t: &str) -> bool {
+        let Some(o) = self.objs.get(id) else {
+            return false;
+        };
+        account == self.carrier
+            || o.types.first().map(String::as_str) == Some(t)
+            || self.right(account, "read", t, &o.rooms)
     }
 
     pub fn view(&self, account: &str, id: &str) -> Option<Value> {
@@ -584,6 +895,10 @@ impl World {
         let mut references = Map::new();
         for l in &self.links {
             let (end, other) = if l.from == id {
+                // the ends of a part the reader does not read stay hidden
+                if !self.reads_part(account, id, ref_type(&l.reference)) {
+                    continue;
+                }
                 (forward(&l.reference).to_string(), &l.to)
             } else if l.to == id {
                 (reverse(&l.reference).to_string(), &l.from)
@@ -607,11 +922,16 @@ impl World {
         {
             references.insert("sponsor".into(), json!([sp]));
         }
+        let seen: Vec<&String> = o
+            .types
+            .iter()
+            .filter(|t| self.reads_part(account, id, t))
+            .collect();
         Some(json!({
             "id": id,
             "_version": o.version,
-            "types": o.types.iter().map(|t| json!({ "type": t })).collect::<Vec<_>>(),
-            "parts": o.types.iter().map(|t| json!({ "type": t, "attributes": o.attrs })).collect::<Vec<_>>(),
+            "types": seen.iter().map(|t| json!({ "type": t })).collect::<Vec<_>>(),
+            "parts": seen.iter().map(|t| json!({ "type": t, "attributes": o.of(t) })).collect::<Vec<_>>(),
             "references": references,
             "rooms": o.rooms,
         }))
@@ -623,7 +943,7 @@ impl World {
         };
         FILTERS
             .iter()
-            .filter(|(_, t, w)| o.types[0] == *t && matches(o, w))
+            .filter(|(_, t, w)| o.carries(t) && matches(o, t, w))
             .map(|(n, _, _)| n.to_string())
             .collect()
     }
@@ -652,6 +972,7 @@ impl World {
 
     /// Applies order operations as `account` (only the carrier writes the module's objects).
     pub fn apply(&mut self, account: &str, ops: &Value) -> Result<Value, String> {
+        self.orders.push((account.to_string(), ops.clone()));
         let (list, expect) = match ops {
             Value::Array(a) => (a.clone(), Map::new()),
             Value::Object(o) => (
@@ -681,26 +1002,44 @@ impl World {
                     .to_string()
             };
             let kind = s("op");
-            let target_type = match kind.as_str() {
+            let id = self.resolve(&s("id"));
+            // the types the operation writes: the hook of each runs
+            let written: Vec<String> = match kind.as_str() {
                 "create" => op["types"]
                     .as_object()
-                    .and_then(|t| t.keys().next().cloned())
+                    .map(|t| t.keys().cloned().collect())
                     .unwrap_or_default(),
-                "link" => s("reference"),
+                "link" => vec![ref_type(&s("reference")).to_string()],
+                "attach" | "detach" => vec![s("type")],
+                "update" => op["types"]
+                    .as_object()
+                    .map(|t| t.keys().cloned().collect())
+                    .unwrap_or_default(),
+                "unlink" => self
+                    .end_reference(&id, &s("end"))
+                    .map(|r| vec![ref_type(r).to_string()])
+                    .unwrap_or_default(),
                 _ => self
                     .objs
-                    .get(&self.resolve(&s("id")))
-                    .map(|o| o.types[0].clone())
+                    .get(&id)
+                    .map(|o| vec![o.types[0].clone()])
                     .unwrap_or_default(),
             };
             // the module's `before` hook runs for every write of its types by another account
-            if target_type.starts_with("flotte:") && account != self.carrier {
-                self.hook(account, op)?;
+            if account != self.carrier {
+                for t in written.iter().filter(|t| t.starts_with("flotte:")) {
+                    self.hook(account, op, t)?;
+                }
+                if written
+                    .iter()
+                    .any(|t| t.starts_with("base:") || t.is_empty())
+                    || written.is_empty()
+                {
+                    return Err(err("rights.denied", 404));
+                }
             }
-            if (target_type.starts_with("base:") || target_type.is_empty())
-                && account != self.carrier
-            {
-                return Err(err("rights.denied", 404));
+            if written.iter().any(|t| t == "tasks:Task") {
+                self.tasks_rules(account, op, &id)?;
             }
             match kind.as_str() {
                 "create" => {
@@ -757,25 +1096,83 @@ impl World {
                         created.insert(r.into(), json!(id));
                     }
                 }
+                "attach" => {
+                    let t = s("type");
+                    let Some(o) = self.objs.get(&id) else {
+                        return Err(err("object.not_found", 404));
+                    };
+                    if o.carries(&t) {
+                        return Err(err("part.exists", 409));
+                    }
+                    // a part type that requires a host attaches only to it
+                    if SESSION_PARTS.iter().any(|(p, _)| *p == t) && o.types[0] != "flotte:Session"
+                    {
+                        return Err(err("requires.unmet", 409));
+                    }
+                    self.touch(&id);
+                    let o = self.objs.get_mut(&id).unwrap();
+                    // the values of an earlier part come back (kernel 0.12.8); the tasks module
+                    // empties a description the attach does not name
+                    let mut values = o.ghosts.remove(&t).unwrap_or_default();
+                    if t == "tasks:Task" {
+                        values.remove("description");
+                    }
+                    for (k, v) in op["values"].as_object().cloned().unwrap_or_default() {
+                        if v.is_null() {
+                            values.remove(&k);
+                        } else {
+                            values.insert(k, v);
+                        }
+                    }
+                    o.types.push(t.clone());
+                    o.parts.insert(t, values);
+                }
+                "detach" => {
+                    let t = s("type");
+                    if !self.objs.get(&id).is_some_and(|o| o.parts.contains_key(&t)) {
+                        return Err(err("part.not_found", 404));
+                    }
+                    // a part leaves no link behind
+                    let linked = REFERENCES.iter().filter(|r| ref_type(r) == t).any(|r| {
+                        self.links
+                            .iter()
+                            .any(|l| l.reference == *r && (l.from == id || l.to == id))
+                    });
+                    if linked {
+                        return Err(error(
+                            "integrity.violated",
+                            409,
+                            "the part still has links",
+                            "",
+                            json!({ "type": t }),
+                        ));
+                    }
+                    self.touch(&id);
+                    let o = self.objs.get_mut(&id).unwrap();
+                    let values = o.parts.remove(&t).unwrap_or_default();
+                    o.ghosts.insert(t.clone(), values);
+                    o.types.retain(|x| *x != t);
+                }
                 "update" => {
-                    let id = self.resolve(&s("id"));
                     if !self.objs.contains_key(&id) {
                         return Err(err("object.not_found", 404));
                     }
                     self.touch(&id);
                     let o = self.objs.get_mut(&id).unwrap();
-                    for (_, attrs) in op["types"].as_object().cloned().unwrap_or_default() {
+                    for (t, attrs) in op["types"].as_object().cloned().unwrap_or_default() {
+                        let Some(m) = o.of_mut(&t) else {
+                            return Err(err("type.not_on_object", 409));
+                        };
                         for (k, v) in attrs.as_object().cloned().unwrap_or_default() {
                             if v.is_null() {
-                                o.attrs.remove(&k);
+                                m.remove(&k);
                             } else {
-                                o.attrs.insert(k, v);
+                                m.insert(k, v);
                             }
                         }
                     }
                 }
                 "text" => {
-                    let id = self.resolve(&s("id"));
                     if !self.objs.contains_key(&id) {
                         return Err(err("object.not_found", 404));
                     }
@@ -802,6 +1199,9 @@ impl World {
                             json!({ "reference": reference }),
                         ));
                     }
+                    if !self.is(&from, ref_type(&reference)) {
+                        return Err(err("type.not_on_object", 409));
+                    }
                     // an account another module made gets a profile of this module only under the
                     // kernel's conditions for it
                     if reference == "base:Assignment.holder"
@@ -822,14 +1222,17 @@ impl World {
                     self.link_by(&reference, &from, &to, account);
                 }
                 "unlink" => {
-                    let id = self.resolve(&s("id"));
                     let end = s("end");
+                    let target = op.get("target").and_then(Value::as_str).map(String::from);
                     self.touch(&id);
-                    self.links
-                        .retain(|l| !(l.from == id && forward(&l.reference) == end));
+                    self.links.retain(|l| {
+                        let mine = (l.from == id && forward(&l.reference) == end)
+                            || (l.to == id && reverse(&l.reference) == end);
+                        let other = if l.from == id { &l.to } else { &l.from };
+                        !(mine && target.as_ref().is_none_or(|t| t == other))
+                    });
                 }
                 "delete" => {
-                    let id = self.resolve(&s("id"));
                     if !self.objs.contains_key(&id) {
                         return Err(err("object.not_found", 404));
                     }
@@ -856,6 +1259,46 @@ impl World {
         Ok(Value::Object(created))
     }
 
+    /// The tasks module's rules for a write of a task, as far as the module meets them: a task
+    /// with a role is never `done` or `cancelled` by hand, and only a module's carrier writes
+    /// `role`; and the test switch that refuses every write of a task at an object.
+    fn tasks_rules(&self, account: &str, op: &Value, id: &str) -> Result<(), String> {
+        if self.poison.contains(id) {
+            return Err(error(
+                "tasks.refused",
+                422,
+                "the tasks module refuses this write (test switch)",
+                "",
+                json!({ "id": id }),
+            ));
+        }
+        let values = match op.get("op").and_then(Value::as_str) {
+            Some("attach") => op.get("values").cloned(),
+            Some("update") => op.get("types").and_then(|t| t.get("tasks:Task")).cloned(),
+            _ => None,
+        };
+        let Some(v) = values else {
+            return Ok(());
+        };
+        let has_role = self
+            .objs
+            .get(id)
+            .and_then(|o| o.parts.get("tasks:Task"))
+            .is_some_and(|p| p.get("role").is_some_and(|r| !r.is_null()))
+            || v.get("role").is_some_and(|r| !r.is_null());
+        if has_role
+            && v.get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|x| x == "done" || x == "cancelled")
+        {
+            return Err(err("tasks.status_reserved", 422));
+        }
+        if v.get("role").is_some() && account != self.carrier {
+            return Err(err("tasks.role_reserved", 422));
+        }
+        Ok(())
+    }
+
     /// The end of an order: one new version per written object, filter events, local names end.
     pub fn commit(&mut self) {
         self.local.clear();
@@ -866,7 +1309,7 @@ impl World {
             let rooms = self.objs.get(&id).map(|o| o.rooms.clone()).unwrap_or(rooms);
             if let Some(o) = self.objs.get_mut(&id) {
                 o.version += 1;
-                let entry = json!({ "id": id, "version": o.version, "types": o.types, "attributes": o.attrs, "texts": o.texts });
+                let entry = json!({ "id": id, "version": o.version, "types": o.types, "attributes": o.attrs, "parts": o.parts, "texts": o.texts });
                 self.history.push(entry);
             }
             for (f, _, _) in FILTERS {
@@ -974,37 +1417,37 @@ impl World {
     /// The module's `before` hook for one order operation of an account other than the carrier,
     /// with the parameters the kernel gives it: `{phase, on, type, id, op}`, for links also
     /// `end`, `other` and `reference`. It runs `guard` of the module on read-only handles.
-    fn hook(&self, account: &str, op: &Value) -> Result<(), String> {
+    fn hook(&self, account: &str, op: &Value, t: &str) -> Result<(), String> {
         let s = |k: &str| op.get(k).and_then(Value::as_str).unwrap_or_default();
-        let ty = |id: &str| {
-            self.objs
-                .get(id)
-                .map(|o| o.types[0].clone())
-                .unwrap_or_default()
-        };
         let params = match s("op") {
             "create" => {
-                let t = op["types"]
-                    .as_object()
-                    .and_then(|t| t.keys().next().cloned())
-                    .unwrap_or_default();
                 json!({ "phase": "before", "on": "create", "type": t, "id": null, "op": op })
+            }
+            "attach" => {
+                json!({ "phase": "before", "on": "create", "type": t, "id": self.resolve(s("id")), "op": op })
+            }
+            "detach" => {
+                json!({ "phase": "before", "on": "delete", "type": t, "id": self.resolve(s("id")), "op": op })
             }
             "link" => {
                 let reference = s("reference");
-                let (t, end) = reference.rsplit_once('.').unwrap_or((reference, ""));
+                let end = forward(reference);
                 let (from, to) = (self.resolve(s("from")), self.resolve(s("to")));
                 json!({ "phase": "before", "on": "link", "type": t, "id": from, "end": end, "other": to, "reference": reference, "op": op })
             }
             "unlink" => {
                 let id = self.resolve(s("id"));
                 let end = s("end");
-                let other = self.targets(&id, end).first().cloned();
-                json!({ "phase": "before", "on": "unlink", "type": ty(&id), "id": id, "end": end, "other": other, "op": op })
+                let other = op
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .or_else(|| self.targets(&id, end).first().cloned());
+                json!({ "phase": "before", "on": "unlink", "type": t, "id": id, "end": end, "other": other, "op": op })
             }
             kind => {
                 let id = self.resolve(s("id"));
-                json!({ "phase": "before", "on": kind, "type": ty(&id), "id": id, "op": op })
+                json!({ "phase": "before", "on": kind, "type": t, "id": id, "op": op })
             }
         };
         let caller = View {
@@ -1298,12 +1741,13 @@ impl World {
     }
 
     fn account_info(&self, me: &str, account: &str) -> Result<Value, String> {
+        self.slow(self.info_delay);
         if !self.module_agent(account)
             || (me != self.carrier && self.attr(account, "sponsor") != json!(me))
         {
             return Err(err("agent.not_found", 404));
         }
-        let now = self.clock;
+        let now = self.now();
         let valid: Vec<&Token> = self
             .tokens
             .values()
@@ -1320,6 +1764,24 @@ impl World {
     }
 }
 
+impl World {
+    /// `generator {"action": "list"}` of module code: the module's schedules, run as its carrier.
+    pub fn generator(&self, req: &Value) -> Result<Value, String> {
+        if req.get("action").and_then(Value::as_str) != Some("list") {
+            return Err(err("generator.bad_request", 400));
+        }
+        Ok(json!(
+            self.generators
+                .values()
+                .map(|g| json!({
+                    "id": g.id, "name": format!("schedule:{}", g.op), "identity": self.carrier,
+                    "rrule": g.rrule, "target": g.op, "state": g.state, "failures": g.failures,
+                }))
+                .collect::<Vec<_>>()
+        ))
+    }
+}
+
 /// A read-only handle on a borrowed world: what a `before` hook gets.
 pub struct View<'a> {
     pub w: &'a World,
@@ -1331,15 +1793,18 @@ impl Host for View<'_> {
         self.me.clone()
     }
     fn get(&self, id: &str) -> Result<Value, String> {
+        self.w.slow(self.w.read_delay);
         self.w
             .view(&self.me, id)
             .ok_or_else(|| err("object.not_found", 404))
     }
     fn query(&self, t: &str, filter: &Value) -> Result<Value, String> {
+        self.w.slow(self.w.read_delay);
         query(self.w, &self.me, t, filter)
     }
     fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String> {
         let w = self.w;
+        w.slow(w.read_delay);
         if !w.reads(&self.me, id) {
             return Err(err("object.not_found", 404));
         }
@@ -1370,7 +1835,7 @@ impl Host for View<'_> {
         Ok(json!({ "flotte": self.w.flotte }))
     }
     fn now_ms(&self) -> Result<i64, String> {
-        Ok(self.w.clock)
+        Ok(self.w.now())
     }
     fn create_agent_account(&self, _name: &str, _room: &str) -> Result<String, String> {
         Err(err("module.read_only", 400))
@@ -1384,19 +1849,23 @@ impl Host for View<'_> {
     fn account_info(&self, account: &str) -> Result<Value, String> {
         self.w.account_info(&self.me, account)
     }
+    fn generator(&self, req: &Value) -> Result<Value, String> {
+        self.w.generator(req)
+    }
 }
 
-/// `query` of a handle, on the world as `me` reads it.
+/// `query` of a handle, on the world as `me` reads it: objects of type `t` or carrying it as a part
+/// the caller reads.
 fn query(w: &World, me: &str, t: &str, filter: &Value) -> Result<Value, String> {
-    let sub = |o: &Obj| {
-        o.types[0] == t || (t == "base:AgentAccount" && o.types[0] == "base:DroneAccount")
-    };
+    let sub =
+        |o: &Obj| o.carries(t) || (t == "base:AgentAccount" && o.types[0] == "base:DroneAccount");
+    let readable = |id: &str| w.reads(me, id) && w.reads_part(me, id, t);
     if let Some(eq) = filter.get("equals").and_then(Value::as_object) {
         let items: Vec<Value> = w
             .objs
             .iter()
-            .filter(|(id, o)| sub(o) && w.reads(me, id))
-            .filter(|(_, o)| eq.iter().all(|(k, v)| o.attrs.get(k) == Some(v)))
+            .filter(|(id, o)| sub(o) && readable(id))
+            .filter(|(_, o)| eq.iter().all(|(k, v)| o.of(t).and_then(|m| m.get(k)) == Some(v)))
             .map(|(id, o)| w.view(me, id).unwrap_or_else(|| json!({ "id": id, "parts": [{ "type": o.types[0], "attributes": o.attrs }] })))
             .collect();
         return Ok(json!(items));
@@ -1407,6 +1876,19 @@ fn query(w: &World, me: &str, t: &str, filter: &Value) -> Result<Value, String> 
         .find(|(n, _, _)| wh == format!("@{n}"))
         .map(|(_, _, w)| *w)
         .unwrap_or(wh);
+    // a tasks module without `role` does not know the name
+    if t == "tasks:Task" && !w.tasks_role && wh.contains("role") {
+        return Err(error(
+            "path.unknown",
+            400,
+            "the filter names an attribute the type does not have",
+            "",
+            json!({ "name": "role" }),
+        ));
+    }
+    if t == "flotte:Session" {
+        check_filter(t, wh, SESSION_PARTS)?;
+    }
     let after = filter
         .get("after")
         .and_then(Value::as_str)
@@ -1419,9 +1901,9 @@ fn query(w: &World, me: &str, t: &str, filter: &Value) -> Result<Value, String> 
     let all: Vec<String> = w
         .objs
         .iter()
-        .filter(|(id, o)| sub(o) && w.reads(me, id))
+        .filter(|(id, o)| sub(o) && readable(id))
         .filter(|(id, _)| after.as_ref().is_none_or(|a| id.as_str() > a.as_str()))
-        .filter(|(_, o)| matches(o, wh))
+        .filter(|(_, o)| matches(o, t, wh))
         .map(|(id, _)| id.clone())
         .collect();
     let page: Vec<Value> = all
@@ -1504,6 +1986,9 @@ impl Host for Handle<'_> {
     }
     fn account_info(&self, account: &str) -> Result<Value, String> {
         self.read(|v| v.account_info(account))
+    }
+    fn generator(&self, req: &Value) -> Result<Value, String> {
+        self.read(|v| v.generator(req))
     }
 }
 
@@ -1674,11 +2159,26 @@ impl Kernel {
         )
         .map_err(|e| module_status(&e))
         .and_then(|v| self.w.borrow().end_state().map(|_| v));
+        // the time the operation's reads took; past the kernel's limit the whole run is lost
+        let spent = self.w.borrow().lag.replace(0);
+        let r = if spent > OP_LIMIT_MS {
+            Err(err("module.timeout", 504))
+        } else {
+            r
+        };
         match &r {
             Ok(_) => self.w.borrow_mut().commit(),
-            Err(_) => *self.w.borrow_mut() = saved,
+            Err(_) => {
+                // a lost run keeps the schedules' counts and the time that passed
+                let mut back = saved;
+                let w = self.w.borrow();
+                back.generators = w.generators.clone();
+                drop(w);
+                *self.w.borrow_mut() = back;
+            }
         }
         let mut w = self.w.borrow_mut();
+        w.clock += spent;
         w.request = None;
         w.secret_op = false;
         r
@@ -1717,13 +2217,90 @@ impl Kernel {
         self.run_as(caller, def, &params, request)
     }
 
-    /// The minutely schedule, as the module's carrier.
-    pub fn schedule(&self) -> Result<Value, String> {
+    /// The lifecycle hook `upgrade` (`migrate`), as the kernel runs it: as the module's first
+    /// carrier, again with the state it handed back while it answers `more`; the answer of the
+    /// last section.
+    pub fn upgrade(&self) -> Result<Value, String> {
         let carrier = self.w.borrow().carrier.clone();
-        self.run(
+        let mut state = Value::Null;
+        for _ in 0..100 {
+            let r = self.run(
+                &carrier,
+                op_def("migrate").unwrap(),
+                &json!({ "state": state }),
+            )?;
+            if r.get("more") != Some(&json!(true)) {
+                return Ok(r);
+            }
+            state = r["state"].clone();
+        }
+        Err(err("module.upgrade_failed", 500))
+    }
+
+    /// The minutely schedule `tick`, as the module's carrier.
+    pub fn schedule(&self) -> Result<Value, String> {
+        self.run_schedule("tick")
+    }
+
+    /// One run of a schedule of the module, as its carrier, counted as the kernel counts: a failed
+    /// run adds one (a conflict of versions does not count, the kernel runs it again), three in a
+    /// row and the schedule rests; one that works sets the count back. A resting schedule does
+    /// not run (`generator.resting`).
+    pub fn run_schedule(&self, op: &str) -> Result<Value, String> {
+        let (carrier, state) = {
+            let w = self.w.borrow();
+            let Some(g) = w.generators.get(op) else {
+                return Err(err("generator.not_found", 404));
+            };
+            (w.carrier.clone(), g.state.clone())
+        };
+        if state == "resting" {
+            return Err(err("generator.resting", 409));
+        }
+        let r = self.run(
             &carrier,
-            op_def("tick").unwrap(),
+            op_def(op).unwrap(),
             &json!({ "scheduled": crate::time::iso(self.now()) }),
+        );
+        let mut w = self.w.borrow_mut();
+        let g = w.generators.get_mut(op).unwrap();
+        match &r {
+            Ok(_) => g.failures = 0,
+            Err(e) if crate::error_id(e) == "version.changed" => {}
+            Err(_) => {
+                g.failures += 1;
+                if g.failures >= 3 {
+                    g.state = "resting".into();
+                }
+            }
+        }
+        r
+    }
+
+    /// A tenant administrator resumes a resting schedule.
+    pub fn resume(&self, op: &str) {
+        let mut w = self.w.borrow_mut();
+        if let Some(g) = w.generators.get_mut(op) {
+            g.state = "active".into();
+            g.failures = 0;
+        }
+    }
+
+    /// The state and the failures in a row of a schedule.
+    pub fn generator(&self, op: &str) -> (String, u32) {
+        let w = self.w.borrow();
+        let g = &w.generators[op];
+        (g.state.clone(), g.failures)
+    }
+
+    /// An agent account a person invited (a delegation): the pane routes never let it type.
+    pub fn delegated_agent_account(&self, login: &str) -> String {
+        let mut w = self.w.borrow_mut();
+        let root = w.root.clone();
+        w.add(
+            "base:AgentAccount",
+            json!({ "login": login, "delegated": true }),
+            &[&root],
         )
     }
 
@@ -1769,16 +2346,33 @@ impl Kernel {
             let w = self.w.borrow();
             for op in &list {
                 let s = |k: &str| op.get(k).and_then(Value::as_str).unwrap_or_default();
+                let rooms = |id: &str| w.objs.get(id).map(|o| o.rooms.clone()).unwrap_or_default();
                 let allowed = match s("op") {
-                    // write at the datum end; read at the lookup end, or the caller's own account
+                    // write on the declaring type at the datum end; read at the lookup end, or
+                    // the caller's own account
                     "link" => {
-                        w.may(caller, s("from"), "write")
-                            && (s("to") == caller || w.reads(caller, s("to")))
+                        w.may(
+                            caller,
+                            s("from"),
+                            &format!("write@{}", ref_type(s("reference"))),
+                        ) && (s("to") == caller || w.reads(caller, s("to")))
                     }
                     "create" => op["types"].as_object().is_some_and(|t| {
                         t.keys()
                             .all(|t| w.right(caller, "create", t, &[s("room").to_string()]))
                     }),
+                    "attach" => {
+                        w.reads(caller, s("id"))
+                            && w.right(caller, "create", s("type"), &rooms(s("id")))
+                    }
+                    "detach" => w.may(caller, s("id"), &format!("delete@{}", s("type"))),
+                    "update" => op["types"].as_object().is_some_and(|t| {
+                        t.keys()
+                            .all(|t| w.may(caller, s("id"), &format!("write@{t}")))
+                    }),
+                    "unlink" => w
+                        .end_reference(s("id"), s("end"))
+                        .is_some_and(|r| w.may(caller, s("id"), &format!("write@{}", ref_type(r)))),
                     _ => w.may(caller, s("id"), "write"),
                 };
                 if !allowed {
@@ -1854,7 +2448,15 @@ impl Kernel {
             return Err(json!({ "error_id": "pane.keys_too_long", "description": "pane.keys_too_long", "status": 400, "params": { "max": PANE_KEYS_LIMIT, "length": length } }).to_string());
         }
         let session = self.pane_target(caller, account)?;
-        if !self.w.borrow().may(caller, &session, "write") {
+        // an agent account a person invited never types, whatever its rights
+        if self.w.borrow().attr(caller, "delegated") == json!(true) {
+            return Err(json!({ "error_id": "rights.denied", "description": "rights.denied", "status": 404, "params": { "reason": "delegated" } }).to_string());
+        }
+        if !self
+            .w
+            .borrow()
+            .may(caller, &session, "write@flotte:Session")
+        {
             return Err(err("rights.denied", 404));
         }
         let enter = body.get("enter").and_then(Value::as_bool).unwrap_or(false);
@@ -1875,7 +2477,7 @@ impl Kernel {
     /// then the module's `before` hook.
     pub fn patch(&self, caller: &str, id: &str, t: &str, attrs: Value) -> Result<Value, String> {
         let saved = self.w.borrow().clone();
-        if !self.w.borrow().may(caller, id, "write") {
+        if !self.w.borrow().may(caller, id, &format!("write@{t}")) {
             return Err(err("rights.denied", 404));
         }
         let r = self.w.borrow_mut().apply(
