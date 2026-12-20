@@ -107,19 +107,36 @@ impl SealKey {
 }
 
 /// Seals `code` for the public key `public_b64` (Base64 of the uncompressed point), as the page
-/// does; for tests.
+/// does, with a fresh ephemeral key and nonce; for tests.
 #[cfg(test)]
 pub fn seal(public_b64: &str, agent_id: &str, code: &str) -> String {
     use rand_core::RngCore;
-    let public = PublicKey::from_sec1_bytes(&STANDARD.decode(public_b64).unwrap()).unwrap();
-    let ephemeral = SecretKey::random(&mut OsRng);
-    let key = aead_key(&ephemeral, &public);
     let mut nonce = [0u8; NONCE];
     OsRng.fill_bytes(&mut nonce);
+    seal_with(
+        public_b64,
+        agent_id,
+        code,
+        &SecretKey::random(&mut OsRng),
+        &nonce,
+    )
+}
+
+/// As [`seal`], with a given ephemeral key and nonce (for the shared test vector).
+#[cfg(test)]
+pub fn seal_with(
+    public_b64: &str,
+    agent_id: &str,
+    code: &str,
+    ephemeral: &SecretKey,
+    nonce: &[u8; NONCE],
+) -> String {
+    let public = PublicKey::from_sec1_bytes(&STANDARD.decode(public_b64).unwrap()).unwrap();
+    let key = aead_key(ephemeral, &public);
     let cipher = Aes256Gcm::new_from_slice(key.as_ref()).unwrap();
     let ciphertext = cipher
         .encrypt(
-            Nonce::from_slice(&nonce),
+            Nonce::from_slice(nonce),
             Payload {
                 msg: code.as_bytes(),
                 aad: agent_id.as_bytes(),
@@ -127,7 +144,7 @@ pub fn seal(public_b64: &str, agent_id: &str, code: &str) -> String {
         )
         .unwrap();
     let mut out = point_bytes(&ephemeral.public_key());
-    out.extend_from_slice(&nonce);
+    out.extend_from_slice(nonce);
     out.extend_from_slice(&ciphertext);
     STANDARD.encode(out)
 }
@@ -137,6 +154,37 @@ mod tests {
     use super::*;
 
     const AGENT: &str = "0190a0b0-0000-7000-8000-00000000000a";
+
+    /// The shared vector (`tests/vectors/seal.json`), as the page and the test helper use it.
+    fn vector() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../tests/vectors/seal.json")).unwrap()
+    }
+
+    fn scalar(hex: &str) -> SecretKey {
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        SecretKey::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn the_shared_vector_opens_and_is_reproduced() {
+        let v = vector();
+        let s = |k: &str| v[k].as_str().unwrap();
+        let k = SealKey::from_secret(scalar(s("recipientPrivateKey")));
+        assert_eq!(k.public_b64(), s("sealKey"));
+        assert_eq!(k.open(s("sealed"), s("agent")).unwrap().as_str(), s("code"));
+        let nonce: [u8; NONCE] = STANDARD.decode(s("nonce")).unwrap().try_into().unwrap();
+        let sealed = seal_with(
+            s("sealKey"),
+            s("agent"),
+            s("code"),
+            &scalar(s("ephemeralPrivateKey")),
+            &nonce,
+        );
+        assert_eq!(sealed, s("sealed"));
+    }
 
     #[test]
     fn public_key_is_an_uncompressed_point() {

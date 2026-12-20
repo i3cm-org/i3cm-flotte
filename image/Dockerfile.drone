@@ -33,6 +33,9 @@ COPY --chmod=0755 image/i3cm-flotte-wait /usr/local/bin/i3cm-flotte-wait
 COPY --from=build /src/drone/target/release/i3cm-flotte-drone /usr/local/bin/i3cm-flotte-drone
 COPY --from=build /src/tests/mock-kernel/target/release/flotte-mock-kernel /usr/local/bin/flotte-mock-kernel
 COPY tests/e2e /opt/i3cm-flotte-tests/e2e
+# the sealing helper and its shared vector, beside the tests that import it
+COPY tests/seal.py /opt/i3cm-flotte-tests/seal.py
+COPY tests/vectors/seal.json /opt/i3cm-flotte-tests/vectors/seal.json
 RUN useradd -m -u 10010 tester
 USER tester
 WORKDIR /home/tester

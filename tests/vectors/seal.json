@@ -1,0 +1,10 @@
+{
+  "about": "Fixed test vector of a sealed code. The page seals, the drone opens, the test helper does both. recipientPrivateKey and ephemeralPrivateKey are P-256 scalars as 32 bytes in hex (big endian); sealKey is Base64 of the recipient's uncompressed public point (65 bytes); nonce is Base64 of 12 bytes; sealed is Base64 of ephemeral public point (65 bytes) || nonce (12 bytes) || AES-256-GCM ciphertext with its 16-byte tag. Key: HKDF-SHA-256 of the ECDH x coordinate, empty salt, info 'i3cm-flotte seal v1', 32 bytes. Additional data: the UTF-8 bytes of agent.",
+  "recipientPrivateKey": "f967aa918267db80ac86965c8c5617bc642abbac1b78cce328d5286b2893c1b1",
+  "sealKey": "BFs3NBzD5UzEidg5BfQdI+wOHQ5w71cA1eQT2767+SeHfnqL0P19IAVye5wljHiVALFlo4yOeIfHi06+Uafmm0g=",
+  "agent": "0190a0b0-0000-7000-8000-00000000000a",
+  "code": "inv_vector-code-3c9d71a2",
+  "ephemeralPrivateKey": "84b5768bd7233ac4ab309fd1ef4bab4a08c678490ae174e0cebf6a8ea220b351",
+  "nonce": "cWJLqU2IUe4oFCCB",
+  "sealed": "BEJtVgZDPpwsK3AnE3vbUSSY+ETLnvKz3LUQIjugmQ0YKVjvPD1yYN1siW0E/2onQT7rlELETeSuyEYYW8wc4cBxYkupTYhR7igUIIGNw4aS0UURc9NpohxAEPG+R7C3KQjMV5kUdRPwrcZManMiaXVXb1/J"
+}

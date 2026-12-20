@@ -473,6 +473,45 @@ const fleetWith = (a, fleet = {}) => ({
 
 const withSession = (state, extra = {}) => agent({ session: { ...agent({}).session, state }, ...extra });
 
+/** Imports a P-256 private key from its scalar in hex and its uncompressed public point. */
+async function privateKeyOf(hex, point) {
+  const url = (bytes) => Buffer.from(bytes).toString("base64url");
+  const jwk = { kty: "EC", crv: "P-256", d: url(Buffer.from(hex, "hex")), x: url(point.slice(1, 33)), y: url(point.slice(33, 65)) };
+  return subtle.importKey("jwk", jwk, CURVE, false, ["deriveBits"]);
+}
+
+test("sealing: the shared vector opens, and with its one-time key and nonce the page gives it exactly", async () => {
+  // run.mjs runs the tests from the repository's root
+  const v = JSON.parse((await import("node:fs")).readFileSync("tests/vectors/seal.json", "utf8"));
+  const recipient = await privateKeyOf(v.recipientPrivateKey, unb64(v.sealKey));
+  assert.equal(await openSealed(recipient, v.sealed, v.agent), v.code, "the vector opens with WebCrypto");
+  assert.equal(await openSealed(recipient, await seal(v.sealKey, v.agent, v.code), v.agent), v.code,
+    "the page's sealing opens with the vector's key");
+  // the page's one-time key pair and nonce, replaced by the vector's for one call
+  const point = unb64(v.sealed).slice(0, 65);
+  const pair = {
+    privateKey: await privateKeyOf(v.ephemeralPrivateKey, point),
+    publicKey: await subtle.importKey("raw", point, CURVE, true, []),
+  };
+  const nonce = unb64(v.nonce);
+  const { crypto } = globalThis;
+  const generateKey = Object.getOwnPropertyDescriptor(subtle, "generateKey");
+  const getRandomValues = Object.getOwnPropertyDescriptor(crypto, "getRandomValues");
+  Object.defineProperty(subtle, "generateKey", { configurable: true, writable: true, value: async () => pair });
+  Object.defineProperty(crypto, "getRandomValues", {
+    configurable: true, writable: true,
+    value: (array) => { assert.equal(array.length, 12); array.set(nonce); return array; },
+  });
+  let sealed;
+  try {
+    sealed = await seal(v.sealKey, v.agent, v.code);
+  } finally {
+    if (generateKey) Object.defineProperty(subtle, "generateKey", generateKey); else delete subtle.generateKey;
+    if (getRandomValues) Object.defineProperty(crypto, "getRandomValues", getRandomValues); else delete crypto.getRandomValues;
+  }
+  assert.equal(sealed, v.sealed);
+});
+
 test("sealing: Base64 of one-time key, nonce, ciphertext and tag, opened with the fleet's key and the agent's id", async () => {
   const k = await fleetKey();
   const code = "redeem-code-0123456789";
@@ -547,7 +586,7 @@ test("manage fleets: Deliver again with a kept code after host_down, without a c
   const failed = (enrollError, codeWaiting) => withSession("stopped", { enroll: "failed", enrollError, codeWaiting });
   for (const [a, again] of [
     [failed("host_down", true), true], [failed("not_writable", true), true], [failed("rate_limited", true), true], [failed("rejected", true), true],
-    [failed("host_down", false), false], [failed("code_expired", false), false], [failed("drone_timeout", false), false], [failed("unknown", false), false],
+    [failed("host_down", false), false], [failed("code_expired", false), false], [failed("drone_timeout", false), false], [failed("outcome_unknown", false), false],
     [withSession("stopped", { enroll: "delivered", codeWaiting: true }), false],
   ]) {
     assert.equal(canDeliverAgain(a), again, `${a.enroll} ${a.enrollError} ${a.codeWaiting}`);
@@ -651,7 +690,7 @@ test("manage fleets: binding a drone tells how many wakers point to another dron
   }
 });
 
-const BAD_ACCOUNT = ["account", "notLinker", "notSponsorRequest", "notSponsor", "profileGrants", "foreignRoom", "admin", "guardian", "reserved", "delegated"];
+const BAD_ACCOUNT = ["account", "notA2aAccount", "notSponsorRequest", "notSponsor", "profileGrants", "foreignRoom", "admin", "guardian", "reserved", "delegated"];
 
 test("manage fleets: the refusals of linkAccount are told per reason", async () => {
   const fs = await import("node:fs");
@@ -678,7 +717,7 @@ test("manage fleets: the refusals of linkAccount are told per reason", async () 
     ...BAD_ACCOUNT.map((r) => `flotte-ui-error-flotte-bad_account-${r}`), "flotte-ui-error-flotte-bad_account",
     "flotte-ui-error-flotte-bad_parameters", "flotte-ui-error-flotte-bad_parameters-memberTaken",
     ...["session_busy", "no_account", "fleet_not_running", "enroll_pending", "no_code", "bad_starter", "foreign_account"].map((id) => `flotte-ui-error-flotte-${id}`),
-    ...["stale_key", "code_expired", "host_down", "wrong_account", "not_writable", "token_lost", "rate_limited", "rejected", "drone_timeout", "not_joined", "unknown"].map((id) => `flotte-ui-enroll-error-${id}`),
+    ...["stale_key", "code_expired", "host_down", "wrong_account", "not_writable", "token_lost", "rate_limited", "rejected", "drone_timeout", "not_joined", "outcome_unknown"].map((id) => `flotte-ui-enroll-error-${id}`),
     "flotte-ui-foreign-account", "flotte-ui-stale-wakers", "flotte-ui-account-kind-admin", "flotte-ui-account-kind-module",
     "flotte-ui-seal-error-empty", "flotte-ui-seal-error-too-long", "flotte-ui-seal-error-key",
   ];

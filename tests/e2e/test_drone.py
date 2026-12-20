@@ -7,7 +7,8 @@ Each test starts the kernel mock (``MOCK_KERNEL``, default ``flotte-mock-kernel`
 people of the tenant through the mock's HTTP API only. The agent registers its pane with its own
 token (``POST /v1/orders``), as the pane host's helper does before the program starts; the
 enrolment tool (``ENROLL``, default ``i3cm-flotte-enroll``) leaves that token in the agent's home.
-Codes delivered sealed for the drone's key are sealed here with ``python3-cryptography``.
+Codes delivered sealed for the drone's key are sealed with the helper ``tests/seal.py``
+(``python3-cryptography``).
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import signal
 import socket
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -27,7 +29,6 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MOCK = shlex.split(os.environ.get("MOCK_KERNEL", "flotte-mock-kernel"))
 PANEHOST = shlex.split(os.environ.get("PANEHOST", "i3cm-flotte-panehost"))
@@ -684,76 +685,12 @@ class RegistrationTests(World):
         self.assertTrue(self.valid(self.agent_account["token"]))
 
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 try:
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import ec
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    from seal import seal  # the test helper tests/seal.py, the page's sealing
     HAVE_CRYPTO = True
-except ImportError:  # pragma: no cover - the test image carries it
+except ImportError:  # pragma: no cover - the test image carries python3-cryptography
     HAVE_CRYPTO = False
-
-
-def seal(seal_key_b64: str, agent_id: str, code: str) -> str:
-    """Seals a code for the drone's key as the page does: an ephemeral P-256 key, ECDH, HKDF-SHA-256
-    (empty salt, info "i3cm-flotte seal v1"), AES-256-GCM with the agent's id as additional data."""
-    public = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), base64.b64decode(seal_key_b64))
-    ephemeral = ec.generate_private_key(ec.SECP256R1())
-    shared = ephemeral.exchange(ec.ECDH(), public)
-    key = HKDF(algorithm=hashes.SHA256(), length=32, salt=b"", info=b"i3cm-flotte seal v1").derive(shared)
-    nonce = os.urandom(12)
-    sealed = AESGCM(key).encrypt(nonce, code.encode("utf-8"), agent_id.encode("utf-8"))
-    point = ephemeral.public_key().public_bytes(serialization.Encoding.X962,
-                                                serialization.PublicFormat.UncompressedPoint)
-    return base64.b64encode(point + nonce + sealed).decode("ascii")
-
-
-class HoldingKernel:
-    """A forwarder in front of the kernel mock that can hold redemptions for a while (at most 8 s,
-    below the enroller's own time limit), so a test can act while an enrolment job is claimed."""
-
-    def __init__(self, target: str):
-        self.target = target
-        self.hold = False
-        self.waiting = threading.Event()
-        self.release = threading.Event()
-        proxy = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, fmt, *args):
-                pass
-
-            def _forward(self):
-                size = int(self.headers.get("Content-Length") or 0)
-                body = self.rfile.read(size) if size else None
-                if self.path == "/v1/invitations/redeem" and proxy.hold:
-                    proxy.waiting.set()
-                    proxy.release.wait(8)
-                req = urllib.request.Request(proxy.target + self.path, data=body, method=self.command)
-                for k in ("Content-Type", "Authorization", "X-I3cm-Request", "Idempotency-Key"):
-                    if self.headers.get(k):
-                        req.add_header(k, self.headers[k])
-                try:
-                    with urllib.request.urlopen(req, timeout=30) as r:
-                        status, data = r.status, r.read()
-                except urllib.error.HTTPError as e:
-                    status, data = e.code, e.read()
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-
-            do_GET = do_POST = do_PUT = do_DELETE = _forward
-
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-
-    def close(self):
-        self.release.set()
-        self.server.shutdown()
-        self.server.server_close()
 
 
 @unittest.skipUnless(HAVE_CRYPTO, "python3-cryptography not installed")
@@ -873,24 +810,20 @@ class EnrolmentTests(World):
         self.assertNotEqual(self.seal_key(), key, "a new key at each start")
 
     def test_remove_while_an_enrolment_runs_and_while_it_waits(self):
-        # the pane host's enroller reaches the kernel through a forwarder that can hold it
-        holding = HoldingKernel(self.http.base)
-        self.addCleanup(holding.close)
-        self.panehost.terminate()
-        self.panehost.wait(5)
-        self.panehost = self.start(PANEHOST + ["--socket", self.socket, "--homes", self.homes,
-                                               "--profiles", os.path.join(self.tmp, "profiles.json"),
-                                               "--kernel", holding.url, "--tenant", "test"], "panehost2.log")
-        self.assertTrue(wait_for(lambda: self.http_socket_up()), "the pane host did not come up again")
         self.drone_proc = self.running_drone()
         r, acct, code = self.new_agent("pi")
-        holding.hold = True
-        self.ok(self.admin, "deliverCode", {"agent": r["agent"], "sealed": seal(self.seal_key(), r["agent"], code)})
-        self.assertTrue(holding.waiting.wait(30), self.output(self.drone_proc))
-        # the job is claimed and the enroller runs: the agent cannot be removed now
-        status, v = self.call(self.admin, "removeAgent", {"agent": r["agent"]})
-        self.assertEqual((status, v.get("error_id")), (409, "flotte.enroll_pending"), v)
-        holding.release.set()
+        # the pane host is held: the drone claims the job, and its call to the pane host waits
+        os.kill(self.panehost.pid, signal.SIGSTOP)
+        try:
+            self.ok(self.admin, "deliverCode", {"agent": r["agent"],
+                                                "sealed": seal(self.seal_key(), r["agent"], code)})
+            self.assertTrue(wait_for(lambda: [j for j in self.enroll_jobs() if j.get("state") == "claimed"],
+                                     timeout=8, step=0.1), self.output(self.drone_proc))
+            # the job is claimed: the agent cannot be removed now
+            status, v = self.call(self.admin, "removeAgent", {"agent": r["agent"]})
+            self.assertEqual((status, v.get("error_id")), (409, "flotte.enroll_pending"), v)
+        finally:
+            os.kill(self.panehost.pid, signal.SIGCONT)
         self.wait_enroll(r["agent"], "enrolled")
         self.assertTrue(os.path.isfile(self.token_file("pi")))
 
@@ -899,25 +832,11 @@ class EnrolmentTests(World):
         self.assertEqual(self.drone_proc.wait(5), 0, self.output(self.drone_proc))
         r2, _, code2 = self.new_agent("rho")
         self.ok(self.admin, "deliverCode", {"agent": r2["agent"], "sealed": seal(self.seal_key(), r2["agent"], code2)})
-        before = len([j for j in self.enroll_jobs() if j.get("state") == "open"])
-        self.assertEqual(before, 1)
+        self.assertEqual(len([j for j in self.enroll_jobs() if j.get("state") == "open"]), 1)
         self.ok(self.admin, "removeAgent", {"agent": r2["agent"]})
         jobs = self.enroll_jobs()
         self.assertFalse([j for j in jobs if j.get("state") == "open"], jobs)
         self.assertIn(("failed", "rejected"), [(j.get("state"), j.get("error")) for j in jobs], jobs)
-
-    def http_socket_up(self) -> bool:
-        s = socket.socket(socket.AF_UNIX)
-        s.settimeout(2)
-        try:
-            s.connect(self.socket)
-            s.sendall(b"GET /v1/health HTTP/1.0\r\n\r\n")
-            return s.recv(16).startswith(b"HTTP/1.0 200")
-        except OSError:
-            return False
-        finally:
-            s.close()
-
 
 if __name__ == "__main__":
     unittest.main()
