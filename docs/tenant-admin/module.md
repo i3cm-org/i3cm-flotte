@@ -1,15 +1,14 @@
 # The module `flotte`: profiles and rights
 
-> **In development, not released.** The module needs kernel 0.12.7 or later. The rules below
-> are built and tested against a stand-in for the kernel and have not yet been checked against a
-> live kernel.
+> **Version 0.4.2, before 1.0.** The module needs kernel 0.12.7 or later. What changed in this
+> version: [../release-notes/0.4.2.md](../release-notes/0.4.2.md).
 
 This page is for tenant administrators and fleet administrators: who sees fleets, who starts
 sessions, who sees a pane and types into it.
 
 | Page | Content |
 |---|---|
-| this page | profiles, who may do what, passing a pane on, pages |
+| this page | profiles, who may do what, passing a pane on, pages, agent accounts, delivering codes |
 | [../developer/module.md](../developer/module.md) | types and operations |
 | [../operator/drone.md](../operator/drone.md) | running the fleet's drone |
 
@@ -23,7 +22,7 @@ sessions, who sees a pane and types into it.
 | `flotte:paneOwner` | by the module, to whoever started a session | the agent's room, for that run | reads the snapshot and the inputs, types, stops, passes the pane on |
 | `flotte:paneWriter`, `flotte:paneViewer` | by the module, through "Share" | the agent's room | reads the snapshot (and the inputs), types (writer only) |
 | `flotte:drone` | by the module, to the bound drone account | the fleet's room | the drone's operations |
-| `flotte:agent` | by the module, to the agent's own account (`createAccount`, `linkAccount`) | the agent's room | reads its session and registers its pane; every other write is refused |
+| `flotte:agent` | by the module, to the agent's own account (`createAccount`, `linkAccount`; for an account of another module only at its sponsor's request) | the agent's room | reads its session and registers its pane; every other write is refused |
 
 No profile of the module lets anyone grant, delete or freeze its objects, and no one but the
 module writes them, with one exception: the agent's own account links its own session to itself
@@ -35,7 +34,8 @@ can see the account named, with the kernel's rights.
 - **Binding a drone** (`bindDrone`) needs the right to read the drone account
   (`base:DroneAccount`), besides `fleetAdmin`.
 - **Linking an agent account** (`linkAccount`) needs the right to read that agent account
-  (`base:AgentAccount`).
+  (`base:AgentAccount`). An account another module made is linked only by its sponsor, who
+  therefore needs `fleetAdmin` too (see [Agent accounts of other modules](#agent-accounts-of-other-modules)).
 - **Adding an agent** (`addAgent`) needs no account; its start profile must be one the fleet's
   drone reported, so the drone has to have started once after binding.
 
@@ -94,12 +94,14 @@ own rights.
   once:** `issueCode` ends every token and the open code of the account before it issues the code;
   the answer says how many tokens ended (`revoked`). While the agent's session runs, `issueCode`
   refuses with `flotte.session_running` and nothing ends; stop the agent first. Anyone else who
-  can see the agent gets `flotte.not_sponsor`, and nothing ends either; an account a tenant
-  administrator made gets `flotte.foreign_account` (its code comes from the tenant administrator).
+  can see the agent gets `flotte.not_sponsor`, and nothing ends either; an account the module did
+  not make gets `flotte.foreign_account`, whose hint says where its code comes from: the tenant
+  administrator who made it, or the module that made it.
   In an emergency
   (a lost or stolen token while the agent runs) `force=true` passes the lock: the running agent
-  then loses its access to the kernel at once, until the new code is redeemed. Whoever runs the
-  fleet enters the code with `i3cm-flotte-enroll`; the agent's next start registers its pane. The
+  then loses its access to the kernel at once, until the new code is redeemed. The code reaches
+  the agent either delivered from the page ([Delivering a code](#delivering-a-code)) or entered by
+  whoever runs the fleet with `i3cm-flotte-enroll`; the agent's next start registers its pane. The
   answer of `issueCode` is the code: keep it out of files and the shell history. If the answer
   gets lost, the old token has ended all the same: simply issue a new code.
 - **The lines to copy** run with the kernel's command line `i3cm op` and the caller's own stored
@@ -124,22 +126,30 @@ own rights.
   code ends the old token at once; until the new code is redeemed the agent has no token. A token
   that was discarded or lost on enrolment (exit codes 5 and 8) or stolen ends with the next code,
   at the latest when the agent is removed.
-- **An existing account:** `linkAccount` takes an active agent account a tenant administrator made
-  and binds it first; only then is an earlier account of the agent deleted (if the module made
-  it; its tokens end first). If the kernel refuses to delete that earlier account (see below),
-  the whole operation is aborted and nothing changes. An account a person invited, a drone, an account another module made, or one the
-  module made for another agent is refused with `flotte.bad_account`. The agent still needs a
-  token in its home to register.
+- **An existing account:** `linkAccount` takes an active agent account a tenant administrator made,
+  or one another module made (only at its sponsor's request, see below), and binds it first; only
+  then is an earlier account of the agent deleted (if the module made it; its tokens end first).
+  If the kernel refuses to delete that earlier account (see below), the whole operation is aborted
+  and nothing changes. An account a person invited, a drone, a switched-off account, an account the
+  module made, or one bound to another agent is refused with `flotte.bad_account`; `params.reason`
+  says why. While a delivered code is being redeemed for the earlier account, `linkAccount` with
+  another account waits for it (`flotte.enroll_pending`); a code not yet taken by the drone is
+  dropped. The agent still needs a token in its home to register.
 - **What the agent's own account may do** with its profile `flotte:agent`: register its own pane,
   nothing else. It does not type into its own pane through the kernel (`flotte.own_pane`). Like
   any account it may get other profiles (an agent account a tenant administrator made may hold
   `operator`, start sessions and type into the panes of the runs it started), but it cannot
-  receive a share.
+  receive a share. An agent account another module made never starts a session
+  (`flotte.bad_starter`).
 - **Agents a person invited** never type into a pane (the kernel refuses them), never start a
   session and cannot be the agent of a fleet: the module cannot assign them its profiles.
 - **Removing an agent** ends the tokens of an account the module made and **deletes** it; this
-  cannot be undone, and a new agent gets a new account. An account a tenant administrator made and
-  linked is only unbound: it stays active, with its token. The page asks before it removes.
+  cannot be undone, and a new agent gets a new account. An account a tenant administrator made, or
+  one another module made, is only unbound: it stays active, with its token. For an account of
+  another module the answer names it (`foreignAccount`), and the page says to remove it in the
+  module that made it; otherwise it stays active. While a delivered code is being redeemed the
+  removal waits (`flotte.enroll_pending`, at most a few minutes); a code not yet taken is dropped.
+  The page asks before it removes.
 - **When the account cannot be deleted:** an account of the module that holds assignments or
   memberships outside the module's rooms (its sponsor can give it some) cannot be deleted by the
   module; the kernel refuses, the module answers `flotte.account_not_deleted` (with the kernel's
@@ -155,3 +165,89 @@ own rights.
   their deletion: the reference to whoever asked ends with them (the audit keeps who it was). Accounts that an earlier build of the module switched off
   instead of deleting still count against their sponsor's 20; a tenant administrator deletes
   them.
+
+## Kinds of agent accounts
+
+The module keeps on each agent where its account comes from (`accountOrigin`); the page "Manage
+fleets" chooses its hints and command lines by it.
+
+| Kind (`accountOrigin`) | Made by | Its code comes from | Starts sessions |
+|---|---|---|---|
+| `module:flotte` | the module (`createAccount`) | `issueCode` of this module, by the sponsor | yes, with `operator` |
+| `tenant` | a tenant administrator, in the kernel | the tenant administrator | yes, with `operator` |
+| `module:<m>` | another module `<m>`, for its sponsor | the module that made it | no (`flotte.bad_starter`) |
+
+An account a tenant administrator made is meant for an agent that starts other agents and types
+into their panes; it has no mailbox in the messaging module and is not woken. Agents bound before
+0.4.2 get their `accountOrigin` from the schedule within a minute of the upgrade.
+
+## Agent accounts of other modules
+
+**Accounts of other modules have no real user before the messaging module a2a 0.2.1: in this
+version only a test module makes them.** The rules below are in place so that such accounts can be
+bound once that module makes them.
+
+- **Only the sponsor links it.** The kernel gives the profile `flotte:agent` to an agent account
+  another module made only when the account's sponsor asks, with a token of their own (the command
+  line, not the browser). A fleet administrator who is not the sponsor, or the sponsor from the page,
+  gets `flotte.bad_account` with `reason` `notSponsorRequest`, and nothing changes. The sponsor
+  also needs `fleetAdmin` and the right to read the account:
+
+  ```sh
+  i3cm op flotte linkAccount --param agent=<agent-id> --param account=<account-id>
+  ```
+
+  The sponsor may add the ids `a2aAgent`, `a2aMember` and `waker` that the messaging module gave
+  them; the module keeps them as given. Accounts of the module and of a tenant administrator take
+  no such ids (`reason` `notA2aAccount`).
+- **Every change goes through the sponsor of today.** Calling `linkAccount` again on such an
+  account makes a new assignment, which the kernel checks against the account's current sponsor;
+  the caller becomes the one who linked it. After a change of sponsor the former sponsor changes
+  nothing, and the new sponsor takes the binding over with one call (the answer says
+  `relinked: true`). A refusal changes nothing.
+- **Its code** comes from the module that made it (`issueCode` of this module answers
+  `flotte.foreign_account`); deliver it on the page.
+- **What the page shows** for such an agent: "Assignment ended" when its assignment of
+  `flotte:agent` ended outside the module, "Sponsor changed" when the account's sponsor is no
+  longer whoever linked it (only while the module can read the sponsor), a switched-off account,
+  and "waker points to another drone" after a new drone was bound (`bindDrone` names these agents).
+  In each case the account's sponsor calls `linkAccount` again. The page shows no token expiry for
+  such accounts: the kernel answers the account's state only through the module that made it.
+- **Removing:** `removeAgent` unbinds such an account and ends the module's assignments, but does
+  not switch it off or delete it, and does not end its tokens. Remove it in the module that made
+  it, or it stays active.
+- **Accounts no agent is bound to any more:** the module cannot find agent accounts of other
+  modules that no fleet agent is bound to any more; it cannot read them, and there is no automatic
+  detection. Their sponsor, or the administrator of the module that made them, removes them there.
+
+> **Risk: further profiles on an agent account.** A sponsor who is also a tenant administrator can
+> give their agent account further profiles, for example `paneWriter` at another agent of a fleet.
+> The agent can then type into other agents' panes. The module cannot prevent that. Keep such
+> grants away from agent accounts, and review regularly which profiles of the module agent accounts
+> hold.
+
+## Delivering a code
+
+The page "Manage fleets" takes a code without anyone typing it where the fleet runs:
+
+1. Stop the agent. The fleet must be running with its drone; the page offers the field only then.
+2. Get the code (from `issueCode`, the tenant administrator, or the module that made the account)
+   and paste it into the agent's field "Code", then "Deliver". The page seals the code in the
+   browser for the fleet's drone and empties the field at once; the module keeps only the sealed
+   form, for at most 60 minutes.
+3. The drone redeems it in the agent's home (one agent per 15 s for a fleet). The agent need not
+   have started before. The page then shows the enrolment: delivered, enrolled, or failed with the
+   reason.
+4. Start the agent; it registers its pane.
+
+`deliverCode` needs `fleetAdmin` and is refused while the agent's session runs
+(`flotte.session_busy`), while the fleet's drone does not run (`flotte.fleet_not_running`), for an
+agent without an account (`flotte.no_account`) and while an earlier code is still on its way
+(`flotte.enroll_pending`).
+
+When the enrolment failed, the page says what to do. After the pane host or the kernel was not
+reached, the token file could not be written, or the pane host refused, the code was not used and
+is kept: "Deliver again". After a restart of the drone (`stale_key`), a refused or expired code,
+a code of another account, a lost token, a drone that did not answer in time, or an unknown
+outcome, issue a new code and deliver that. Accounts of the messaging module are refused by the
+pane host in this version (shown as refused by the pane host); their code is not used.

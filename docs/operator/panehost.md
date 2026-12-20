@@ -1,7 +1,7 @@
 # Running the pane host of the flotte module
 
 > **Under development.** The pane host of the i3cm module `flotte`
-> (`i3cm-flotte-panehost`, version `0.4.1`) is released with the module. Its
+> (`i3cm-flotte-panehost`, version `0.4.2`) is released with the module. Its
 > only client is the fleet drone ([drone.md](drone.md)). In this stage all
 > sessions of a fleet run under one user id, so it serves test sessions only.
 > For `fleetd` 0.3.0 see [README.md](README.md).
@@ -14,8 +14,10 @@ protocol is described in
 ## Test image
 
 `image/Dockerfile.test` builds the test image of the module: `debian:trixie-slim`
-with `tmux` and `python3`, the pane host in `/opt/i3cm-flotte/panehost` and the
-command `/usr/local/bin/i3cm-flotte-panehost`. Its stages are `base`, `test`
+with `tmux` and `python3`, the pane host in `/opt/i3cm-flotte/panehost`, the
+command `/usr/local/bin/i3cm-flotte-panehost`, and beside it the enrolment tool
+`i3cm-flotte-enroll`, the registration helper `i3cm-flotte-register` and the
+watcher `i3cm-flotte-wait`. Its stages are `base`, `test`
 and `runtime` (the default). The runtime stage depends on the test stage, so a
 plain build runs the black-box tests of the protocol with real tmux and fails
 if they fail. The build context is the repository root.
@@ -146,8 +148,9 @@ nothing about the caller, which is always the fleet's control program.
 - Ending an agent's tmux server ends the programs in its session. A process
   that detached itself from the session survives until the container stops;
   ending every process of an agent needs the uid per agent.
-- Redeeming a sign-in code for an agent through the pane host (`redeem-code`) is not available
-  yet; use `i3cm-flotte-enroll` (below).
+- Redeeming a code through the pane host (`redeem-code`) works only for accounts that redeem at
+  the kernel. An account of the messaging module redeems at its gateway, which this version
+  cannot reach: the pane host refuses it, and the code stays unused.
 - **Every session can read the other agents' token files**, since all agents share one uid. Since
   agents hold real kernel tokens in their homes, enroll only test accounts with narrow rights in
   this stage; the uid per agent ends this.
@@ -170,7 +173,34 @@ in the answer to the start (`registered`, and `reason`: `no_account`, `no_token`
 `refused`), never the token. The agent's program gets `I3CM_SERVER`, `I3CM_TENANT` and
 `I3CM_TOKEN_FILE` (the path, not the token).
 
-To give an agent its token:
+There are two ways to give an agent its token: a code delivered on the page "Manage fleets",
+which the fleet's drone has the pane host redeem (below), or the code entered by hand.
+
+### A delivered code
+
+The agent's sponsor (or, for an account the module did not make, whoever gives its code) pastes
+the code into the page "Manage fleets" with the agent stopped. The page seals it in the browser
+for the fleet's drone; the drone opens it and calls the pane host's `redeem-code`
+([developer/panehost-api.md](../developer/panehost-api.md#redeeming-a-code)):
+
+- The pane host makes the agent's home and slot if they do not exist yet, so the agent need not
+  have started once.
+- It runs `i3cm-flotte-enroll` for the agent against its configured kernel (`--kernel` or
+  `I3CM_FLOTTE_KERNEL`; without it the call is refused with `no_kernel`), as the agent, with the
+  code on the tool's standard input only. The checks and exit codes are those of the tool below.
+- The tool gets **30 s**. If it has not ended by then, the pane host kills it and answers exit
+  **124**, which the module shows as `rejected`; the code is kept and can be delivered again.
+- `via` `gateway` (accounts of the messaging module) is refused in this version (`no_gateway`)
+  before the tool runs; the code is not used.
+- The drone takes at most one such job per 15 s for a fleet; more wait their turn.
+- The pane host logs one line per call with the exit code (`redeem-code <agent>: exit <n>`),
+  never the code or the token.
+
+The page then shows the agent's enrolment: delivered, enrolled, or failed with the reason. Codes
+that were surely not used (pane host or kernel not reached, token file not writable, refused by
+the pane host) are kept by the module for up to 60 minutes and can be delivered again.
+
+### A code entered by hand
 
 1. Start the agent once (its home is made at the first start), then stop it.
 2. Ask the agent's sponsor for a code (`i3cm op flotte issueCode --param agent=<agent-id>`,
@@ -238,3 +268,22 @@ A new code ends the open code and every token of the account at once, before it 
 the new code is redeemed the agent has no token. If a token may have leaked (after exit code 5 or 8,
 for example), the next code ends it; removing the agent ends it too, and deletes an account the
 module made.
+
+## The watcher `i3cm-flotte-wait`
+
+`i3cm-flotte-wait [--timeout SECONDS]` lets an agent's harness wait until the agent is woken. It
+runs as the agent, in the agent's environment, and looks once a second for the wake file
+`~/.i3cm-flotte/wake`, which the pane host creates on `POST /v1/agents/{agent}/wake`. When the
+file is there it removes it and ends with 0. A wake that came before the wait started is not
+lost: the file stays until a watcher takes it. The default timeout is 5400 seconds (90 minutes);
+`--timeout 0` looks once.
+
+| Code | Meaning |
+|---|---|
+| 0 | woken; the wake file was removed |
+| 1 | wrong call, or the wake file cannot be removed |
+| 2 | timed out without a wake |
+
+It is in the pane host's image at `/usr/local/bin/i3cm-flotte-wait` and runs with `python3 -I`
+(standard library only). In this version the fleet drone does not call `wake`; a harness that
+waits gets woken only by a call to the pane host.

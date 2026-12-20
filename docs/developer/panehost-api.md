@@ -1,7 +1,7 @@
 # Pane host protocol of the flotte module
 
 > **Under development.** This is the pane host of the i3cm module `flotte`
-> (`i3cm-flotte-panehost`, version `0.4.1`), built in `panehost/` and released
+> (`i3cm-flotte-panehost`, version `0.4.2`), built in `panehost/` and released
 > with the module; the protocol may still change before 1.0. It replaces the
 > pane host of `fleetd` 0.3.0 ([api.md](api.md#pane-host-api)), which stays as
 > it is. Its only client is the fleet drone
@@ -73,6 +73,8 @@ Success is status 200. Errors are a JSON object:
 | 409 | `pane_changed` | The agent's pane is not the one named by `paneRef` and the path; nothing was typed or read. |
 | 409 | `pane_dead` | The program in the pane has ended; nothing was typed. |
 | 409 | `wake_failed` | The wake file cannot be created (for example, something else is in its place). |
+| 409 | `no_gateway` | `redeem-code` with `via` `gateway`: this version has no gateway setting. |
+| 409 | `no_kernel` | `redeem-code` without a kernel address (`--kernel` or `I3CM_FLOTTE_KERNEL`). |
 | 413 | `too_large` | The body is larger than 64 KiB. |
 | 501 | `not_implemented` | Method or call not available. |
 | 502 | `tmux` | tmux reported an error or timed out, or the agent's tmux server did not end, or its home could not be removed. |
@@ -91,7 +93,7 @@ Success is status 200. Errors are a JSON object:
 | GET | `/v1/panes/{pane}/capture?escapes=1&agent=…&ref=…` | — | `{"content", "paneRef", "state", "dead"}` |
 | POST | `/v1/panes/{pane}/text` | `{"agent": "alpha", "text": "y", "paneRef": "…"}` | `{"ok": true}` |
 | POST | `/v1/panes/{pane}/key` | `{"agent": "alpha", "key": "Enter", "paneRef": "…"}` | `{"ok": true}` |
-| PUT | `/v1/agents/{agent}/redeem-code` | `{"code": "…"}` | Not available yet: 501 `not_implemented`. |
+| PUT | `/v1/agents/{agent}/redeem-code` | `{"slot": 0, "account": "…", "code": "…", "via": "kernel"}` | `{"exit": 0}`, and `joined` when the enrolment tool reports it — makes the home and slot if needed and redeems the code in the agent's home (below). |
 | POST | `/v1/agents/{agent}/wake` | — | `{"ok": true}` — creates the wake file in the agent's home. |
 | DELETE | `/v1/agents/{agent}` | — | `{"ok": true}` — ends the agent's tmux server, deletes the home, frees the slot. Also removes a home left without a slot. If a step fails: 502, and the slot stays taken. |
 
@@ -175,8 +177,36 @@ pane decides what it shows.
 
 `POST /v1/agents/{agent}/wake` creates the file `.i3cm-flotte/wake` in the
 agent's home. It never follows a link and never waits: if something other
-than a regular file is in its place, the answer is 409 `wake_failed`. A small waiter program run by the agent's harness, which returns
-when the file appears, is planned.
+than a regular file is in its place, the answer is 409 `wake_failed`. The
+watcher `i3cm-flotte-wait`, run by the agent's harness, takes the file
+([operator/panehost.md](../operator/panehost.md#the-watcher-i3cm-flotte-wait)).
+The fleet drone does not call `wake` in this version.
+
+### Redeeming a code
+
+`PUT /v1/agents/{agent}/redeem-code` with exactly `slot`, `account` (an id),
+`code` (1 to 512 printable ASCII characters, no spaces) and `via` (`kernel` or
+`gateway`) redeems a code for the agent:
+
+1. It checks every field (400 `invalid`). `via` `gateway` is refused with 409
+   `no_gateway`: this version has no gateway setting, so an account that
+   redeems at a gateway cannot be enrolled this way yet, and the code is not
+   used. Without a kernel address the answer is 409 `no_kernel`.
+2. Under the agent's lock it makes the agent's home and slot as a start does
+   (or checks them: `leftover`, `limit`, `slot_taken`, `slot_mismatch`), so the
+   agent need not have started before.
+3. It runs `i3cm-flotte-enroll --agent <agent> --account <account>` against
+   the configured kernel, as the agent (in this stage the pane host's uid), in
+   the agent's home with the agent's environment. The code goes only to the
+   tool's standard input, never into its arguments, environment or a file.
+4. It answers the tool's exit code (`exit`, 0 to 255; the codes are listed in
+   [operator/panehost.md](../operator/panehost.md#agent-tokens-and-the-registration-of-a-pane)),
+   or `124` when the tool did not end within 30 s and was killed. A line
+   `joined=true` or `joined=false` on the tool's standard output becomes
+   `joined`. The answer never holds the code or the token.
+
+A tool that ran answers 200, whatever its exit code; the caller decides what
+the exit code means. A failure to start the tool is 500 `internal`.
 
 ## Command line
 
@@ -193,6 +223,8 @@ The options are described in
 | Path | Content |
 |---|---|
 | `panehost/panehost.py` | protocol, agents and slots, the socket server |
+| `panehost/enroll.py`, `panehost/register.py` | the enrolment tool and the registration helper, run as the agent |
+| `panehost/wait.py` | the watcher `i3cm-flotte-wait`, run by the agent's harness |
 | `panehost/tmux.py` | one tmux server per agent, input rules, `paneRef` |
 | `panehost/asagent.py` | every tmux call and file access for an agent, in one place |
 | `panehost/state.py` | state detection and screen filter (unchanged from 0.3) |

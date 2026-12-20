@@ -76,10 +76,11 @@ docker compose -f deploy/compose.yaml up -d          # after deploy/.env and dep
 | Call the HTTP API | [docs/developer/README.md](docs/developer/README.md), [docs/developer/api.md](docs/developer/api.md) |
 | Run or integrate the module's pane host or drone (in development) | [docs/operator/panehost.md](docs/operator/panehost.md), [docs/operator/drone.md](docs/operator/drone.md), [docs/developer/panehost-api.md](docs/developer/panehost-api.md) |
 
-## The module `flotte` (in development)
+## The module `flotte` (0.4.2, before 1.0)
 
 The module needs kernel 0.12.7 or later. Its tests run against a kernel mock, and its checks
-have also run against a real kernel 0.12.7. Nothing of it is released yet.
+have also run against a real kernel 0.12.7. This tree is version 0.4.2; see
+[docs/release-notes/0.4.2.md](docs/release-notes/0.4.2.md).
 
 - **Pane host:** `i3cm-flotte-panehost` in `panehost/` runs one tmux server
   per agent, starts sessions only from fixed profiles and types into a pane

@@ -1,8 +1,8 @@
 # The fleet drone (manual start)
 
-> **In development, not released.** The drone needs kernel 0.12.7 or later.
+> **Version 0.4.2, before 1.0.** The drone needs kernel 0.12.7 or later.
 > The drone is tested in CI between the kernel mock
-> (`tests/mock-kernel/`) and a real pane host; against a real kernel it has not run yet.
+> (`tests/mock-kernel/`) and a real pane host.
 
 A fleet is one **drone** and one **pane host**:
 
@@ -60,7 +60,10 @@ token comes from a secret file.
 1. Checks its token with the kernel (`GET /v1/drones/me`) and finds its fleet: the one whose
    reference `drone` is its account (type listing, then `POST /v1/objects/batch` with
    references). Infrastructure errors are tried again, with pauses growing up to 30 s.
-2. Calls `registerDrone` with the pane host's profiles and its version. Sessions that ran before
+2. Makes a fresh key pair for sealed codes (P-256; the private key stays in memory only) and
+   calls `registerDrone` with the pane host's profiles, its version and the public key, which the
+   module keeps as the fleet's `sealKey`. A code sealed for an earlier start cannot be opened any
+   more; the module then shows `stale_key`, and the sponsor issues a new code. Sessions that ran before
    count as `exited` until it reports them again. Errors other than a refused token, an unbound
    or a retired fleet are tried again.
 3. Takes the head of the event stream of the filter `flotte:jobs` without waiting, reads every
@@ -70,7 +73,8 @@ token comes from a secret file.
    wait after that head but sets up again 2 s later, until a read succeeds; after a refused token
    it reads the token file at once and ends when there is no new one. It reads jobs with
    `POST /v1/objects/batch`, claims each job and carries it to the pane host: start, stop, input
-   (only within 30 s of the request), snapshot, wiping an agent's home. Inputs reach it only from
+   (only within 30 s of the request), snapshot, wiping an agent's home, and redeeming a delivered
+   code (`enroll`, below). Inputs reach it only from
    `i3cm sendkeys` with a token of the caller's own; the page shows the snapshot only. Then it
    reports the outcome; after an input it reads the screen a second later and reports it with the
    job. When its cursor is too old (`events.gone`), it sets up again the same way (head, then all
@@ -86,6 +90,25 @@ The pane host's answers are not trusted: every call has a 12 s deadline and a si
 64 KiB and 64 records, snapshot 512 KiB before cleaning), at most 4 calls run at once, and after a
 failure of the pane host the drone waits 15 s. Snapshots are cleaned to the module's grammar
 before they are reported.
+
+## Delivered codes
+
+A fleet administrator can deliver an agent's redemption code on the page "Manage fleets"
+([../developer/module.md](../developer/module.md#delivering-a-code)): the page seals it for the
+drone's key, and the module leaves a job `enroll`. The drone:
+
+- takes at most one job `enroll` per 15 s for its fleet; a job that comes earlier stays open and
+  is taken in its turn (the module times an open one out after 10 minutes);
+- opens the code with its private key and the agent's id, and calls the pane host's `redeem-code`
+  with the agent's slot, the account's id, the code and `via` from the claimed job (`kernel`, or
+  `gateway` for an account of the messaging module, which the pane host refuses in this version);
+  the call may take 40 s, as the pane host gives its enrolment tool 30 s;
+- wipes the code after the call; it is in no log line (the log names the job, the agent and the
+  enrolment tool's exit code);
+- reports the outcome: exit 0 done; 3 `code_expired`, 4 `host_down`, 5 `wrong_account`, 7
+  `not_writable`, 8 `token_lost`, 9 `rate_limited`, any other exit (2, 6, 124 when the tool was
+  killed after 30 s) `rejected`; a code it cannot open `stale_key`; the pane host down or failing
+  (5xx) `host_down`, a refusal of the pane host (4xx) `rejected`.
 
 ## Exit codes
 
