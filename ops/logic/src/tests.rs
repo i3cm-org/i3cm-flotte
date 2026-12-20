@@ -4617,19 +4617,13 @@ fn declared_fields() -> Vec<(String, String, bool)> {
             continue;
         }
         // `@indexed name?: T;` and `name!: T;`
-        let l = l.trim_start_matches(|c: char| {
-            c == '@' || c.is_alphanumeric() || c == '(' || c == ')' || c == '"'
-        });
-        let decl = if l.contains(':') && l.ends_with(';') {
-            l
-        } else {
+        if !(l.contains(':') && l.ends_with(';')) {
             continue;
-        };
-        let decl = line.trim();
-        let decl = decl
+        }
+        let decl = l
             .split_whitespace()
             .find(|w| w.contains(':') && !w.starts_with('@'))
-            .unwrap_or(decl);
+            .unwrap_or(l);
         let name = decl.split(['?', '!', ':']).next().unwrap().trim();
         if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric()) {
             continue;
@@ -6097,15 +6091,19 @@ fn a_hovering_enrolment() {
     assert_eq!(f.t.job_attr(&job.0, "state"), json!("unknown"));
     // three minutes after the claim
     f.t.k.advance(60_000 - 1_000);
-    for (op, p) in [
-        // a stop finds the session stopped first; only the start meets the job
-        ("startSession", json!({ "agent": f.agent })),
-    ] {
-        let e = f.t.k.call(&f.t.op, op, p, Via::Request).unwrap_err();
-        assert_eq!(error_id(&e), "flotte.job_pending", "{op}");
-        assert_eq!(params(&e)["kind"], json!("enroll"));
-        assert_eq!(params(&e)["retryAfter"], json!(420), "{op}");
-    }
+    // a stop finds the session stopped first; the start meets the job
+    let e =
+        f.t.k
+            .call(
+                &f.t.op,
+                "startSession",
+                json!({ "agent": f.agent }),
+                Via::Request,
+            )
+            .unwrap_err();
+    assert_eq!(error_id(&e), "flotte.job_pending");
+    assert_eq!(params(&e)["kind"], json!("enroll"));
+    assert_eq!(params(&e)["retryAfter"], json!(420));
     // a new delivery is written over it; the late report of the old one is closed
     let newer = jid(&ok(f.deliver(Some(SEALED))));
     assert_eq!(newer.1, job.1 + 1);
@@ -6419,10 +6417,8 @@ fn the_upgrade_from_the_earlier_versions() {
     t.set(&t.fleet, json!({ "droneVersion": "0.4.3" }));
     assert_eq!(t.k.w.borrow().attr(&t.fleet, "state"), json!("running"));
     let r = ok(t.k.upgrade());
-    assert_eq!(
-        r["deletedJobs"].as_u64().unwrap_or(0) + 0,
-        r["deletedJobs"].as_u64().unwrap_or(0)
-    );
+    // the answer counts the last section only (sections of ten orders)
+    assert!(r.get("more").is_none(), "{r}");
     {
         let w = t.k.w.borrow();
         for j in &old_jobs {

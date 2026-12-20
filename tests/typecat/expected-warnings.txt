@@ -13,3 +13,8 @@ operation.grants_without_human sendKeys
 operation.grants_without_human claimJob
 operation.grants_without_human reportJob
 operation.grants_without_human reportState
+# The legacy attributes `state` and `paneRef` of flotte:Job (jobs before 0.5.0, kept for the
+# upgrade only, never written) hide the session's attributes of the same name in paths at the
+# part; the module never names them there. One line per attribute.
+name.shadows_host flotte:Job
+name.shadows_host flotte:Job

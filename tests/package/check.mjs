@@ -1,5 +1,5 @@
 // Checks of the module package, without a key and without the component:
-//   node tests/package/check.mjs <kernel checkout>
+//   node tests/package/check.mjs <kernel checkout> [<package of a required module>...]
 // 1. The package (packed here as the release packs it, unsigned) carries nothing of the test
 //    module under tests/modules/: no file and no catalog entry.
 // 2. The profile `flotte:agent`, as the package's catalog part (module.json) carries it, is exactly
@@ -34,7 +34,9 @@ const fail = (m) => { console.error(`::error::${m}`); failed = true; };
 // 1. the package
 const { pack } = await import(pathToFileURL(path.join(kernel, "tools/typecat/pack.mjs")).href);
 const out = fs.mkdtempSync(path.join(os.tmpdir(), "flotte-package-"));
-pack({ typesDir: path.join(kernel, "types"), repo, out });
+// the modules this one requires (tasks), as packages
+const modules = process.argv.slice(3).map((m) => path.resolve(m));
+pack({ typesDir: path.join(kernel, "types"), repo, out, modules });
 const files = fs.readdirSync(out).filter((f) => f.endsWith(".tar.gz"));
 if (files.length !== 1) fail(`expected one package, found ${files.join(", ")}`);
 for (const f of files) {
