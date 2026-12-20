@@ -206,9 +206,8 @@ test("without a linked account the detail says so and calls nothing for the pane
 test("a snapshot on its way is followed to its end", async () => {
   let shown = 0;
   const { p, api } = page({
-    "POST /v1/modules/flotte/ops/overview": { body: overview(agent({ canScreen: true, canWrite: true })) },
+    "POST /v1/modules/flotte/ops/overview": { body: overview(agent({ canScreen: true, canWrite: true, job: { kind: "keys", state: "done", seq: 3, requestedAt: "2026-12-07T10:00:00.000Z", closedAt: "2026-12-07T10:00:01.000Z", error: null, inputLength: 2 } })) },
     [`GET /v1/agents/${ACC}/pane`]: () => (++shown === 1 ? { body: { text: "old", ageSeconds: 30, job: "s1" } } : { body: { text: `new${shown}`, ageSeconds: 0 } }),
-    "POST /v1/modules/flotte/ops/jobs": { body: { jobs: [{ id: "k1", kind: "keys", state: "done", error: null, payload: "ls", requestedAt: "2026-12-07T10:00:00.000Z" }] } },
   });
   await settle(); await settle();
   click(find(p, "data-agent", A1));
@@ -218,8 +217,40 @@ test("a snapshot on its way is followed to its end", async () => {
   await settle(); await settle();
   assert.match(p.querySelector("flotte-screen").textContent, /new2/);
   assert.equal(paneCalls(api), 2, "no more fetching once the snapshot is fresh");
-  // inputs made on the command line are listed with their outcome
-  assert.match(p.querySelector(".flotte-jobs").textContent, /ls → flotte-Job-state-done/);
+  // the session's last job with its outcome; an input by its length, never its text
+  const job = p.querySelector(".flotte-job").textContent;
+  assert.match(job, /flotte-Job-kind-keys → flotte-Job-state-done/);
+  assert.match(job, /flotte-ui-input-length/);
+  assert.equal(api.calls.filter((c) => c.path.endsWith("/ops/jobs")).length, 0, "no list of inputs is read");
+});
+
+test("an open task of the module shows as a mark at the tile, the detail and the fleet", async () => {
+  const ov = overview(agent({ task: { subject: "alpha/alpha: trust prompt since 2026-12-07T10:00Z", status: "open" } }));
+  ov.fleets[0].task = { subject: "alpha: drone silent since 2026-12-07T09:00Z", status: "in_progress" };
+  const { p } = page({ "POST /v1/modules/flotte/ops/overview": { body: ov } });
+  await settle(); await settle();
+  const tile = find(p, "data-agent", A1);
+  assert.match(tile.textContent, /flotte-ui-task alpha\/alpha: trust prompt/);
+  assert.match(p.querySelector(".flotte-fleet").textContent, /drone silent since/);
+  click(tile);
+  await settle();
+  assert.match(p.querySelector(".flotte-detail").textContent, /flotte-ui-task/);
+  // no mark without a task, or for one that is done
+  const { p: q } = page({ "POST /v1/modules/flotte/ops/overview": { body: overview(agent({ task: { subject: "x: y", status: "done" } })) } });
+  await settle(); await settle();
+  assert.equal(q.querySelector(".flotte-task"), null);
+});
+
+test("a part another module put on the session blocks typing, and the page names it", async () => {
+  const { p } = page({
+    "POST /v1/modules/flotte/ops/overview": { body: overview(agent({ canScreen: true, canWrite: false, writeBlockedBy: ["tasks:Task"] })) },
+    [`GET /v1/agents/${ACC}/pane`]: { body: { text: "x", ageSeconds: 1 } },
+  });
+  await settle(); await settle();
+  click(find(p, "data-agent", A1));
+  await settle(); await settle();
+  assert.equal(p.querySelector(".flotte-commands"), null, "no command lines");
+  assert.match(p.querySelector(".flotte-write-blocked").textContent, /tasks:Task/);
 });
 
 test("sessions shared outside the visible fleets come in a list of their own", async () => {
@@ -759,5 +790,32 @@ test("manage fleets: no command line with an id that is not one", async () => {
     assert.match(p.textContent, /flotte-ui-command-bad-id/, JSON.stringify(extra));
     for (const name of ["create", "code", "code-force", "enroll", "enroll-file"]) assert.equal(find(p, "data-command", name), null, `${name} for ${JSON.stringify(extra)}`);
     assert.doesNotMatch(p.textContent, /i3cm op|docker exec/);
+  }
+});
+
+test("manage fleets: a resting schedule and a tasks module that is too old are warned of", async () => {
+  const health = { schedules: [
+    { op: "syncTasks", id: "00000000-0000-4000-8000-0000000000g2", state: "resting", failures: 3 },
+    { op: "tick", id: "00000000-0000-4000-8000-0000000000g1", state: "active", failures: 0 },
+  ], tasksOutdated: true };
+  const { p } = fleetsPage({
+    "POST /v1/modules/flotte/ops/overview": { body: { ...overview(agent({})), canAdmin: true, health } },
+  });
+  await settle(); await settle();
+  assert.match(find(p, "data-health", "resting-syncTasks").getAttribute("class"), /flotte-warning/);
+  assert.equal(find(p, "data-health", "resting-tick"), null);
+  assert.ok(find(p, "data-health", "tasks-outdated"));
+  const { p: q } = fleetsPage({
+    "POST /v1/modules/flotte/ops/overview": { body: { ...overview(agent({})), canAdmin: true, health: null } },
+  });
+  await settle(); await settle();
+  assert.equal(find(q, "data-health", "tasks-outdated"), null);
+});
+
+test("the hint at the pane says where input stays", async () => {
+  const en = (await import("node:fs")).readFileSync("i3cm/i18n/en.ftl", "utf8");
+  assert.match(en, /^flotte-ui-input-warning = Do not type secrets: input is kept in object versions and the audit trail\.$/m);
+  for (const key of ["flotte-ui-current-job", "flotte-ui-task", "flotte-ui-schedule-resting", "flotte-ui-tasks-outdated", "flotte-ui-write-blocked", "flotte-ui-input-length", "flotte-ScreenJob-name"]) {
+    assert.match(en, new RegExp(`^${key} = `, "m"), key);
   }
 });

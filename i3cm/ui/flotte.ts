@@ -2,7 +2,8 @@
 // - "Fleets" (flotte/main, work): one tile per agent with its session's state, how long it has been
 //   in it, mail waiting, a drone that does not answer. The detail starts and stops the session;
 //   with a pane profile it shows the snapshot with its age, fetches a new one, shares the pane,
-//   and lists the last inputs with their outcome. The page never types into a pane: the kernel
+//   and shows the session's job under way or its last one (an input by its length, never its
+//   text). An open task of the module at the agent or the fleet shows as a mark with its subject. The page never types into a pane: the kernel
 //   takes input only with a token of the caller's own, so whoever may type gets the command lines
 //   to copy (`i3cm sendkeys`, `i3cm showpane`), with the account id and never a token. Sessions
 //   shared with the user outside the fleets they can see come in a list of their own. The
@@ -15,7 +16,8 @@
 //   fleet runs; the page itself holds no token and shows no raw HTTP call. A code pasted into the
 //   page is sealed in the browser for the fleet's key (WebCrypto) and delivered to the drone
 //   (`deliverCode`); the page shows the state of the enrolment and why an account cannot be used
-//   (assignment ended, switched off, sponsor changed, waker on another drone).
+//   (assignment ended, switched off, sponsor changed, waker on another drone). It warns when a
+//   schedule of the module rests after repeated failures, and when the tasks module is too old.
 // Everything goes through the module's operations and the kernel's snapshot route; the server
 // checks every call. Texts from the pane are shown as text, never as markup.
 import { I3cmElement, ApiError, el, objectHref } from "@i3cm/ui";
@@ -67,6 +69,36 @@ export interface AgentView {
   canShare?: boolean;
   canWrite?: boolean;
   canScreen?: boolean;
+  /** the types of parts on the session that keep the caller from typing */
+  writeBlockedBy?: string[] | null;
+  /** the session's job under way or its last one, for readers of the job */
+  job?: JobView | null;
+  /** the module's open task at the agent, for readers of tasks */
+  task?: TaskView | null;
+}
+
+/** The module's task at an agent or a fleet. */
+export interface TaskView {
+  subject: string | null;
+  status: string | null;
+}
+
+/** A job of a session: an input shows only by its length. */
+export interface JobView {
+  kind: string;
+  state: string;
+  seq: number;
+  requestedAt: string | null;
+  closedAt: string | null;
+  error: string | null;
+  inputLength: number | null;
+}
+
+/** The state of the module's schedules and of the tasks module, for fleet administrators. */
+export interface Health {
+  schedules: { op: string; id: string | null; state: string | null; failures: number | null }[];
+  /** true when the tasks module is too old; null when it cannot be told */
+  tasksOutdated: boolean | null;
 }
 
 export interface FleetView {
@@ -78,6 +110,8 @@ export interface FleetView {
   drone: string | null;
   sealKey: string;
   droneVersion: string;
+  droneSilentSince?: string | null;
+  task?: TaskView | null;
   agents: AgentView[];
 }
 
@@ -97,6 +131,8 @@ export interface Overview {
   /** sessions shared with the caller whose fleet it cannot see */
   shared?: AgentView[];
   canAdmin: boolean;
+  /** for fleet administrators; null for everyone else */
+  health?: Health | null;
   now: string;
 }
 
@@ -327,7 +363,7 @@ export function since(iso: string | null, now: string): string {
   return `${Math.round(s / 86400)} d`;
 }
 
-const READS = ["overview", "jobs"];
+const READS = ["overview"];
 /** How often the overview is read again, and how a new snapshot is waited for. */
 export const TICK_MS = 15_000;
 export const FOLLOW_MS = 2_000;
@@ -347,15 +383,6 @@ interface PaneView {
   ageSeconds: number | null;
   job?: string;
   reason?: string;
-}
-
-interface JobView {
-  id: string;
-  kind: string;
-  state: string;
-  error: string | null;
-  payload: string | null;
-  requestedAt: string;
 }
 
 /** A link to an object; text only for what is not an object id. */
@@ -459,6 +486,12 @@ abstract class FlottePage extends I3cmElement {
   protected state(prefix: string, value: string): string {
     return this.t(`flotte-${prefix}-state-${value}`);
   }
+
+  /** The mark "Task" with the subject of the module's open task, as text. */
+  protected taskMark(task: TaskView | null | undefined): HTMLElement[] {
+    if (!task || !task.subject || task.status === "done" || task.status === "cancelled") return [];
+    return [el("span", { class: "flotte-task", "data-task": "" }, el("strong", {}, this.t("flotte-ui-task")), " ", task.subject)];
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -466,9 +499,8 @@ abstract class FlottePage extends I3cmElement {
 
 export class FlotteMain extends FlottePage {
   private open: string | null = null;
-  /** per agent: the snapshot and the last inputs, kept across renders */
+  /** per agent: the snapshot, kept across renders */
   private screens = new Map<string, FlotteScreen>();
-  private jobLists = new Map<string, HTMLElement>();
 
   protected render(): void {
     const d = this.data;
@@ -483,6 +515,7 @@ export class FlotteMain extends FlottePage {
       body.append(
         el("section", { class: "flotte-fleet", "data-fleet": f.id },
           el("h3", {}, link(f.id, f.name), " · ", this.state("Fleet", f.state)),
+          ...this.taskMark(f.task),
           tiles),
       );
     }
@@ -513,6 +546,7 @@ export class FlotteMain extends FlottePage {
     if (f && (s?.droneSilent || f.state !== "running")) lines.push(el("span", { class: "flotte-silent" }, this.t("flotte-ui-drone"), ": ", this.state("Fleet", f.state)));
     if (a.state === "removing") lines.push(el("span", {}, this.state("Agent", a.state)));
     if (a.registered === false) lines.push(el("span", { class: "flotte-not-registered-mark" }, this.t("flotte-ui-not-registered-short")));
+    lines.push(...this.taskMark(a.task));
     return el("button", {
       type: "button", role: "listitem", class: `flotte-tile flotte-signal-${signal(st)}`, "data-agent": a.id,
       "aria-pressed": a.id === this.open ? "true" : "false",
@@ -524,10 +558,9 @@ export class FlotteMain extends FlottePage {
     }, ...lines);
   }
 
-  /** What an opened detail reads once: the snapshot and the last inputs. */
+  /** What an opened detail reads once: the snapshot. */
   private opened(a: AgentView): void {
     if (a.canScreen && a.account) void this.show(a);
-    if (a.canScreen && a.session) void this.jobs(a);
   }
 
   private screenOf(a: AgentView): FlotteScreen {
@@ -540,19 +573,21 @@ export class FlotteMain extends FlottePage {
     return screen;
   }
 
-  private jobsOf(a: AgentView): HTMLElement {
-    let box = this.jobLists.get(a.id);
-    if (!box) {
-      box = el("div", { class: "flotte-jobs" });
-      this.jobLists.set(a.id, box);
-    }
-    return box;
+  /** The session's job under way or its last one: kind, state, error; an input by its length. */
+  private currentJob(j: JobView | null | undefined): HTMLElement | string {
+    if (!j) return "";
+    return el("div", { class: "flotte-job", "data-job": String(j.seq) },
+      el("h4", {}, this.t("flotte-ui-current-job")),
+      el("p", {}, this.t(`flotte-Job-kind-${j.kind}`), " → ", this.t(`flotte-Job-state-${j.state}`),
+        j.error ? ` (${this.t(`flotte-Job-error-${j.error}`)})` : "",
+        j.kind === "keys" && j.inputLength != null ? ` · ${this.t("flotte-ui-input-length", { length: j.inputLength })}` : ""));
   }
 
   private detail(f: FleetView | null, a: AgentView): HTMLElement {
     const s = a.session;
     const box = el("section", { class: "flotte-detail", "data-detail": a.id },
-      el("h3", {}, link(a.id, a.name), f ? ` · ${f.name} · ${this.t("flotte-ui-slot")} ${a.slot} · ${a.profile}` : ""));
+      el("h3", {}, link(a.id, a.name), f ? ` · ${f.name} · ${this.t("flotte-ui-slot")} ${a.slot} · ${a.profile}` : ""),
+      ...this.taskMark(a.task));
     if (!s) return box;
     const st = s.state;
     if (a.canStart) {
@@ -574,12 +609,15 @@ export class FlotteMain extends FlottePage {
         box.append(el("p", { class: "flotte-not-registered" }, this.t("flotte-ui-not-registered")));
       }
       box.append(el("div", { class: "flotte-actions" },
-        el("button", { type: "button", "data-do": "show", onclick: () => { void this.show(a); void this.jobs(a); } }, this.t("flotte-ui-refresh"))),
+        el("button", { type: "button", "data-do": "show", onclick: () => { void this.show(a); void this.reload(); } }, this.t("flotte-ui-refresh"))),
         this.screenOf(a));
       if (a.canWrite) box.append(this.commandLines(a.account));
+      else if (a.writeBlockedBy && a.writeBlockedBy.length > 0) {
+        box.append(el("p", { class: "flotte-write-blocked" }, this.t("flotte-ui-write-blocked"), " ", a.writeBlockedBy.join(", ")));
+      }
     }
     if (a.canShare) box.append(this.share(a));
-    box.append(this.jobsOf(a));
+    box.append(this.currentJob(a.job));
     return box;
   }
 
@@ -639,29 +677,6 @@ export class FlotteMain extends FlottePage {
       el("label", {}, this.t("flotte-ui-share-account"), " ", to), mode,
       el("button", { type: "button", "data-do": "share", onclick: () => void this.act("sharePane", { agent: a.id, to: to.value.trim(), mode: mode.value }) }, this.t("flotte-ui-share")));
   }
-
-  /** Reads the session's last jobs and lists its inputs; the jobs, or null without the right. */
-  private async jobs(a: AgentView): Promise<JobView[] | null> {
-    const box = this.jobsOf(a);
-    try {
-      const v = await this.op<{ jobs: JobView[] }>("jobs", { session: a.session?.id, limit: 10 });
-      const keys = v.jobs.filter((j) => j.kind === "keys");
-      if (keys.length === 0) {
-        box.replaceChildren();
-        return v.jobs;
-      }
-      const list = el("ul", {});
-      for (const j of keys) {
-        list.append(el("li", { "data-job": j.id }, el("code", {}, visible(j.payload ?? "")), " → ",
-          this.t(`flotte-Job-state-${j.state}`), j.error ? ` (${this.t(`flotte-Job-error-${j.error}`)})` : ""));
-      }
-      box.replaceChildren(el("h4", {}, this.t("flotte-ui-last-inputs")), list);
-      return v.jobs;
-    } catch {
-      // without the right to read jobs the list stays empty
-      return null;
-    }
-  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -694,7 +709,23 @@ export class FlotteFleets extends FlottePage {
     const list = el("div", {});
     for (const f of d.fleets) list.append(this.fleet(f, d));
     if (d.fleets.length === 0) list.append(el("p", {}, this.t("flotte-ui-no-fleets")));
-    this.replaceChildren(this.note, create, list);
+    this.replaceChildren(this.note, ...this.health(d.health), create, list);
+  }
+
+  /** Warnings for a resting schedule (with the generator's id, which a tenant administrator
+   * resumes) and for a tasks module that is too old. */
+  private health(h: Health | null | undefined): HTMLElement[] {
+    if (!h) return [];
+    const out: HTMLElement[] = [];
+    for (const g of h.schedules ?? []) {
+      if (g.state !== "resting") continue;
+      out.push(el("p", { class: "flotte-warning", "data-health": `resting-${g.op}` },
+        this.t("flotte-ui-schedule-resting", { op: g.op, id: g.id ?? "" })));
+    }
+    if (h.tasksOutdated === true) {
+      out.push(el("p", { class: "flotte-warning", "data-health": "tasks-outdated" }, this.t("flotte-ui-tasks-outdated")));
+    }
+    return out;
   }
 
   private fleet(f: FleetView, d: Overview): HTMLElement {
@@ -705,6 +736,7 @@ export class FlotteFleets extends FlottePage {
     const retired = f.state === "retired";
     const box = el("section", { class: "flotte-fleet", "data-fleet": f.id },
       el("h3", {}, link(f.id, f.name), " · ", this.state("Fleet", f.state)),
+      ...this.taskMark(f.task),
       el("p", {}, `${this.t("flotte-ui-slots")}: ${f.maxAgents} · ${this.t("flotte-ui-drone")}: `,
         f.drone ? link(f.drone, f.drone) : "–",
         f.droneVersion ? ` · ${this.t("flotte-ui-drone-version")} ${f.droneVersion}` : "",
@@ -722,6 +754,7 @@ export class FlotteFleets extends FlottePage {
     for (const a of f.agents) {
       const acct = this.field(this.t("flotte-ui-agent-account"));
       agents.append(el("li", { "data-agent": a.id }, link(a.id, a.name), ` · ${this.t("flotte-ui-slot")} ${a.slot} · ${a.profile} · ${this.state("Agent", a.state)} `,
+        ...this.taskMark(a.task),
         a.account ? link(a.account, a.account) : el("span", {}, acct,
           el("button", { type: "button", "data-do": "link", onclick: () => void this.act<LinkAnswer>("linkAccount", { agent: a.id, account: acct.value.trim() }, (r) => this.linked(r)) }, this.t("flotte-ui-link-account"))),
         a.state === "active" ? el("button", { type: "button", "data-do": "remove", onclick: () => { if (confirm(this.removeQuestion(a))) void this.act<RemoveAnswer>("removeAgent", { agent: a.id }, (r) => this.removed(r)); } }, this.t("flotte-ui-remove")) : "",
