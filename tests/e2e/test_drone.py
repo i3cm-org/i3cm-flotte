@@ -886,10 +886,11 @@ class HeldPaneHostTests(World):
         self.assertIn('"status": 409', [line for line in self.output(self.panehost).splitlines()
                                         if "redeem-code" in line and '"status"' in line][-1])
         self.assertEqual(self.files_with(code), [])
+        # the removal deleted the account and ended its code; the kernel names a used code
+        # before an ended one, so `invitation.revoked` says it was never redeemed
         status, v = self.http.call("POST", "/v1/invitations/redeem", {"secret": code},
                                    headers={"X-I3cm-Request": "1"})
-        self.assertEqual(status, 200, f"the code was used: {v}")
-        self.assertEqual(self.files_with(v["token"]), [])
+        self.assertEqual((status, v.get("error_id")), (401, "invitation.revoked"), f"the code was used: {v}")
 
 
 class HoldingProxy:
