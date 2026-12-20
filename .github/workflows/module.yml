@@ -27,10 +27,8 @@ permissions:
 
 jobs:
   ci:
-    # pinned to a commit of i3cm-org/.github. Not the release job's commit: this one adds
-    # `kernel-check` (the package loaded with the kernel's own start checks, in the kernel image),
-    # which the release job's commit does not know yet; the release job moves when it is merged.
-    uses: i3cm-org/.github/.github/workflows/push.yml@5271f38780d68a9811b2bbc6c9718c58254240c0
+    # pinned to a commit of i3cm-org/.github, like the release job below
+    uses: i3cm-org/.github/.github/workflows/push.yml@b0868fb7cfd1a143b971e751e7f50104a619c8ca
     with:
       kind: module
       public: true                       # public repository: never the self-hosted runners
@@ -39,9 +37,9 @@ jobs:
       typecat: true
       # v0.12.7, the minimum kernel
       kernel-ref: 4e234f9bddc0d2b6b7975790cfbe872b178411ca
-      # the package with the kernel's own start checks, in the image of kernel v0.12.8
-      kernel-check: true
-      kernel-check-versions: "0.12.8"
+      # The package with the kernel's own start checks (kernel-check, in the kernel image v0.12.8)
+      # needs a newer shared workflow and a kernel image that can be pulled without credentials;
+      # it joins once both are there. Until then: typecat against v0.12.8 below.
       test-command: cargo test --locked -p flotte-logic
       clippy-args: -p flotte-logic --all-targets -- -D warnings
 
