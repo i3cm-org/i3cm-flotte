@@ -276,6 +276,11 @@ pub struct World {
     pub drawn: u64,
     /// tests: `revoke-tokens` fails as a kernel that is not reachable would
     pub fail_revoke: bool,
+    /// tests: the kernel refuses the next assignment to an account of another module with this
+    /// `reason` of `grant.agent_reserved`, whatever the conditions
+    pub refuse_grant: Option<String>,
+    /// tests: the carrier does not see the reference `sponsor` of an agent account
+    pub hide_sponsor: bool,
     /// objects written in the open order
     touched: BTreeSet<String>,
     /// filter membership of touched objects when the order first touched them
@@ -593,6 +598,14 @@ impl World {
                     .push(json!(other));
             }
         }
+        // the sponsor of an agent account, a reference in the kernel (an attribute here)
+        if let Some(sp) = o.attrs.get("sponsor").and_then(Value::as_str)
+            && o.types[0] == "base:AgentAccount"
+            && !(self.hide_sponsor && account == self.carrier)
+            && (self.reads(account, sp) || sp == account)
+        {
+            references.insert("sponsor".into(), json!([sp]));
+        }
         Some(json!({
             "id": id,
             "_version": o.version,
@@ -788,14 +801,15 @@ impl World {
                             json!({ "reference": reference }),
                         ));
                     }
-                    // the kernel refuses a profile to an account another module made
+                    // an account another module made gets a profile of this module only under the
+                    // kernel's conditions for it
                     if reference == "base:Assignment.holder"
                         && self
                             .attr(&to, "origin")
                             .as_str()
-                            .is_some_and(|o| o != crate::ORIGIN)
+                            .is_some_and(|o| o.starts_with("module:") && o != crate::ORIGIN)
                     {
-                        return Err(err("grant.reserved", 404));
+                        self.check_foreign_grant(account, &from, &to)?;
                     }
                     // a reference to one object (all of the module's) takes one link
                     if !self.targets(&from, forward(&reference)).is_empty()
@@ -1001,6 +1015,63 @@ impl World {
             me: self.carrier.clone(),
         };
         crate::ops::guard(&caller, &sys, &params).map(|_| ())
+    }
+
+    /// An assignment (`from`) of the module's profile to `target`, an agent account another module
+    /// made, in an order of `account` (kernel decision 0045): only the module's carrier, of a
+    /// profile that passes on no rights, in the module's own rooms, in an operation the account's
+    /// sponsor started with a request of their own (a token not made in a browser session).
+    /// Otherwise `grant.agent_reserved` (404) with the failed condition as `reason`.
+    fn check_foreign_grant(
+        &mut self,
+        account: &str,
+        from: &str,
+        target: &str,
+    ) -> Result<(), String> {
+        let refused = |reason: &str| {
+            error(
+                "grant.agent_reserved",
+                404,
+                "an agent account of a module never holds this assignment or membership",
+                "",
+                json!({ "holder": target, "reason": reason }),
+            )
+        };
+        if let Some(r) = self.refuse_grant.take() {
+            return Err(refused(&r));
+        }
+        let profile = self
+            .attr(from, "profile")
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        if account != self.carrier || !profile.starts_with("flotte:") {
+            return Err(refused("notSponsor"));
+        }
+        if profile_rights(&profile)
+            .iter()
+            .any(|(arts, _)| arts.contains(&"grant"))
+        {
+            return Err(refused("profileGrants"));
+        }
+        let room = self.objs[from].rooms.first().cloned().unwrap_or_default();
+        if !self.in_module_tree(&room) {
+            return Err(refused("foreignRoom"));
+        }
+        let sponsor = self.attr(target, "sponsor");
+        let asked = match &self.request {
+            Some((who, browser)) => {
+                !browser
+                    && sponsor.as_str() == Some(who.as_str())
+                    && self.is(who, "base:PersonAccount")
+                    && !self.deactivated(who)
+            }
+            None => false,
+        };
+        if !asked {
+            return Err(refused("notSponsorRequest"));
+        }
+        Ok(())
     }
 
     /// The person who asks, as the agent account functions need it.
@@ -1481,6 +1552,36 @@ impl Kernel {
     }
     pub fn drone_account(&self, login: &str) -> String {
         self.account("base:DroneAccount", login)
+    }
+
+    /// An agent account another module made (`origin` `module:<module>`) for `sponsor`, in the
+    /// root room (that module's rooms are not modelled).
+    pub fn module_agent_account(&self, login: &str, module: &str, sponsor: &str) -> String {
+        let mut w = self.w.borrow_mut();
+        let root = w.root.clone();
+        w.add(
+            "base:AgentAccount",
+            json!({ "login": login, "origin": format!("module:{module}"), "sponsor": sponsor, "deactivated": false }),
+            &[&root],
+        )
+    }
+
+    /// A tenant administrator changes the sponsor of an agent account (`set-sponsor`); its
+    /// assignments stay.
+    pub fn set_sponsor(&self, account: &str, sponsor: &str) {
+        let mut w = self.w.borrow_mut();
+        if let Some(o) = w.objs.get_mut(account) {
+            o.attrs.insert("sponsor".into(), json!(sponsor));
+        }
+    }
+
+    /// A tenant administrator switches an account on again.
+    pub fn switch_on(&self, account: &str) {
+        let mut w = self.w.borrow_mut();
+        if let Some(o) = w.objs.get_mut(account) {
+            o.attrs.insert("deactivated".into(), json!(false));
+            o.attrs.remove("deactivatedBy");
+        }
     }
 
     /// Assigns a profile at a room, as a tenant administrator would (`root`, `flotte` or an id).

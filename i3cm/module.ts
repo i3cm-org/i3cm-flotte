@@ -3,7 +3,7 @@ import type { ProfileDef, OperationDef, HookDef, CarrierDef, FilterDef, Schedule
 /** The flotte module: fleets of agent sessions on tmux panes. A pane is read and typed into only
  * through the kernel (`showpane`, `sendkeys`), with the kernel's rights and audit; the fleet's
  * drone types only what it read as a job from the kernel and claimed there. */
-export const module = { name: "flotte", requires: ["base"], version: "0.4.1" };
+export const module = { name: "flotte", requires: ["base"], version: "0.4.2" };
 
 /** The module's own room. Below it the carrier creates one room per fleet, and below that one
  * room per agent. `Fleet` and `Agent` lie in the fleet's room; `Session`, `Screen` and `Job` in
@@ -105,8 +105,13 @@ export const operations: Op[] = [
   /** A redemption code for the agent's account, for its sponsor: ends the account's tokens and
    * open code first (`revoke-tokens`), then issues the code (`issue-redeem-code`). */
   { name: "issueCode", impersonates: ["system"], directOnly: true, humanOnly: true, secretResult: true },
-  /** Makes an account the module did not make the agent's account. */
+  /** Makes an account the module did not make the agent's account: one a tenant administrator
+   * made, or one another module made, then only at the request of its sponsor with a token of
+   * their own (the kernel checks it when the module assigns `flotte:agent`). */
   { name: "linkAccount", impersonates: ["system"], directOnly: true, humanOnly: true },
+  /** Delivers a redemption code sealed in the browser for the fleet's drone (job `enroll`), or
+   * delivers a waiting one again. Calls no account function of the kernel. */
+  { name: "deliverCode", impersonates: ["system"], directOnly: true, humanOnly: true },
   /** Removes an agent; deletes an account the module made for it. */
   { name: "removeAgent", impersonates: ["system"], directOnly: true, humanOnly: true },
   { name: "startSession", impersonates: ["system"], directOnly: true },

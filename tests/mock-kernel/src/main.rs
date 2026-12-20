@@ -359,6 +359,39 @@ fn control(s: &mut State, req: &Request, p: &[&str]) -> Response {
             s.k.switch_off(&str_of("account"));
             ok(json!({}))
         }
+        ("POST", "switch-on") => {
+            s.k.switch_on(&str_of("account"));
+            ok(json!({}))
+        }
+        // an agent account another module made, for a sponsor (`origin` `module:<module>`)
+        ("POST", "module-agent") => {
+            let login = str_of("login");
+            let module = match str_of("module") {
+                m if m.is_empty() => "otheragents".to_string(),
+                m => m,
+            };
+            let id =
+                s.k.module_agent_account(&login, &module, &str_of("sponsor"));
+            let token = format!("mock-{login}-{id}");
+            s.tokens.insert(token.clone(), id.clone());
+            ok(json!({ "id": id, "token": token }))
+        }
+        // a tenant administrator changes the sponsor of an agent account
+        ("POST", "set-sponsor") => {
+            s.k.set_sponsor(&str_of("account"), &str_of("sponsor"));
+            ok(json!({}))
+        }
+        // the kernel refuses the next assignment to an account of another module with `reason`
+        ("POST", "refuse-grant") => {
+            s.k.w.borrow_mut().refuse_grant = Some(str_of("reason"));
+            ok(json!({ "reason": str_of("reason") }))
+        }
+        // the module's carrier does not see the sponsor of agent accounts
+        ("POST", "hide-sponsor") => {
+            let on = b.get("on").and_then(Value::as_bool).unwrap_or(true);
+            s.k.w.borrow_mut().hide_sponsor = on;
+            ok(json!({ "on": on }))
+        }
         ("POST", "unassign") => {
             s.k.unassign(&str_of("assignment"));
             ok(json!({}))

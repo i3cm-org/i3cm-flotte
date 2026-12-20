@@ -3205,16 +3205,33 @@ fn one_place_deletes_an_account() {
         (
             "ops.rs",
             "link_account",
-            "old_asg",
-            "the earlier account's assignment",
+            "x",
+            "every other assignment of the agent's profile at its room (new binding)",
+        ),
+        (
+            "ops.rs",
+            "link_account",
+            "x",
+            "every other assignment of the agent's profile at its room (taken over)",
         ),
         (
             "ops.rs",
             "link_account",
             "asg",
-            "the new assignment, taken back",
+            "the new assignment, taken back (taken over)",
         ),
-        ("ops.rs", "remove_agent", "asg", "the account's assignment"),
+        (
+            "ops.rs",
+            "link_account",
+            "asg",
+            "the new assignment, taken back (new binding)",
+        ),
+        (
+            "ops.rs",
+            "remove_agent",
+            "a",
+            "every assignment of the agent's profile at its room",
+        ),
         ("ops.rs", "tick", "id", "a job that is due for deletion"),
         ("ops.rs", "tick", "j", "a job of a wiped session"),
         ("ops.rs", "tick", "s", "the screen of a wiped session"),
@@ -3550,4 +3567,783 @@ fn the_sponsor_sees_the_state_of_the_account() {
     let fb = t.k.person("other-admin");
     t.k.assign("flotte:fleetAdmin", &fb, "flotte");
     assert!(overview_entry(&t, &fb, &agent)["accountInfo"].is_null());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Accounts of another module, delivered codes, enrolment
+
+/// A tenant with the fleet of [`T`], a second fleet administrator who reads accounts but is
+/// sponsor of nothing, and an agent `ext` without account; `acc` is an agent account another
+/// module made for the first administrator.
+struct F {
+    t: T,
+    admin2: String,
+    agent: String,
+    session: String,
+    acc: String,
+}
+
+const MEMBER: &str = "0aaaaaaa-0000-4000-8000-00000000000a";
+const MEMBER2: &str = "0bbbbbbb-0000-4000-8000-00000000000b";
+const A2A_AGENT: &str = "0ccccccc-0000-4000-8000-00000000000c";
+const SEALED: &str = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=";
+
+impl F {
+    fn new() -> F {
+        let t = T::new();
+        let admin2 = t.k.person("admin2");
+        t.k.assign("flotte:fleetAdmin", &admin2, "flotte");
+        t.k.assign("test:accountReader", &admin2, "root");
+        let r = ok(t.k.call(
+            &t.admin,
+            "addAgent",
+            json!({ "fleet": t.fleet, "name": "ext", "profile": "shell" }),
+            Via::Request,
+        ));
+        let (agent, session) = (s(&r, "agent"), s(&r, "session"));
+        let acc = t.k.module_agent_account("ext", "otheragents", &t.admin);
+        F {
+            t,
+            admin2,
+            agent,
+            session,
+            acc,
+        }
+    }
+
+    fn room(&self) -> String {
+        self.t.k.w.borrow().objs[&self.session].rooms[0].clone()
+    }
+
+    fn link(&self, who: &str, extra: Value) -> Result<Value, String> {
+        let mut p = json!({ "agent": self.agent, "account": self.acc });
+        if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) {
+            o.extend(e.clone());
+        }
+        self.t.k.call(who, "linkAccount", p, Via::Request)
+    }
+
+    fn attr(&self, a: &str) -> Value {
+        self.t.k.w.borrow().attr(&self.agent, a)
+    }
+
+    fn agent_assignments(&self) -> Vec<String> {
+        let w = self.t.k.w.borrow();
+        let room = self.room();
+        w.of_type("base:Assignment")
+            .into_iter()
+            .filter(|a| w.attr(a, "profile") == json!("flotte:agent") && w.objs[a].rooms[0] == room)
+            .collect()
+    }
+
+    /// The drone registers again with a key for sealed codes.
+    fn with_seal_key(&self) {
+        ok(self.t.k.call(
+            &self.t.drone,
+            "registerDrone",
+            json!({ "fleet": self.t.fleet, "profiles": ["shell", "demo-agent"], "sealKey": "QkFTRTY0S0VZ" }),
+            Via::Request,
+        ));
+    }
+
+    fn deliver(&self, sealed: Option<&str>) -> Result<Value, String> {
+        let mut p = json!({ "agent": self.agent });
+        if let Some(x) = sealed {
+            p["sealed"] = json!(x);
+        }
+        self.t.k.call(&self.t.admin, "deliverCode", p, Via::Request)
+    }
+
+    fn claim(&self, job: &str) -> Value {
+        ok(self.t.k.call(
+            &self.t.drone,
+            "claimJob",
+            json!({ "job": job }),
+            Via::Request,
+        ))
+    }
+
+    fn report(&self, job: &str, outcome: Value) -> Result<Value, String> {
+        let mut p = json!({ "job": job });
+        if let (Some(o), Some(e)) = (p.as_object_mut(), outcome.as_object()) {
+            o.extend(e.clone());
+        }
+        self.t.k.call(&self.t.drone, "reportJob", p, Via::Request)
+    }
+}
+
+fn reason(e: &str) -> (String, Value, Value) {
+    let v: Value = serde_json::from_str(e).unwrap();
+    (
+        v["error_id"].as_str().unwrap_or_default().to_string(),
+        v["params"]["reason"].clone(),
+        v["params"]["kernelError"].clone(),
+    )
+}
+
+fn err_of(r: Result<Value, String>) -> String {
+    match r {
+        Ok(v) => panic!("expected an error, got {v}"),
+        Err(e) => e,
+    }
+}
+
+#[test]
+fn the_sponsor_links_an_account_of_another_module() {
+    let f = F::new();
+    let r = ok(f.link(
+        &f.t.admin,
+        json!({ "a2aAgent": A2A_AGENT, "a2aMember": MEMBER, "waker": f.t.drone }),
+    ));
+    assert_eq!(r["accountOrigin"], json!("module:otheragents"));
+    let asg = s(&r, "assignment");
+    let w = f.t.k.w.borrow();
+    assert!(w.holds_at(&f.acc, "flotte:agent", &f.room()));
+    assert_eq!(w.attr(&asg, "profile"), json!("flotte:agent"));
+    drop(w);
+    assert_eq!(f.attr("accountOrigin"), json!("module:otheragents"));
+    assert_eq!(f.attr("linkedBy"), json!(f.t.admin));
+    assert_eq!(f.attr("a2aAgent"), json!(A2A_AGENT));
+    assert_eq!(f.attr("a2aMember"), json!(MEMBER));
+    assert_eq!(f.attr("wakerDrone"), json!(f.t.drone));
+    assert_eq!(f.attr("enroll"), json!("none"));
+    assert_eq!(f.attr("accountActive"), json!(true));
+}
+
+#[test]
+fn the_kernels_reason_reaches_the_caller_and_nothing_changes() {
+    let f = F::new();
+    let v = f.t.version(&f.agent);
+    // from a browser session
+    let e = err_of(f.t.k.call_as(
+        &f.t.admin,
+        "linkAccount",
+        json!({ "agent": f.agent, "account": f.acc }),
+        Via::Request,
+        true,
+    ));
+    assert_eq!(
+        reason(&e),
+        (
+            "flotte.bad_account".into(),
+            json!("notSponsorRequest"),
+            json!("grant.agent_reserved")
+        )
+    );
+    // a fleet administrator who is not the sponsor
+    let e = err_of(f.link(&f.admin2, json!({})));
+    assert_eq!(reason(&e).1, json!("notSponsorRequest"));
+    for why in [
+        "notSponsor",
+        "profileGrants",
+        "foreignRoom",
+        "admin",
+        "guardian",
+        "reserved",
+        "somethingNew",
+    ] {
+        f.t.k.w.borrow_mut().refuse_grant = Some(why.into());
+        let e = err_of(f.link(&f.t.admin, json!({})));
+        assert_eq!(
+            reason(&e),
+            (
+                "flotte.bad_account".into(),
+                json!(why),
+                json!("grant.agent_reserved")
+            ),
+            "{why}"
+        );
+    }
+    f.t.k.w.borrow_mut().refuse_grant = None;
+    assert_eq!(f.t.version(&f.agent), v, "no new version");
+    assert!(f.agent_assignments().is_empty());
+    assert!(f.t.k.w.borrow().targets(&f.agent, "account").is_empty());
+    // an account the caller cannot read: the module's own reason, no kernel error
+    let unread =
+        f.t.k
+            .module_agent_account("hidden", "otheragents", &f.t.admin);
+    let op = f.t.op.clone();
+    f.t.k.assign("flotte:fleetAdmin", &op, "flotte");
+    let e = err_of(f.t.k.call(
+        &op,
+        "linkAccount",
+        json!({ "agent": f.agent, "account": unread }),
+        Via::Request,
+    ));
+    assert_eq!(
+        reason(&e),
+        ("flotte.bad_account".into(), json!("account"), Value::Null)
+    );
+}
+
+#[test]
+fn linking_again_and_after_the_assignment_ended() {
+    let f = F::new();
+    ok(f.link(&f.t.admin, json!({ "a2aMember": MEMBER })));
+    let v = f.t.version(&f.agent);
+    let r = ok(f.link(&f.t.admin, json!({ "a2aMember": MEMBER })));
+    assert_eq!(r["unchanged"], json!(true));
+    let r = ok(f.link(&f.t.admin, json!({})));
+    assert_eq!(r["unchanged"], json!(true));
+    // anyone else asks the kernel to assign anew, which refuses whoever is not the sponsor
+    let e = err_of(f.link(&f.admin2, json!({ "a2aMember": MEMBER })));
+    assert_eq!(reason(&e).1, json!("notSponsorRequest"));
+    assert_eq!(f.t.version(&f.agent), v);
+    assert_eq!(f.agent_assignments().len(), 1);
+    // the linker changes an id
+    let r = ok(f.link(&f.t.admin, json!({ "a2aMember": MEMBER2 })));
+    assert!(r.get("unchanged").is_none());
+    assert_eq!(f.attr("a2aMember"), json!(MEMBER2));
+    // the assignment ended outside the module: a new one, the same binding
+    let asg = f.agent_assignments()[0].clone();
+    f.t.k.unassign(&asg);
+    let r = ok(f.link(&f.t.admin, json!({})));
+    assert!(r.get("unchanged").is_none());
+    assert_ne!(s(&r, "assignment"), asg);
+    assert_eq!(f.agent_assignments().len(), 1);
+    assert_eq!(f.attr("a2aMember"), json!(MEMBER2), "an id not named stays");
+    // the agent lost the id of its assignment, which still stands: afterwards exactly one
+    f.t.k
+        .w
+        .borrow_mut()
+        .objs
+        .get_mut(&f.agent)
+        .unwrap()
+        .attrs
+        .remove("accountAssignment");
+    let before = f.agent_assignments();
+    let r = ok(f.link(&f.t.admin, json!({})));
+    assert!(r.get("unchanged").is_none(), "the id is written again");
+    assert_eq!(f.agent_assignments(), before, "the kernel's state decides");
+    assert_eq!(f.attr("accountAssignment"), json!(before[0]));
+    // an assignment made outside the module for the same account counts as the binding's
+    let extra = f.t.k.assign("flotte:agent", &f.acc, &f.room());
+    f.t.k.unassign(&before[0]);
+    ok(f.link(&f.t.admin, json!({})));
+    assert_eq!(f.agent_assignments(), vec![extra.clone()]);
+    assert_eq!(f.attr("accountAssignment"), json!(extra));
+    // one for another account at the room ends when the account is bound anew
+    let stray = f.t.k.agent_account("stray");
+    let stray_asg = f.t.k.assign("flotte:agent", &stray, &f.room());
+    f.t.k.unassign(&extra);
+    ok(f.link(&f.t.admin, json!({})));
+    let now = f.agent_assignments();
+    assert_eq!(now.len(), 1);
+    assert!(!now.contains(&stray_asg));
+    assert_eq!(f.attr("accountAssignment"), json!(now[0]));
+}
+
+#[test]
+fn ids_must_look_like_ids() {
+    let f = F::new();
+    let v = f.t.version(&f.agent);
+    for (k, bad) in [
+        ("a2aAgent", json!("agent-1")),
+        ("a2aMember", json!("x")),
+        ("waker", json!(42)),
+    ] {
+        let e = err_of(f.link(&f.t.admin, json!({ k: bad })));
+        let v2: Value = serde_json::from_str(&e).unwrap();
+        assert_eq!(v2["error_id"], json!("flotte.bad_parameters"));
+        assert_eq!(v2["status"], json!(422));
+    }
+    assert_eq!(f.t.version(&f.agent), v);
+    assert!(f.agent_assignments().is_empty());
+}
+
+#[test]
+fn the_schedule_shows_what_changed_outside() {
+    let f = F::new();
+    ok(f.link(&f.t.admin, json!({})));
+    ok(f.t.k.schedule());
+    let v = f.t.version(&f.agent);
+    ok(f.t.k.schedule());
+    assert_eq!(f.t.version(&f.agent), v, "no change, no version");
+    let asg = f.agent_assignments()[0].clone();
+    f.t.k.unassign(&asg);
+    ok(f.t.k.schedule());
+    assert_eq!(f.attr("accountAssignment"), Value::Null);
+    let e = overview_entry(&f.t, &f.t.admin, &f.agent);
+    assert_eq!(e["assigned"], json!(false));
+    f.t.k.switch_off(&f.acc);
+    ok(f.t.k.schedule());
+    assert_eq!(f.attr("accountActive"), json!(false));
+    f.t.k.switch_on(&f.acc);
+    ok(f.t.k.schedule());
+    assert_eq!(f.attr("accountActive"), json!(true));
+    // the existing agent of S1 gets its origin once
+    assert_eq!(
+        f.t.k.w.borrow().attr(&f.t.agent, "accountOrigin"),
+        json!("tenant")
+    );
+}
+
+#[test]
+fn removing_an_agent_with_an_account_of_another_module() {
+    let f = F::new();
+    ok(f.link(&f.t.admin, json!({ "a2aAgent": A2A_AGENT })));
+    let audit = f.t.k.w.borrow().audit.len();
+    let r = ok(f.t.k.call(
+        &f.admin2,
+        "removeAgent",
+        json!({ "agent": f.agent }),
+        Via::Request,
+    ));
+    assert_eq!(
+        r["foreignAccount"],
+        json!({ "account": f.acc, "origin": "module:otheragents", "a2aAgent": A2A_AGENT })
+    );
+    assert!(f.agent_assignments().is_empty());
+    let w = f.t.k.w.borrow();
+    assert!(w.objs.contains_key(&f.acc), "the account stays");
+    assert!(!w.deactivated(&f.acc));
+    assert_eq!(w.audit.len(), audit, "no token ended, nothing deleted");
+    assert!(w.targets(&f.agent, "account").is_empty());
+    drop(w);
+    // an agent without account
+    let r = ok(f.t.k.call(
+        &f.t.admin,
+        "addAgent",
+        json!({ "fleet": f.t.fleet, "name": "bare", "profile": "shell" }),
+        Via::Request,
+    ));
+    let r = ok(f.t.k.call(
+        &f.t.admin,
+        "removeAgent",
+        json!({ "agent": s(&r, "agent") }),
+        Via::Request,
+    ));
+    assert_eq!(r["foreignAccount"], Value::Null);
+}
+
+#[test]
+fn an_account_of_another_module_starts_no_session() {
+    let f = F::new();
+    ok(f.link(&f.t.admin, json!({})));
+    f.t.k.assign("flotte:operator", &f.acc, &f.t.fleet_room);
+    f.t.start(&f.t.op, REF1);
+    let before = f.t.k.w.borrow().attr(&f.t.session, "holders");
+    let e = err_of(f.t.k.call(
+        &f.acc,
+        "startSession",
+        json!({ "agent": f.t.agent }),
+        Via::Request,
+    ));
+    assert_eq!(
+        reason(&e),
+        (
+            "flotte.bad_starter".into(),
+            json!("moduleAgent"),
+            Value::Null
+        )
+    );
+    assert_eq!(f.t.k.w.borrow().attr(&f.t.session, "holders"), before);
+    assert!(
+        !f.t.k
+            .w
+            .borrow()
+            .holds_at(&f.acc, "flotte:paneOwner", &f.t.agent_room())
+    );
+}
+
+#[test]
+fn deliver_code_checks() {
+    let f = F::new();
+    // no account
+    assert_eq!(eid(f.deliver(Some(SEALED))), "flotte.no_account");
+    ok(f.link(&f.t.admin, json!({})));
+    // no key for sealed codes yet
+    assert_eq!(eid(f.deliver(Some(SEALED))), "flotte.fleet_not_running");
+    f.with_seal_key();
+    for bad in ["A".repeat(513), "not base64!".into(), "QUJD".repeat(129)] {
+        assert_eq!(eid(f.deliver(Some(&bad))), "flotte.bad_parameters", "{bad}");
+    }
+    assert_eq!(eid(f.deliver(None)), "flotte.no_code");
+    let r = ok(f.deliver(Some(SEALED)));
+    let job = s(&r, "job");
+    assert_eq!(f.attr("sealedCode"), json!(SEALED));
+    assert_eq!(f.attr("enroll"), json!("delivered"));
+    assert_eq!(f.t.job_attr(&job, "kind"), json!("enroll"));
+    assert_eq!(eid(f.deliver(Some(SEALED))), "flotte.enroll_pending");
+    // a running session
+    let (_, _, _) = (0, 0, 0);
+    ok(f.t.k.call(
+        &f.t.admin,
+        "removeAgent",
+        json!({ "agent": f.t.agent }),
+        Via::Request,
+    ));
+    let t2 = &f.t;
+    let r = ok(t2.k.call(
+        &t2.admin,
+        "addAgent",
+        json!({ "fleet": t2.fleet, "name": "runner", "profile": "shell" }),
+        Via::Request,
+    ));
+    let runner = s(&r, "agent");
+    let acc2 =
+        t2.k.module_agent_account("runner", "otheragents", &t2.admin);
+    ok(t2.k.call(
+        &t2.admin,
+        "linkAccount",
+        json!({ "agent": runner, "account": acc2 }),
+        Via::Request,
+    ));
+    ok(t2.k.call(
+        &t2.admin,
+        "startSession",
+        json!({ "agent": runner }),
+        Via::Request,
+    ));
+    assert_eq!(
+        eid(t2.k.call(
+            &t2.admin,
+            "deliverCode",
+            json!({ "agent": runner, "sealed": SEALED }),
+            Via::Request
+        )),
+        "flotte.session_busy"
+    );
+    // only the sealed text anywhere
+    let w = f.t.k.w.borrow();
+    let all = format!("{:?}{:?}", w.history, w.audit);
+    assert!(all.contains(SEALED));
+}
+
+#[test]
+fn enrolment_outcomes() {
+    // (outcome, error, joined) → (enroll, enrollError, code stays)
+    let rows: &[(Value, (&str, Value, bool))] = &[
+        (
+            json!({ "outcome": "done", "joined": true }),
+            ("enrolled", Value::Null, false),
+        ),
+        (
+            json!({ "outcome": "done" }),
+            ("enrolled", Value::Null, false),
+        ),
+        (
+            json!({ "outcome": "done", "joined": false }),
+            ("enrolled", json!("not_joined"), false),
+        ),
+        (
+            json!({ "outcome": "failed", "error": "stale_key" }),
+            ("failed", json!("stale_key"), false),
+        ),
+        (
+            json!({ "outcome": "failed", "error": "code_expired" }),
+            ("failed", json!("code_expired"), false),
+        ),
+        (
+            json!({ "outcome": "failed", "error": "host_down" }),
+            ("failed", json!("host_down"), true),
+        ),
+        (
+            json!({ "outcome": "failed", "error": "wrong_account" }),
+            ("failed", json!("wrong_account"), false),
+        ),
+        (
+            json!({ "outcome": "failed", "error": "not_writable" }),
+            ("failed", json!("not_writable"), true),
+        ),
+        (
+            json!({ "outcome": "failed", "error": "token_lost" }),
+            ("failed", json!("token_lost"), false),
+        ),
+        (
+            json!({ "outcome": "failed", "error": "rate_limited" }),
+            ("failed", json!("rate_limited"), true),
+        ),
+        (
+            json!({ "outcome": "failed", "error": "rejected" }),
+            ("failed", json!("rejected"), true),
+        ),
+    ];
+    for (outcome, (enroll, err, stays)) in rows {
+        let f = F::new();
+        ok(f.link(&f.t.admin, json!({})));
+        f.with_seal_key();
+        let job = s(&ok(f.deliver(Some(SEALED))), "job");
+        let c = f.claim(&job);
+        assert_eq!(c["sealed"], json!(SEALED));
+        assert_eq!(c["via"], json!("kernel"));
+        assert_eq!(c["account"], json!(f.acc));
+        ok(f.report(&job, outcome.clone()));
+        assert_eq!(f.attr("enroll"), json!(enroll), "{outcome}");
+        assert_eq!(f.attr("enrollError"), *err, "{outcome}");
+        assert_eq!(!f.attr("sealedCode").is_null(), *stays, "{outcome}");
+        if *stays {
+            // delivered again without a new code
+            let job2 = s(&ok(f.deliver(None)), "job");
+            assert_eq!(f.claim(&job2)["sealed"], json!(SEALED));
+        }
+    }
+    // an error of another kind of job is no outcome of an enrolment
+    let f = F::new();
+    ok(f.link(&f.t.admin, json!({})));
+    f.with_seal_key();
+    let job = s(&ok(f.deliver(Some(SEALED))), "job");
+    f.claim(&job);
+    assert_eq!(
+        eid(f.report(
+            &job,
+            json!({ "outcome": "failed", "error": "pane_changed" })
+        )),
+        "flotte.bad_report"
+    );
+    // a sealed code older than its code goes
+    ok(f.report(&job, json!({ "outcome": "failed", "error": "host_down" })));
+    f.t.k.advance(crate::rules::SEALED_TTL_MS + 60_000);
+    ok(f.t.k.schedule());
+    assert_eq!(f.attr("sealedCode"), Value::Null);
+    assert_eq!(eid(f.deliver(None)), "flotte.no_code");
+    let job = s(&ok(f.deliver(Some(SEALED))), "job");
+    let _ = job;
+    f.t.k.advance(crate::rules::SEALED_TTL_MS + 60_000);
+    ok(f.t.k.schedule());
+    assert_eq!(f.attr("enroll"), json!("failed"));
+}
+
+#[test]
+fn the_way_to_redeem_follows_the_origin() {
+    for (origin, via) in [
+        ("module:a2a", "gateway"),
+        ("module:otheragents", "kernel"),
+        ("module:flotte", "kernel"),
+        ("tenant", "kernel"),
+    ] {
+        assert_eq!(crate::ops::redeem_via(origin), via, "{origin}");
+    }
+    // an account a tenant administrator made, end to end
+    let t = T::new();
+    ok(t.k.call(
+        &t.drone,
+        "registerDrone",
+        json!({ "fleet": t.fleet, "profiles": ["shell"], "sealKey": "QkFTRTY0S0VZ" }),
+        Via::Request,
+    ));
+    let job = s(
+        &ok(t.k.call(
+            &t.admin,
+            "deliverCode",
+            json!({ "agent": t.agent, "sealed": SEALED }),
+            Via::Request,
+        )),
+        "job",
+    );
+    let c =
+        ok(t.k.call(&t.drone, "claimJob", json!({ "job": job }), Via::Request));
+    assert_eq!(c["via"], json!("kernel"));
+    // an account of the messaging module
+    let f = F::new();
+    let a2a = f.t.k.module_agent_account("mail", "a2a", &f.t.admin);
+    ok(f.t.k.call(
+        &f.t.admin,
+        "linkAccount",
+        json!({ "agent": f.agent, "account": a2a }),
+        Via::Request,
+    ));
+    f.with_seal_key();
+    let job = s(&ok(f.deliver(Some(SEALED))), "job");
+    assert_eq!(f.claim(&job)["via"], json!("gateway"));
+}
+
+#[test]
+fn only_the_linker_changes_the_ids() {
+    let f = F::new();
+    ok(f.link(
+        &f.t.admin,
+        json!({ "a2aAgent": A2A_AGENT, "a2aMember": MEMBER, "waker": f.t.drone }),
+    ));
+    let v = f.t.version(&f.agent);
+    for k in ["a2aAgent", "a2aMember", "waker"] {
+        let e = err_of(f.link(&f.admin2, json!({ k: MEMBER2 })));
+        assert_eq!(reason(&e).0, "flotte.bad_account");
+        assert_eq!(reason(&e).1, json!("notLinker"), "{k}");
+    }
+    assert_eq!(f.t.version(&f.agent), v);
+    ok(f.link(
+        &f.t.admin,
+        json!({ "a2aAgent": MEMBER2, "a2aMember": MEMBER2, "waker": MEMBER2 }),
+    ));
+    assert_eq!(f.attr("a2aAgent"), json!(MEMBER2));
+    assert_eq!(f.attr("a2aMember"), json!(MEMBER2));
+    assert_eq!(f.attr("wakerDrone"), json!(MEMBER2));
+}
+
+#[test]
+fn a_member_wakes_one_agent_of_a_fleet() {
+    let f = F::new();
+    ok(f.link(&f.t.admin, json!({ "a2aMember": MEMBER })));
+    let r = ok(f.t.k.call(
+        &f.t.admin,
+        "addAgent",
+        json!({ "fleet": f.t.fleet, "name": "twin", "profile": "shell" }),
+        Via::Request,
+    ));
+    let twin = s(&r, "agent");
+    let acc2 =
+        f.t.k
+            .module_agent_account("twin", "otheragents", &f.t.admin);
+    let link2 = || {
+        f.t.k.call(
+            &f.t.admin,
+            "linkAccount",
+            json!({ "agent": twin, "account": acc2, "a2aMember": MEMBER }),
+            Via::Request,
+        )
+    };
+    let e = err_of(link2());
+    assert_eq!(reason(&e).0, "flotte.bad_parameters");
+    assert_eq!(reason(&e).1, json!("memberTaken"));
+    assert!(f.t.k.w.borrow().targets(&twin, "account").is_empty());
+    // the agent being removed no longer holds the member
+    ok(f.t.k.call(
+        &f.t.admin,
+        "removeAgent",
+        json!({ "agent": f.agent }),
+        Via::Request,
+    ));
+    ok(link2());
+    // another fleet may have it too
+    let r = ok(f.t.k.call(
+        &f.t.admin,
+        "createFleet",
+        json!({ "name": "beta" }),
+        Via::Request,
+    ));
+    let beta = s(&r, "fleet");
+    let drone2 = f.t.k.drone_account("drone-beta");
+    ok(f.t.k.call(
+        &f.t.admin,
+        "bindDrone",
+        json!({ "fleet": beta, "drone": drone2 }),
+        Via::Request,
+    ));
+    ok(f.t.k.call(
+        &drone2,
+        "registerDrone",
+        json!({ "fleet": beta, "profiles": ["shell"] }),
+        Via::Request,
+    ));
+    let r = ok(f.t.k.call(
+        &f.t.admin,
+        "addAgent",
+        json!({ "fleet": beta, "name": "far", "profile": "shell" }),
+        Via::Request,
+    ));
+    let acc3 = f.t.k.module_agent_account("far", "otheragents", &f.t.admin);
+    ok(f.t.k.call(
+        &f.t.admin,
+        "linkAccount",
+        json!({ "agent": s(&r, "agent"), "account": acc3, "a2aMember": MEMBER }),
+        Via::Request,
+    ));
+}
+
+#[test]
+fn removing_during_an_enrolment() {
+    let f = F::new();
+    ok(f.link(&f.t.admin, json!({})));
+    f.with_seal_key();
+    let job = s(&ok(f.deliver(Some(SEALED))), "job");
+    f.claim(&job);
+    let v = f.t.version(&f.agent);
+    assert_eq!(
+        eid(f.t.k.call(
+            &f.t.admin,
+            "removeAgent",
+            json!({ "agent": f.agent }),
+            Via::Request
+        )),
+        "flotte.enroll_pending"
+    );
+    assert_eq!(f.t.version(&f.agent), v);
+    ok(f.report(&job, json!({ "outcome": "failed", "error": "host_down" })));
+    let job = s(&ok(f.deliver(None)), "job");
+    let r = ok(f.t.k.call(
+        &f.t.admin,
+        "removeAgent",
+        json!({ "agent": f.agent }),
+        Via::Request,
+    ));
+    assert_eq!(f.t.job_attr(&job, "state"), json!("failed"));
+    assert_eq!(f.t.job_attr(&job, "error"), json!("rejected"));
+    assert_eq!(f.attr("sealedCode"), Value::Null);
+    assert_eq!(f.t.job_attr(&s(&r, "job"), "kind"), json!("wipe"));
+}
+
+#[test]
+fn a_claimed_enrolment_that_is_never_reported() {
+    let f = F::new();
+    ok(f.link(&f.t.admin, json!({})));
+    f.with_seal_key();
+    let job = s(&ok(f.deliver(Some(SEALED))), "job");
+    f.claim(&job);
+    f.t.k.advance(crate::rules::CLAIM_TIMEOUT_MS + 1_000);
+    ok(f.t.k.schedule());
+    assert_eq!(f.t.job_attr(&job, "state"), json!("unknown"));
+    assert_eq!(f.attr("enroll"), json!("failed"));
+    assert_eq!(f.attr("enrollError"), json!("unknown"));
+    assert_eq!(f.attr("sealedCode"), Value::Null);
+    // an open one the drone never takes
+    let job = s(&ok(f.deliver(Some(SEALED))), "job");
+    let _ = job;
+    f.t.k.advance(crate::rules::LATE_REPORT_MS);
+    ok(f.t.k.schedule());
+}
+
+#[test]
+fn a_new_sponsor_is_shown_and_takes_over() {
+    let f = F::new();
+    ok(f.link(&f.t.admin, json!({ "a2aMember": MEMBER })));
+    ok(f.t.k.schedule());
+    assert_eq!(f.attr("sponsorChanged"), json!(false));
+    f.t.k.set_sponsor(&f.acc, &f.admin2);
+    ok(f.t.k.schedule());
+    assert_eq!(f.attr("sponsorChanged"), json!(true));
+    let old = f.agent_assignments();
+    let r = ok(f.link(&f.admin2, json!({})));
+    assert_eq!(r["relinked"], json!(true));
+    assert_eq!(f.attr("linkedBy"), json!(f.admin2));
+    assert_eq!(f.attr("sponsorChanged"), json!(false));
+    let now = f.agent_assignments();
+    assert_eq!(now.len(), 1);
+    assert_ne!(now, old);
+    // the old sponsor no longer changes the ids
+    let e = err_of(f.link(&f.t.admin, json!({ "a2aMember": MEMBER2 })));
+    assert_eq!(reason(&e).1, json!("notLinker"));
+    // the carrier that cannot read the sponsor writes nothing
+    f.t.k.w.borrow_mut().hide_sponsor = true;
+    f.t.k.set_sponsor(&f.acc, &f.t.admin);
+    let v = f.t.version(&f.agent);
+    ok(f.t.k.schedule());
+    assert_eq!(f.t.version(&f.agent), v);
+}
+
+#[test]
+fn a_new_drone_names_the_stale_wakers() {
+    let f = F::new();
+    ok(f.link(&f.t.admin, json!({ "waker": f.t.drone })));
+    assert_eq!(
+        overview_entry(&f.t, &f.t.admin, &f.agent)["wakerStale"],
+        json!(false)
+    );
+    let drone2 = f.t.k.drone_account("drone-two");
+    let r = ok(f.t.k.call(
+        &f.t.admin,
+        "bindDrone",
+        json!({ "fleet": f.t.fleet, "drone": drone2 }),
+        Via::Request,
+    ));
+    assert_eq!(r["staleWakers"], json!([f.agent]));
+    assert_eq!(
+        overview_entry(&f.t, &f.t.admin, &f.agent)["wakerStale"],
+        json!(true)
+    );
+    ok(f.link(&f.t.admin, json!({ "waker": drone2 })));
+    assert_eq!(
+        overview_entry(&f.t, &f.t.admin, &f.agent)["wakerStale"],
+        json!(false)
+    );
 }

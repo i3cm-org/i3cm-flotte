@@ -90,6 +90,8 @@ pub const AGENT_PROFILE: &str = "flotte:agent";
 pub const ACCOUNTS_ROOM: &str = "_accounts";
 /// `origin` of an agent account the module made.
 pub const ORIGIN: &str = "module:flotte";
+/// The prefix of `origin` of an agent account a module made (`module:<name>`).
+pub const MODULE_ORIGIN_PREFIX: &str = "module:";
 /// Minutes a redemption code of `issueCode` lives.
 pub const CODE_MINUTES: u32 = 60;
 
@@ -134,6 +136,7 @@ pub const OPERATIONS: &[OpDef] = &[
         ..op("issueCode", true, true, true)
     },
     op("linkAccount", true, true, true),
+    op("deliverCode", true, true, true),
     op("removeAgent", true, true, true),
     op("startSession", true, true, false),
     op("stopSession", true, true, false),
@@ -209,6 +212,7 @@ pub fn dispatch(
         "createAccount" => ops::create_account(caller, need()?, p),
         "issueCode" => ops::issue_code(caller, need()?, p),
         "linkAccount" => ops::link_account(caller, need()?, p),
+        "deliverCode" => ops::deliver_code(caller, need()?, p),
         "removeAgent" => ops::remove_agent(caller, need()?, p),
         "startSession" => ops::start_session(caller, need()?, p),
         "stopSession" => ops::stop_session(caller, need()?, p),

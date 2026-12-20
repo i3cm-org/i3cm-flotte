@@ -8,10 +8,10 @@ use serde_json::{Map, Value, json};
 use crate::rules::{self, Fetch, JobState, JobTimes, Report};
 use crate::{
     ACCOUNTS_ROOM, ADMIN_RIGHT, AGENT, AGENT_PROFILE, CODE_MINUTES, DRONE, DRONE_RIGHT, FLEET,
-    Host, JOB, MARKERS, MODULE_ROOM, OPERATOR, ORIGIN, PANE_OWNER, PANE_VIEWER, PANE_WRITER,
-    SCREEN, SCREEN_TEXT, SESSION, SHARE_RIGHT, START_RIGHT, all_ends, attr, attr_i64, attr_list,
-    attr_str, attr_time, denied, error, error_id, first_ref, has_type, id_of, query_all, refs,
-    rooms_of, screen, time, version_of,
+    Host, JOB, MARKERS, MODULE_ORIGIN_PREFIX, MODULE_ROOM, OPERATOR, ORIGIN, PANE_OWNER,
+    PANE_VIEWER, PANE_WRITER, SCREEN, SCREEN_TEXT, SESSION, SHARE_RIGHT, START_RIGHT, all_ends,
+    attr, attr_i64, attr_list, attr_str, attr_time, denied, error, error_id, first_ref, has_type,
+    id_of, query_all, refs, rooms_of, screen, time, version_of,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -153,6 +153,89 @@ fn deactivated(obj: &Value) -> bool {
     any_attr(obj, "deactivated")
         .and_then(Value::as_bool)
         .unwrap_or(false)
+}
+
+/// `origin` of an account as the carrier reads it (`module:<name>`), empty for an account a tenant
+/// administrator made.
+fn origin_of(obj: &Value) -> String {
+    any_attr(obj, "origin")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Whether `origin` names another module than this one.
+pub fn foreign_origin(origin: &str) -> bool {
+    origin.starts_with(MODULE_ORIGIN_PREFIX) && origin != ORIGIN
+}
+
+/// The way the drone redeems a code for an account of this origin: at the messaging module's
+/// gateway for its own accounts, at the kernel for every other.
+pub fn redeem_via(origin: &str) -> &'static str {
+    if origin == "module:a2a" {
+        "gateway"
+    } else {
+        "kernel"
+    }
+}
+
+/// A parameter check of the operations of agent accounts and codes (status 422).
+fn bad_value(what: &str, hint: &str, reason: Option<&str>) -> String {
+    let mut params = json!({ "parameter": what });
+    if let Some(r) = reason {
+        params["reason"] = json!(r);
+    }
+    error(
+        "flotte.bad_parameters",
+        422,
+        "a parameter is missing or malformed",
+        hint,
+        params,
+    )
+}
+
+/// An optional id parameter in the form of a UUID.
+fn opt_uuid<'a>(p: &'a Value, k: &str) -> Result<Option<&'a str>, String> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if rules::uuid_ok(s) => Ok(Some(s)),
+        Some(_) => Err(bad_value(k, &format!("Give `{k}` as an id (UUID)."), None)),
+    }
+}
+
+/// The ids of every assignment of `flotte:agent` at a room, whoever holds it.
+fn agent_assignments_at(sys: &dyn Host, room: &str) -> Result<Vec<String>, String> {
+    Ok(query_all(
+        sys,
+        "base:Assignment",
+        json!({ "where": format!("profile = '{AGENT_PROFILE}'"), "limit": 500 }),
+    )?
+    .iter()
+    .filter(|a| rooms_of(a).iter().any(|r| r == room))
+    .map(id_of)
+    .collect())
+}
+
+/// Jobs `enroll` of a session that are open or claimed. One claimed and never reported becomes
+/// `unknown` after two minutes (the schedule), and the agent's enrolment `failed`.
+fn pending_enrolments(sys: &dyn Host, session_id: &str) -> Result<Vec<Value>, String> {
+    Ok(session_jobs(sys, session_id)?
+        .into_iter()
+        .filter(|j| {
+            attr_str(j, JOB, "kind") == "enroll"
+                && matches!(job_state(j), JobState::Open | JobState::Claimed)
+        })
+        .collect())
+}
+
+fn enroll_pending(agent_id: &str, job: &str) -> String {
+    error(
+        "flotte.enroll_pending",
+        409,
+        "a code is being redeemed for the agent",
+        "Wait until the job has finished; it ends at the latest when the drone times out.",
+        json!({ "agent": agent_id, "job": job }),
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -431,8 +514,11 @@ pub fn bind_drone(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
     if refs(&d, "flotteFleet").iter().any(|f| f != fleet_id) {
         return Err(bad());
     }
+    let stale = stale_wakers(sys, fleet_id, drone)?;
     if first_ref(&fleet, "drone").as_deref() == Some(drone) {
-        return Ok(json!({ "fleet": fleet_id, "drone": drone, "unchanged": true }));
+        return Ok(
+            json!({ "fleet": fleet_id, "drone": drone, "unchanged": true, "staleWakers": stale }),
+        );
     }
     let mut ops = Vec::new();
     let old = attr_str(&fleet, FLEET, "droneAssignment");
@@ -452,7 +538,22 @@ pub fn bind_drone(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
         FLEET,
         json!({ "droneAssignment": asg })
     )]))?;
-    Ok(json!({ "fleet": fleet_id, "drone": drone }))
+    Ok(json!({ "fleet": fleet_id, "drone": drone, "staleWakers": stale }))
+}
+
+/// The active agents of a fleet whose sponsor named another drone than `drone` as their waker.
+/// Nothing is written to them: the sponsor changes the waker in the messaging module and tells
+/// `linkAccount`.
+fn stale_wakers(sys: &dyn Host, fleet_id: &str, drone: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for a in all_ends(sys, fleet_id, "agents")? {
+        let agent = object(sys, &a, AGENT)?;
+        let waker = attr_str(&agent, AGENT, "wakerDrone");
+        if attr_str(&agent, AGENT, "state") == "active" && !waker.is_empty() && waker != drone {
+            out.push(a);
+        }
+    }
+    Ok(out)
 }
 
 pub fn retire_fleet(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
@@ -759,7 +860,16 @@ pub fn create_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Va
     let account = sys.create_agent_account(&name, &accounts)?;
     let asg = assign(sys, AGENT_PROFILE, &account, &ctx.agent_room)?;
     let mut ops = bind_account_ops(&ctx, &account);
-    ops.push(update(agent_id, AGENT, json!({ "accountAssignment": asg })));
+    ops.push(update(
+        agent_id,
+        AGENT,
+        json!({
+            "accountAssignment": asg, "accountOrigin": ORIGIN, "accountActive": true,
+            "sponsorChanged": false, "enroll": "none", "enrollError": null,
+            "sealedCode": null, "sealedAt": null,
+            "a2aAgent": null, "a2aMember": null, "wakerDrone": null, "linkedBy": null,
+        }),
+    ));
     sys.order(&json!(ops))?;
     Ok(json!({ "agent": agent_id, "account": account, "name": name }))
 }
@@ -827,12 +937,18 @@ pub fn issue_code(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
     let info = match sys.account_info(&account) {
         Ok(v) => v,
         Err(e) if error_id(&e) == "agent.not_found" => {
+            let origin = attr_str(&ctx.agent, AGENT, "accountOrigin");
+            let hint = if foreign_origin(&origin) {
+                "Another module made this account; its code comes from that module (for the a2a module: `i3cm op a2a issueCode`), then deliver it with deliverCode."
+            } else {
+                "A tenant administrator made this account; the code for it comes from them, not from issueCode."
+            };
             return Err(error(
                 "flotte.foreign_account",
                 409,
                 "the agent's account was not made by this module",
-                "A tenant administrator made this account; the code for it comes from them, not from issueCode.",
-                json!({ "agent": agent_id, "account": account }),
+                hint,
+                json!({ "agent": agent_id, "account": account, "origin": origin }),
             ));
         }
         Err(e) => return Err(e),
@@ -859,56 +975,249 @@ pub fn issue_code(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
     }))
 }
 
-/// Makes an agent account the module did not make the agent's account (one a tenant
-/// administrator made): assigns it `flotte:agent` at the agent's room and ends an earlier
-/// account's assignment and registration; an earlier account the module made is deleted. It does
-/// not register the pane: the agent does that itself, with its own token.
+/// `flotte.bad_account`: `reason` says why; `account` stands for every check of the module itself
+/// (one answer, so that it tells nothing about accounts), any other reason is the kernel's, with
+/// its error id in `kernelError`.
+fn bad_account(account: &str, reason: &str, kernel_error: Option<&str>) -> String {
+    let hint = match reason {
+        "account" => {
+            "Name an active agent account (not a drone, not one a person invited, not one this module made) that you can see and that no other agent of a fleet uses."
+        }
+        "notLinker" => {
+            "Only whoever linked this account changes its ids; the account's sponsor takes the binding over by calling linkAccount with their own token."
+        }
+        "notSponsorRequest" => {
+            "Only the account's sponsor binds an account another module made, from the command line (`i3cm op`) with a token of their own, not from a browser session."
+        }
+        "notSponsor" => "Only the account's sponsor binds an account another module made.",
+        "delegated" | "assign" => "An agent a person invited cannot be an agent of a fleet.",
+        _ => "The kernel refused to give the account the agent's profile; params name the reason.",
+    };
+    let mut params = json!({ "account": account, "reason": reason });
+    if let Some(k) = kernel_error {
+        params["kernelError"] = json!(k);
+    }
+    error(
+        "flotte.bad_account",
+        422,
+        "this account cannot be the agent's account",
+        hint,
+        params,
+    )
+}
+
+/// The kernel's refusal of an assignment to an account as `(error id, reason)`: every `grant.*`
+/// error (for an account of another module `grant.agent_reserved` with the condition that failed,
+/// `notSponsorRequest`, `notSponsor`, `profileGrants`, `foreignRoom`, `admin`, `guardian`,
+/// `reserved`, or a reason this module does not know), and `rights.denied` for an agent a person
+/// invited. `None` for any other error, which is passed on as it is.
+fn kernel_refusal(e: &str) -> Option<(String, String)> {
+    let v: Value = serde_json::from_str(e).ok()?;
+    let id = v.get("error_id")?.as_str()?.to_string();
+    let reason = v
+        .pointer("/params/reason")
+        .or_else(|| v.get("reason"))
+        .and_then(Value::as_str)
+        .map(String::from);
+    if id.starts_with("grant.") || (id == "rights.denied" && reason.as_deref() == Some("delegated"))
+    {
+        Some((id, reason.unwrap_or_else(|| "assign".into())))
+    } else {
+        None
+    }
+}
+
+/// Assigns `flotte:agent` to `account` at the agent's room in an order of its own, the first
+/// write of `linkAccount`: a refusal of the kernel leaves everything as it was.
+fn assign_agent_profile(sys: &dyn Host, ctx: &Ctx, account: &str) -> Result<String, String> {
+    assign(sys, AGENT_PROFILE, account, &ctx.agent_room).map_err(|e| match kernel_refusal(&e) {
+        Some((id, reason)) => bad_account(account, &reason, Some(&id)),
+        None => e,
+    })
+}
+
+/// Makes an agent account the module did not make the agent's account: one a tenant
+/// administrator made, or one another module made (`origin` `module:<m>`). For the latter the
+/// kernel takes the profile `flotte:agent` only at the request of the account's sponsor, with a
+/// token of their own; it checks that when the module assigns it, the first write of the
+/// operation, so a refusal changes nothing. It does not register the pane: the agent does that
+/// itself, with its own token.
+///
+/// The ids `a2aAgent`, `a2aMember` and `waker` (of the messaging module, as the sponsor got them)
+/// are kept as given, never checked against that module. Whoever made the current assignment
+/// (`linkedBy`) changes them on the same binding. Anyone else is the account's sponsor only if
+/// the kernel says so: for an account of another module the call assigns anew, and when the
+/// kernel takes it, the caller becomes `linkedBy` (a new sponsor takes the binding over) and the
+/// earlier assignment ends; when it refuses, nothing changes (`notLinker` when the caller asked to
+/// change an id, `unchanged` otherwise).
 pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
     let agent_id = param(p, "agent")?;
     let account = param(p, "account")?;
+    let a2a_agent = opt_uuid(p, "a2aAgent")?;
+    let a2a_member = opt_uuid(p, "a2aMember")?;
+    let waker = opt_uuid(p, "waker")?;
     let ctx = admin_agent(caller, sys, agent_id)?;
-    let bad = || {
-        error(
-            "flotte.bad_account",
-            422,
-            "this account cannot be the agent's account",
-            "Name an active agent account (not a drone, not one a person invited, not one the module made) that you can see and that no other agent of a fleet uses.",
-            json!({ "account": account }),
-        )
-    };
+    let bad = || bad_account(account, "account", None);
     let theirs = caller.get(account).map_err(|_| bad())?;
     let a = sys.get(account).map_err(|_| bad())?;
+    let origin = origin_of(&a);
     if account_kind(&a) != AccountKind::Agent
         || account_kind(&theirs) != AccountKind::Agent
         || deactivated(&a)
-        || any_attr(&a, "origin").and_then(Value::as_str) == Some(ORIGIN)
+        || origin == ORIGIN
     {
         return Err(bad());
     }
     if refs(&a, "flotteAgent").iter().any(|x| x != agent_id) {
         return Err(bad());
     }
-    let old = first_ref(&ctx.agent, "account");
-    let old_asg = attr_str(&ctx.agent, AGENT, "accountAssignment");
-    let has_asg = !old_asg.is_empty() && sys.get(&old_asg).is_ok();
-    if old.as_deref() == Some(account) && has_asg {
-        return Ok(json!({ "agent": agent_id, "account": account, "unchanged": true }));
-    }
-    // first the new assignment: the kernel refuses the profile to an account a person invited or
-    // another module made, and then nothing has changed yet
-    let asg = assign(sys, AGENT_PROFILE, account, &ctx.agent_room).map_err(|e| {
-        if error_id(&e).starts_with("grant.") {
-            bad()
-        } else {
-            e
+    // a member of the messaging module wakes one agent of a fleet
+    if let Some(m) = a2a_member {
+        for other in all_ends(sys, &ctx.fleet_id, "agents")? {
+            if other == agent_id {
+                continue;
+            }
+            let o = object(sys, &other, AGENT)?;
+            if attr_str(&o, AGENT, "state") == "active" && attr_str(&o, AGENT, "a2aMember") == m {
+                return Err(bad_value(
+                    "a2aMember",
+                    "Another agent of this fleet has this member; check the ids from the messaging module.",
+                    Some("memberTaken"),
+                ));
+            }
         }
-    })?;
-    let mut ops = Vec::new();
-    if has_asg && old_asg != asg {
-        ops.push(json!({ "op": "delete", "id": old_asg }));
     }
+    let stored_origin = if origin.is_empty() {
+        "tenant".to_string()
+    } else {
+        origin.clone()
+    };
+    let me = caller.me();
+    let old = first_ref(&ctx.agent, "account");
+    let same = old.as_deref() == Some(account);
+    // whether the assignment stands is the kernel's state, not the id kept on the agent
+    let at_room = agent_assignments_at(sys, &ctx.agent_room)?;
+    let held: Vec<String> = at_room
+        .iter()
+        .filter(|asg| {
+            sys.get(asg)
+                .is_ok_and(|x| refs(&x, "holder").iter().any(|h| h == account))
+        })
+        .cloned()
+        .collect();
+    let ids = [
+        ("a2aAgent", a2a_agent),
+        ("a2aMember", a2a_member),
+        ("wakerDrone", waker),
+    ];
+    let differs: Vec<(&str, &str)> = ids
+        .iter()
+        .filter_map(|(k, v)| v.map(|v| (*k, v)))
+        .filter(|(k, v)| attr_str(&ctx.agent, AGENT, k) != *v)
+        .collect();
+    let linker = attr_str(&ctx.agent, AGENT, "linkedBy");
+    let answer = |asg: &str| json!({ "agent": agent_id, "account": account, "accountOrigin": stored_origin, "assignment": asg });
+    if same && !held.is_empty() {
+        let current = attr_str(&ctx.agent, AGENT, "accountAssignment");
+        let current = if held.contains(&current) {
+            current
+        } else {
+            held[0].clone()
+        };
+        let kept = attr_str(&ctx.agent, AGENT, "accountAssignment") == current;
+        if linker == me {
+            if differs.is_empty() && kept {
+                let mut r = answer(&current);
+                r["unchanged"] = json!(true);
+                return Ok(r);
+            }
+            let mut attrs = Map::new();
+            attrs.insert("accountAssignment".into(), json!(current));
+            for (k, v) in &differs {
+                attrs.insert((*k).into(), json!(v));
+            }
+            sys.order(&json!([update(agent_id, AGENT, Value::Object(attrs))]))?;
+            return Ok(answer(&current));
+        }
+        // someone else: for an account of another module, the kernel tells whether it is the
+        // sponsor; for any other account a new assignment would prove nothing
+        if !foreign_origin(&origin) && differs.is_empty() {
+            let mut r = answer(&current);
+            r["unchanged"] = json!(true);
+            return Ok(r);
+        }
+        if !foreign_origin(&origin) {
+            return Err(bad_account(account, "notLinker", None));
+        }
+        let asg = match assign_agent_profile(sys, &ctx, account) {
+            Ok(a) => a,
+            // the kernel's refusal is the operation's error: a failed order of the module's
+            // code is never taken as an answer
+            Err(e) if error_id(&e) == "flotte.bad_account" => {
+                if differs.is_empty() {
+                    return Err(e);
+                }
+                let kernel = serde_json::from_str::<Value>(&e)
+                    .ok()
+                    .and_then(|v| v.pointer("/params/reason").cloned());
+                let mut err: Value = serde_json::from_str(&bad_account(account, "notLinker", None))
+                    .unwrap_or_default();
+                err["params"]["kernelReason"] = kernel.unwrap_or(Value::Null);
+                return Err(err.to_string());
+            }
+            Err(e) => return Err(e),
+        };
+        let mut ops: Vec<Value> = at_room
+            .iter()
+            .filter(|x| **x != asg)
+            .map(|x| json!({ "op": "delete", "id": x }))
+            .collect();
+        let mut attrs = json!({
+            "accountAssignment": asg, "linkedBy": me, "accountOrigin": stored_origin,
+            "accountActive": true, "sponsorChanged": false,
+        });
+        for (k, v) in &differs {
+            attrs[*k] = json!(v);
+        }
+        ops.push(update(agent_id, AGENT, attrs));
+        if let Err(e) = sys.order(&json!(ops)) {
+            let _ = sys.order(&json!([{ "op": "delete", "id": asg }]));
+            return Err(e);
+        }
+        let mut r = answer(&asg);
+        r["relinked"] = json!(true);
+        return Ok(r);
+    }
+    // a new assignment: first the assignment, then the binding, last an old account the module
+    // made is deleted
+    let asg = assign_agent_profile(sys, &ctx, account)?;
+    // every other assignment of the profile at the agent's room ends: an earlier account's, and
+    // one that outlived a lost id on the agent
+    let mut ops: Vec<Value> = at_room
+        .iter()
+        .filter(|x| **x != asg)
+        .map(|x| json!({ "op": "delete", "id": x }))
+        .collect();
     ops.extend(bind_account_ops(&ctx, account));
-    ops.push(update(agent_id, AGENT, json!({ "accountAssignment": asg })));
+    let mut attrs = json!({
+        "accountAssignment": asg, "linkedBy": me, "accountOrigin": stored_origin,
+        "accountActive": true, "sponsorChanged": false,
+    });
+    for (k, v) in ids {
+        match v {
+            Some(v) => attrs[k] = json!(v),
+            // the same binding keeps ids not named; another account starts without them
+            None if !same => attrs[k] = Value::Null,
+            None => {}
+        }
+    }
+    if !same {
+        attrs["enroll"] = json!("none");
+        attrs["enrollError"] = Value::Null;
+        attrs["sealedCode"] = Value::Null;
+        attrs["sealedAt"] = Value::Null;
+    }
+    ops.push(update(agent_id, AGENT, attrs));
     if let Err(e) = sys.order(&json!(ops)) {
         let _ = sys.order(&json!([{ "op": "delete", "id": asg }]));
         return Err(e);
@@ -917,10 +1226,91 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     // bound. The operation is one order: when ending the tokens or deleting fails, the kernel
     // aborts the whole order, the binding above included, so nothing is left half done and a
     // repeated call does it all.
+    let mut r = answer(&asg);
     if let Some(o) = old.filter(|o| o != account) {
         delete_module_account(sys, &o)?;
+        r["replaced"] = json!(o);
     }
-    Ok(json!({ "agent": agent_id, "account": account }))
+    Ok(r)
+}
+
+/// Delivers a redemption code to the agent: `sealed` is the code sealed in the browser for the
+/// fleet's drone (its `sealKey`), with the agent's id as associated data; the module keeps only
+/// that text and leaves a job `enroll` for the drone, which opens it and has the pane host redeem
+/// it in the agent's home. Without `sealed` a code still waiting (after the pane host was down,
+/// the home not writable or the gateway busy) is delivered again. It calls no account function
+/// of the kernel, so it runs from the page too.
+pub fn deliver_code(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
+    let agent_id = param(p, "agent")?;
+    let sealed = opt_str(p, "sealed")?;
+    if let Some(x) = sealed
+        && !rules::sealed_ok(x)
+    {
+        return Err(bad_value(
+            "sealed",
+            "Give the code as the page seals it: Base64, at most 512 characters.",
+            None,
+        ));
+    }
+    let ctx = admin_agent(caller, sys, agent_id)?;
+    let t = now(sys)?;
+    if first_ref(&ctx.agent, "account").is_none() {
+        return Err(error(
+            "flotte.no_account",
+            409,
+            "the agent has no account yet",
+            "Bind its account first (linkAccount or createAccount).",
+            json!({ "agent": agent_id }),
+        ));
+    }
+    if attr_str(&ctx.fleet, FLEET, "state") != "running"
+        || attr_str(&ctx.fleet, FLEET, "sealKey").is_empty()
+    {
+        return Err(error(
+            "flotte.fleet_not_running",
+            409,
+            "the fleet's drone does not run, so no code can be sealed for it",
+            "Start the fleet's drone and seal the code anew.",
+            json!({ "fleet": ctx.fleet_id }),
+        ));
+    }
+    let state = ctx.session_state();
+    if state != "stopped" && state != "exited" {
+        return Err(error(
+            "flotte.session_busy",
+            409,
+            "the agent's session runs or is starting",
+            "Stop the agent first, then deliver the code.",
+            json!({ "agent": agent_id, "sessionState": state }),
+        ));
+    }
+    if let Some(j) = pending_enrolments(sys, &ctx.session_id)?.first() {
+        return Err(enroll_pending(agent_id, &id_of(j)));
+    }
+    let waiting = attr_str(&ctx.agent, AGENT, "sealedCode");
+    let fresh =
+        attr_time(&ctx.agent, AGENT, "sealedAt").is_some_and(|at| t - at <= rules::SEALED_TTL_MS);
+    let mut attrs = json!({ "enroll": "delivered", "enrollError": null });
+    match sealed {
+        Some(x) => {
+            attrs["sealedCode"] = json!(x);
+            attrs["sealedAt"] = json!(time::iso(t));
+        }
+        None if !waiting.is_empty() && fresh => {}
+        None => {
+            return Err(error(
+                "flotte.no_code",
+                409,
+                "no code waits for the agent",
+                "Paste a new code into the page and deliver it.",
+                json!({ "agent": agent_id }),
+            ));
+        }
+    }
+    let mut ops = vec![update(agent_id, AGENT, attrs)];
+    ops.extend(job_ops("job", &ctx, "enroll", &caller.me(), t, json!({})));
+    let r = sys.order(&json!(ops))?;
+    Ok(json!({ "agent": agent_id, "job": created(&r, "job"), "enroll": "delivered" }))
 }
 
 fn agent_removed(agent_id: &str) -> String {
@@ -952,18 +1342,51 @@ pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
             .find(|j| attr_str(j, JOB, "kind") == "wipe" && attr_str(j, JOB, "state") != "failed");
         if let Some(j) = pending {
             return Ok(
-                json!({ "agent": agent_id, "job": id_of(&j), "state": attr_str(&j, JOB, "state") }),
+                json!({ "agent": agent_id, "job": id_of(&j), "state": attr_str(&j, JOB, "state"), "foreignAccount": null }),
             );
         }
     }
     let t = now(sys)?;
+    // a code being redeemed would leave a token in a home that is about to go: refused before
+    // anything is written; an open job is closed
+    let pending = pending_enrolments(sys, &ctx.session_id)?;
+    if let Some(j) = pending.iter().find(|j| job_state(j) != JobState::Open) {
+        return Err(enroll_pending(agent_id, &id_of(j)));
+    }
     let hs = holders(&ctx.session);
     let mut ops = end_assignments(sys, &hs);
+    for j in &pending {
+        ops.push(update(
+            &id_of(j),
+            JOB,
+            json!({ "state": "failed", "error": "rejected", "closedAt": time::iso(t) }),
+        ));
+    }
+    // every assignment of `flotte:agent` at the agent's room ends, also one whose id the agent
+    // no longer keeps
     let asg = attr_str(&ctx.agent, AGENT, "accountAssignment");
-    if !asg.is_empty() && sys.get(&asg).is_ok() {
-        ops.push(json!({ "op": "delete", "id": asg }));
+    let mut ends = agent_assignments_at(sys, &ctx.agent_room)?;
+    if !asg.is_empty() && !ends.contains(&asg) && sys.get(&asg).is_ok() {
+        ends.push(asg);
+    }
+    for a in ends {
+        ops.push(json!({ "op": "delete", "id": a }));
     }
     let account = first_ref(&ctx.agent, "account");
+    // an account another module made stays as it is: that module ends it
+    let foreign = match &account {
+        Some(acc) => {
+            let mut origin = attr_str(&ctx.agent, AGENT, "accountOrigin");
+            if origin.is_empty() || origin == "tenant" {
+                origin = sys.get(acc).map(|a| origin_of(&a)).unwrap_or_default();
+            }
+            foreign_origin(&origin).then(|| {
+                let a2a = attr_str(&ctx.agent, AGENT, "a2aAgent");
+                json!({ "account": acc, "origin": origin, "a2aAgent": if a2a.is_empty() { Value::Null } else { json!(a2a) } })
+            })
+        }
+        None => None,
+    };
     if account.is_some() {
         ops.push(json!({ "op": "unlink", "id": agent_id, "end": "account" }));
     }
@@ -973,7 +1396,7 @@ pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     ops.push(update(
         agent_id,
         AGENT,
-        json!({ "state": "removing", "accountAssignment": null }),
+        json!({ "state": "removing", "accountAssignment": null, "sealedCode": null, "sealedAt": null }),
     ));
     ops.push(update(&ctx.session_id, SESSION, json!({ "holders": [] })));
     ops.extend(job_ops("job", &ctx, "wipe", &caller.me(), t, json!({})));
@@ -983,7 +1406,9 @@ pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     if let Some(a) = account {
         delete_module_account(sys, &a)?;
     }
-    Ok(json!({ "agent": agent_id, "job": created(&r, "job"), "state": "open" }))
+    Ok(
+        json!({ "agent": agent_id, "job": created(&r, "job"), "state": "open", "foreignAccount": foreign }),
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -994,6 +1419,21 @@ pub fn start_session(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Val
     readable(caller, agent_id, AGENT)?;
     let ctx = ctx_of_agent(sys, agent_id)?;
     require(caller, &ctx.agent_room, START_RIGHT)?;
+    // an agent account another module made never starts a session: the kernel would refuse it
+    // the pane profile anyway (only its sponsor's own request assigns it one)
+    let me = caller.me();
+    if sys
+        .get(&me)
+        .is_ok_and(|a| account_kind(&a) == AccountKind::Agent && foreign_origin(&origin_of(&a)))
+    {
+        return Err(error(
+            "flotte.bad_starter",
+            422,
+            "an agent account another module made does not start sessions",
+            "A person, or an agent account a tenant administrator made, starts the session.",
+            json!({ "reason": "moduleAgent", "agent": agent_id }),
+        ));
+    }
     if attr_str(&ctx.fleet, FLEET, "state") != "running" {
         return Err(error(
             "flotte.fleet_not_running",
@@ -1017,7 +1457,6 @@ pub fn start_session(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Val
         ));
     }
     let t = now(sys)?;
-    let me = caller.me();
     // rights of an earlier run end with the new one
     let mut ops = end_assignments(sys, &holders(&ctx.session));
     if !ops.is_empty() {
@@ -1391,14 +1830,26 @@ pub fn claim_job(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, 
         "ops": [update(job_id, JOB, json!({ "state": "claimed", "claimedAt": time::iso(t) }))],
         "expectVersions": { job_id: version_of(&job) },
     }))?;
-    Ok(json!({
+    let mut extra = json!({});
+    if kind == "enroll" {
+        // the sealed code and the way to redeem it; the drone alone can open it
+        extra = json!({
+            "sealed": attr_str(&ctx.agent, AGENT, "sealedCode"),
+            "via": redeem_via(&attr_str(&ctx.agent, AGENT, "accountOrigin")),
+        });
+    }
+    let mut out = json!({
         "job": job_id, "kind": kind, "state": "claimed", "session": ctx.session_id,
-        "account": attr_str(&ctx.session, SESSION, "accountId"),
+        "account": first_ref(&ctx.agent, "account").unwrap_or_else(|| attr_str(&ctx.session, SESSION, "accountId")),
         "paneRef": attr_str(&job, JOB, "paneRef"),
         "payload": attr(&job, JOB, "payload").cloned().unwrap_or(Value::Null),
         "enter": attr(&job, JOB, "enter").and_then(Value::as_bool).unwrap_or(false),
         "agent": { "id": ctx.agent_id, "name": attr_str(&ctx.agent, AGENT, "name"), "slot": attr_i64(&ctx.agent, AGENT, "slot"), "profile": attr_str(&ctx.agent, AGENT, "profile") },
-    }))
+    });
+    if let (Some(o), Some(e)) = (out.as_object_mut(), extra.as_object()) {
+        o.extend(e.clone());
+    }
+    Ok(out)
 }
 
 fn bad_report(reason: &str, params: Value) -> String {
@@ -1467,15 +1918,25 @@ pub fn report_job(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
         o => return Err(bad_report("outcome", json!({ "outcome": o }))),
     };
     let err = opt_str(p, "error").map_err(|_| bad_report("error", json!({})))?;
+    let kind = attr_str(&job, JOB, "kind");
+    let known = if kind == "enroll" {
+        rules::ENROLL_ERRORS
+    } else {
+        rules::JOB_ERRORS
+    };
     match (done, err) {
-        (false, Some(e)) if rules::JOB_ERRORS.contains(&e) => {}
+        (false, Some(e)) if known.contains(&e) => {}
         (true, None) => {}
         _ => return Err(bad_report("error", json!({ "error": err }))),
     }
+    let joined = match p.get("joined") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) if kind == "enroll" && done => Some(*b),
+        Some(_) => return Err(bad_report("joined", json!({}))),
+    };
     let state = check_state(p)?;
     let pane_ref = check_pane_ref(p)?;
     let shot = check_screen(p)?;
-    let kind = attr_str(&job, JOB, "kind");
     let t = now(sys)?;
     let to = rules::report(&kind, job_state(&job), job_times(&job), t, done)
         .map_err(|r| refusal(r, job_id))?;
@@ -1517,10 +1978,34 @@ pub fn report_job(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
             .unwrap_or_else(|| attr_str(&ctx.session, SESSION, "paneRef"));
         ops.extend(screen_ops(&ctx, text, &r, t));
     }
+    if kind == "enroll" && attr_str(&ctx.agent, AGENT, "state") == "active" {
+        ops.push(update(
+            &ctx.agent_id,
+            AGENT,
+            enroll_outcome(done, err, joined),
+        ));
+    }
     sys.order(&json!({ "ops": ops, "expectVersions": { job_id: version_of(&job) } }))?;
     Ok(
         json!({ "job": job_id, "state": to.as_str(), "session": ctx.session_id, "sessionState": new_state.unwrap_or(old) }),
     )
+}
+
+/// The agent's enrolment after its job: enrolled (with `not_joined` when the gateway redeemed the
+/// code but the member did not join), or failed with the job's error; the sealed code goes unless
+/// it was surely not used.
+fn enroll_outcome(done: bool, err: Option<&str>, joined: Option<bool>) -> Value {
+    if done {
+        let e = (joined == Some(false)).then_some("not_joined");
+        return json!({ "enroll": "enrolled", "enrollError": e, "sealedCode": null, "sealedAt": null });
+    }
+    let e = err.unwrap_or("rejected");
+    let mut v = json!({ "enroll": "failed", "enrollError": e });
+    if !rules::code_stays(e) {
+        v["sealedCode"] = Value::Null;
+        v["sealedAt"] = Value::Null;
+    }
+    v
 }
 
 pub fn report_state(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
@@ -1649,10 +2134,25 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
         let mut agents = Vec::new();
         for aid in refs(&f, "agents") {
             let Ok(a) = caller.get(&aid) else { continue };
+            let text = |k: &str| {
+                let v = attr_str(&a, AGENT, k);
+                if v.is_empty() { Value::Null } else { json!(v) }
+            };
+            let waker = attr_str(&a, AGENT, "wakerDrone");
+            let fleet_drone = first_ref(&f, "drone");
             let mut entry = json!({
                 "id": aid, "name": attr_str(&a, AGENT, "name"), "slot": attr_i64(&a, AGENT, "slot"),
                 "profile": attr_str(&a, AGENT, "profile"), "state": attr_str(&a, AGENT, "state"),
                 "account": first_ref(&a, "account"),
+                "accountOrigin": text("accountOrigin"), "a2aAgent": text("a2aAgent"),
+                "assigned": !attr_str(&a, AGENT, "accountAssignment").is_empty(),
+                "accountActive": attr(&a, AGENT, "accountActive"),
+                "enroll": text("enroll"), "enrollError": text("enrollError"),
+                "codeWaiting": !attr_str(&a, AGENT, "sealedCode").is_empty(),
+                "sponsorChanged": attr(&a, AGENT, "sponsorChanged"),
+                // the drone shows only to a caller who reads its account
+                "wakerStale": !waker.is_empty() && fleet_drone.as_ref().is_some_and(|d| *d != waker),
+                "linkedByMe": attr_str(&a, AGENT, "linkedBy") == caller.me(),
             });
             // the state of an account the module made, for its sponsor (token expiry, use of
             // the code); never a code or a token. The sponsor does not read the account itself,
@@ -1773,13 +2273,19 @@ pub fn guard(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, Stri
 /// Minutely, as the module's carrier: ages jobs (expired, failed by timeout, unknown), resets a
 /// session whose start failed, deletes closed jobs after their time, forgets the id of an agent's
 /// account that was deleted outside the module, and removes an agent whose home was wiped
-/// (objects, room, slot).
+/// (objects, room, slot). It also shows what changed outside the module, on the agent and only on
+/// a change: an assignment of `flotte:agent` that ended (`accountAssignment` emptied), an account
+/// switched off or on (`accountActive`), a sponsor who is no longer `linkedBy`
+/// (`sponsorChanged`, for accounts of another module, only while it reads the sponsor), and it
+/// drops a sealed code older than its code. It ends or removes nothing because of these.
 pub fn tick(h: &dyn Host, _p: &Value) -> Result<Value, String> {
     let t = now(h)?;
     let mut ops = Vec::new();
     let mut changed = 0;
     let mut deleted = Vec::<String>::new();
     let mut wiped = Vec::new();
+    // changes to agents, one update per agent
+    let mut agents: std::collections::BTreeMap<String, Map<String, Value>> = Default::default();
     for j in query_all(h, JOB, json!({ "references": true, "limit": 500 }))? {
         let id = id_of(&j);
         let kind = attr_str(&j, JOB, "kind");
@@ -1809,6 +2315,23 @@ pub fn tick(h: &dyn Host, _p: &Value) -> Result<Value, String> {
                         json!({ "state": "stopped", "stateSince": time::iso(t) }),
                     ));
                 }
+                // an enrolment the drone never took, or never reported: nobody knows whether
+                // the code was used, so it goes
+                if kind == "enroll"
+                    && let Some(agent) = first_ref(&j, "session")
+                        .and_then(|s| h.get(&s).ok())
+                        .and_then(|s| first_ref(&s, "agent"))
+                {
+                    let e = err.unwrap_or(match to {
+                        JobState::Unknown => "unknown",
+                        _ => "drone_timeout",
+                    });
+                    let m = agents.entry(agent).or_default();
+                    m.insert("enroll".into(), json!("failed"));
+                    m.insert("enrollError".into(), json!(e));
+                    m.insert("sealedCode".into(), Value::Null);
+                    m.insert("sealedAt".into(), Value::Null);
+                }
             }
             rules::Tick::Delete => {
                 deleted.push(id.clone());
@@ -1817,28 +2340,95 @@ pub fn tick(h: &dyn Host, _p: &Value) -> Result<Value, String> {
         }
     }
     let mut cleared = 0;
-    // an agent whose account was deleted outside the module (the kernel ended the references
-    // with it, without a hook): the copy of the account's id on the session and the id of the
-    // assignment on the agent go too, so that no page shows the account as the agent's
+    let mut shown = 0;
     for a in query_all(h, AGENT, json!({ "references": true, "limit": 500 }))? {
-        if attr_str(&a, AGENT, "state") != "active" || first_ref(&a, "account").is_some() {
+        if attr_str(&a, AGENT, "state") != "active" {
             continue;
         }
-        let Some(s) = first_ref(&a, "session").and_then(|sid| h.get(&sid).ok()) else {
+        let aid = id_of(&a);
+        let Some(account) = first_ref(&a, "account") else {
+            // an agent whose account was deleted outside the module (the kernel ended the
+            // references with it, without a hook): the copy of the account's id on the session
+            // and the id of the assignment on the agent go too, so that no page shows the
+            // account as the agent's
+            let Some(s) = first_ref(&a, "session").and_then(|sid| h.get(&sid).ok()) else {
+                continue;
+            };
+            if attr_str(&s, SESSION, "accountId").is_empty() {
+                continue;
+            }
+            cleared += 1;
+            ops.push(update(&id_of(&s), SESSION, json!({ "accountId": null })));
+            if !attr_str(&a, AGENT, "accountAssignment").is_empty() {
+                agents
+                    .entry(aid)
+                    .or_default()
+                    .insert("accountAssignment".into(), Value::Null);
+            }
             continue;
         };
-        if attr_str(&s, SESSION, "accountId").is_empty() {
-            continue;
+        let mut m = Map::new();
+        // 1. the assignment of `flotte:agent` ended outside the module
+        let asg = attr_str(&a, AGENT, "accountAssignment");
+        if !asg.is_empty() && h.get(&asg).is_err() {
+            m.insert("accountAssignment".into(), Value::Null);
         }
-        cleared += 1;
-        ops.push(update(&id_of(&s), SESSION, json!({ "accountId": null })));
-        if !attr_str(&a, AGENT, "accountAssignment").is_empty() {
-            ops.push(update(
-                &id_of(&a),
-                AGENT,
-                json!({ "accountAssignment": null }),
-            ));
+        let acc = h.get(&account).ok();
+        // an agent bound before the origin was kept: once, from the account
+        let mut origin = attr_str(&a, AGENT, "accountOrigin");
+        if origin.is_empty()
+            && let Some(acc) = &acc
+        {
+            origin = match origin_of(acc) {
+                o if o.is_empty() => "tenant".into(),
+                o => o,
+            };
+            m.insert("accountOrigin".into(), json!(origin));
         }
+        // 2. the account switched off or on
+        if let Some(acc) = &acc {
+            let active = !deactivated(acc);
+            let was = attr(&a, AGENT, "accountActive")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if was != active {
+                m.insert("accountActive".into(), json!(active));
+            }
+        }
+        // 3. a sealed code older than the code inside
+        let sealed_at = attr_time(&a, AGENT, "sealedAt");
+        if !attr_str(&a, AGENT, "sealedCode").is_empty()
+            && sealed_at.is_none_or(|at| t - at > rules::SEALED_TTL_MS)
+        {
+            m.insert("sealedCode".into(), Value::Null);
+            m.insert("sealedAt".into(), Value::Null);
+            if attr_str(&a, AGENT, "enroll") == "delivered" {
+                m.insert("enroll".into(), json!("failed"));
+                m.insert("enrollError".into(), json!("code_expired"));
+            }
+        }
+        // 5. the sponsor of an account of another module is no longer whoever linked it; only
+        // while the carrier reads the account's sponsor, otherwise nothing is written
+        let linker = attr_str(&a, AGENT, "linkedBy");
+        if !linker.is_empty()
+            && foreign_origin(&origin)
+            && let Some(sponsor) = acc.as_ref().and_then(|x| first_ref(x, "sponsor"))
+        {
+            let now_changed = sponsor != linker;
+            let was = attr(&a, AGENT, "sponsorChanged")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if was != now_changed {
+                m.insert("sponsorChanged".into(), json!(now_changed));
+            }
+        }
+        if !m.is_empty() {
+            shown += 1;
+            agents.entry(aid).or_default().extend(m);
+        }
+    }
+    for (id, m) in agents {
+        ops.push(update(&id, AGENT, Value::Object(m)));
     }
     let mut removed = 0;
     for session_id in wiped {
@@ -1866,6 +2456,6 @@ pub fn tick(h: &dyn Host, _p: &Value) -> Result<Value, String> {
         h.order(&json!(ops))?;
     }
     Ok(
-        json!({ "changed": changed, "deleted": deleted.len(), "removedAgents": removed, "accountsGone": cleared }),
+        json!({ "changed": changed, "deleted": deleted.len(), "removedAgents": removed, "accountsGone": cleared, "agentsShown": shown }),
     )
 }

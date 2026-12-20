@@ -104,7 +104,72 @@ pub const JOB_ERRORS: &[&str] = &[
     "drone_timeout",
     "stale_key",
     "code_expired",
+    "wrong_account",
+    "not_writable",
+    "token_lost",
+    "rate_limited",
 ];
+
+// ---------------------------------------------------------------------------------------------
+// Enrolment by a sealed code
+
+/// States of `Agent.enroll`.
+pub const ENROLL_STATES: &[&str] = &["none", "delivered", "enrolled", "failed"];
+/// Errors a job `enroll` fails with; the others of [`JOB_ERRORS`] are refused for it.
+pub const ENROLL_ERRORS: &[&str] = &[
+    "stale_key",
+    "code_expired",
+    "host_down",
+    "wrong_account",
+    "not_writable",
+    "token_lost",
+    "rate_limited",
+    "rejected",
+    "drone_timeout",
+];
+/// The longest sealed code (Base64 characters).
+pub const MAX_SEALED: usize = 512;
+/// A sealed code is useless this long after it was delivered: the code inside lives 60 minutes.
+pub const SEALED_TTL_MS: i64 = 60 * 60_000;
+/// The drone takes at most one job `enroll` per fleet in this time.
+pub const ENROLL_GAP_MS: i64 = 15_000;
+/// An open job `enroll` waits its turn behind at most every other agent of the fleet before
+/// [`OPEN_TIMEOUT_MS`] starts to count.
+pub const ENROLL_OPEN_TIMEOUT_MS: i64 = OPEN_TIMEOUT_MS + MAX_AGENTS_LIMIT * ENROLL_GAP_MS;
+
+/// Whether a failed enrolment leaves the sealed code in place, to be delivered again
+/// (`deliverCode` without `sealed`): the code was surely not used. After a timeout of the drone
+/// nobody knows, and the code goes.
+pub fn code_stays(error: &str) -> bool {
+    matches!(
+        error,
+        "host_down" | "not_writable" | "rate_limited" | "rejected"
+    )
+}
+
+/// Whether `s` is a sealed code by its form: Base64 (standard alphabet, padded), at most
+/// [`MAX_SEALED`] characters. Whether it opens only the drone can tell.
+pub fn sealed_ok(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > MAX_SEALED || !b.len().is_multiple_of(4) {
+        return false;
+    }
+    let pad = b.iter().rev().take_while(|&&c| c == b'=').count();
+    pad <= 2
+        && b[..b.len() - pad]
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || *c == b'+' || *c == b'/')
+}
+
+/// Whether `s` has the form of a UUID (8-4-4-4-12 hex digits).
+pub fn uuid_ok(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('-').collect();
+    parts.len() == 5
+        && parts
+            .iter()
+            .zip([8, 4, 4, 4, 12])
+            .all(|(p, n)| p.len() == n && p.bytes().all(|c| c.is_ascii_hexdigit()))
+}
 
 /// A job `keys` is claimed within this time after it was created, or never.
 pub const KEYS_TTL_MS: i64 = 30_000;
@@ -251,7 +316,12 @@ pub fn tick(kind: &str, state: JobState, t: JobTimes, now: i64) -> Tick {
         JobState::Open if kind == "keys" && now - t.requested > KEYS_TTL_MS => {
             Tick::Set(JobState::Expired, None)
         }
-        JobState::Open if kind != "keys" && now - t.requested > OPEN_TIMEOUT_MS => {
+        JobState::Open if kind == "enroll" && now - t.requested > ENROLL_OPEN_TIMEOUT_MS => {
+            Tick::Set(JobState::Failed, Some("drone_timeout"))
+        }
+        JobState::Open
+            if kind != "keys" && kind != "enroll" && now - t.requested > OPEN_TIMEOUT_MS =>
+        {
             Tick::Set(JobState::Failed, Some("drone_timeout"))
         }
         JobState::Claimed if now - t.claimed.unwrap_or(t.requested) > CLAIM_TIMEOUT_MS => {
@@ -635,6 +705,40 @@ mod tests {
             ),
             Tick::Delete
         );
+    }
+
+    #[test]
+    fn enroll_rules() {
+        // an open enrolment waits its turn before it times out
+        assert_eq!(
+            tick("enroll", JobState::Open, at(0), OPEN_TIMEOUT_MS + 1),
+            Tick::Keep
+        );
+        assert_eq!(
+            tick("enroll", JobState::Open, at(0), ENROLL_OPEN_TIMEOUT_MS + 1),
+            Tick::Set(JobState::Failed, Some("drone_timeout"))
+        );
+        assert!(sealed_ok("QUJDRA=="));
+        assert!(sealed_ok(&"A".repeat(MAX_SEALED)));
+        assert!(!sealed_ok(&"A".repeat(MAX_SEALED + 4)));
+        assert!(!sealed_ok("QUJD RA="));
+        assert!(!sealed_ok("QUJDRA"));
+        assert!(!sealed_ok(""));
+        assert!(!sealed_ok("QU=DRA=="));
+        assert!(uuid_ok("0189f7a2-1c3d-7e4f-8a9b-0c1d2e3f4a5b"));
+        assert!(!uuid_ok("0189f7a2-1c3d-7e4f-8a9b-0c1d2e3f4a5"));
+        assert!(!uuid_ok("agent-1"));
+        assert!(!uuid_ok("0189f7a2-1c3d-7e4f-8a9b-0c1d2e3f4a5g"));
+        for e in ENROLL_ERRORS {
+            assert!(JOB_ERRORS.contains(e), "{e}");
+        }
+        assert!(
+            code_stays("host_down") && code_stays("rate_limited") && code_stays("not_writable")
+        );
+        assert!(
+            !code_stays("stale_key") && !code_stays("wrong_account") && !code_stays("token_lost")
+        );
+        assert!(!code_stays("code_expired") && !code_stays("drone_timeout"));
     }
 
     const T0: i64 = 1_796_342_400_000; // 2026-12-04T00:00:00Z

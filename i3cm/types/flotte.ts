@@ -40,6 +40,33 @@ export class Agent {
   fleet!: Ref<Fleet, "agents">;
   /** The account meant for this agent: only it may register the agent's pane. */
   account?: Ref<AgentAccount, "flotteAgent">;
+  /** A copy of the bound account's `origin` (`module:<name>`, or empty for an account a tenant
+   * administrator made), written by `createAccount` and `linkAccount`: the pages choose their
+   * lines by it, and the drone the way a code is redeemed. */
+  accountOrigin?: string;
+  /** Ids of the agent and its member in the messaging module, as the account's sponsor named
+   * them to `linkAccount`; plain texts, never checked against that module. */
+  a2aAgent?: string;
+  a2aMember?: string;
+  /** The account (an id) whose call of `linkAccount` made the current assignment of
+   * `flotte:agent`; only it changes `a2aAgent`, `a2aMember` and `wakerDrone`. A text, never a
+   * reference: no reference of the module may stop deleting a person or an account. */
+  linkedBy?: string;
+  /** The drone account the sponsor named as the agent's waker (an id, as given). */
+  wakerDrone?: string;
+  /** False once the bound account is switched off; written by the schedule on a change only. */
+  accountActive?: boolean;
+  /** True once the account's sponsor is no longer `linkedBy`; written by the schedule on a
+   * change only, and only while the module can read the sponsor. */
+  sponsorChanged?: boolean;
+  /** The enrolment by a delivered code: `none`, `delivered`, `enrolled` or `failed`. */
+  enroll?: Enum<"none" | "delivered" | "enrolled" | "failed">;
+  /** Why the last enrolment failed (an error of the job), or `not_joined`. */
+  enrollError?: string;
+  /** The redemption code, sealed in the browser for the fleet's drone (at most 512 characters);
+   * emptied once used, refused or expired. */
+  sealedCode?: string;
+  sealedAt?: DateTime;
 }
 
 /** The one session of an agent, the same object across runs. Lies in the agent's room. The
@@ -93,7 +120,7 @@ export class Job {
   /** The input, at most 1,024 characters (`keys` only). */
   payload?: string;
   enter?: boolean;
-  error?: Enum<"pane_changed" | "host_down" | "rejected" | "not_running" | "drone_timeout" | "stale_key" | "code_expired">;
+  error?: Enum<"pane_changed" | "host_down" | "rejected" | "not_running" | "drone_timeout" | "stale_key" | "code_expired" | "wrong_account" | "not_writable" | "token_lost" | "rate_limited">;
   session!: Ref<Session, "jobs">;
   /** Whoever asked for the job. Optional: the reference ends when that account is deleted, and
    * a job never stops the deletion of a person or an account. */
