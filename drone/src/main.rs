@@ -4,15 +4,19 @@
 //! Further settings come from the environment (manual start):
 //! - `I3CM_FLOTTE_SOCKET`: the pane host's socket (default `/run/i3cm-flotte/panehost.sock`)
 //! - `I3CM_FLOTTE_FLEET`: the fleet's id (default: the one fleet the drone account is bound to)
+//! - `I3CM_FLOTTE_RECONCILE_S`: seconds between two reconciles (default 60; for tests)
 //!
 //! Exit codes: 0 after SIGTERM or SIGINT, 2 usage, 3 no fleet (or not bound, or retired), 4 no
-//! token accepted (also later, when the kernel keeps refusing it). Infrastructure errors at start
-//! are tried again.
+//! token accepted (also later, when the kernel keeps refusing it), 5 the module takes no drone of
+//! this version any more. Infrastructure errors at start are tried again.
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
-use i3cm_flotte_drone::{Config, DEFERRED_EVERY, Drone, EXIT_USAGE, LIST_EVERY, Stop, log};
+use i3cm_flotte_drone::{
+    Config, DEFERRED_EVERY, Drone, EXIT_USAGE, LIST_EVERY, Part, RECONCILE_EVERY, Stop, log,
+};
 
 fn usage() -> ! {
     eprintln!("usage: i3cm-flotte-drone --server URL --token-file FILE");
@@ -109,6 +113,12 @@ fn main() {
             .ok()
             .filter(|f| !f.is_empty()),
     };
+    let reconcile_every = std::env::var("I3CM_FLOTTE_RECONCILE_S")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(RECONCILE_EVERY);
     let drone = match Drone::connect(&cfg).and_then(|d| d.register().map(|_| d)) {
         Ok(d) => Arc::new(d),
         Err(stop) => end(stop),
@@ -137,9 +147,28 @@ fn main() {
             pacer.retry_wipes();
         }
     });
+    // the safety net: both filters read whole, and the fleet looked at, now and then
+    let reconciler = drone.clone();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(reconcile_every);
+            reconciler.reconcile();
+            if let Some(stop) = reconciler.stopped() {
+                end(stop);
+            }
+        }
+    });
+    // snapshots on their own event stream, jobs on this thread's
+    let screens = drone.clone();
+    std::thread::spawn(move || follow(&screens, Part::Screen));
+    follow(&drone, Part::Run)
+}
+
+/// Follows the event stream of a part's filter, until the drone ends.
+fn follow(drone: &Drone, part: Part) -> ! {
     let mut after = None;
     loop {
-        after = drone.poll(after);
+        after = drone.poll(part, after);
         if let Some(stop) = drone.stopped() {
             end(stop);
         }

@@ -1,10 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The control part of a fleet drone.
 //!
-//! It registers with the fleet module, waits for open jobs on the filter `flotte:jobs` (long
-//! poll), carries them to the pane host and reports their outcome, and reports the sessions'
-//! states from the pane host's listing (debounced, within the module's budget). It has no port of
-//! its own; it talks only to the kernel and to the pane host's socket.
+//! It registers with the fleet module, waits for open work at the sessions on two filters (long
+//! poll): `flotte:jobs` for the jobs of a session (part `flotte:Job`: start, stop, keys, enroll,
+//! wipe) and `flotte:screenJobs` for its snapshots (part `flotte:ScreenJob`). It carries them to
+//! the pane host and reports their outcome, and reports the sessions' states from the pane host's
+//! listing (debounced, within the module's budget). It has no port of its own; it talks only to
+//! the kernel and to the pane host's socket.
+//!
+//! A session carries at most one job and one snapshot request at a time; a newer one replaces the
+//! older and counts up its sequence number (`jobSeq`, `screenSeq`). The drone reads the session,
+//! claims the job with the sequence number it read and reports with it. When the job was replaced
+//! meanwhile (`flotte.job_taken`, `flotte.job_closed`), it reads the session again and takes what
+//! is open then, at most [`CONFLICT_ROUNDS`] times in a row. Everything it keeps of a job is keyed
+//! by session, part and sequence number ([`JobKey`]); before it tries a kept job again it reads
+//! the session, and drops the job silently when the part carries another one by then.
+//!
+//! Once per [`RECONCILE_EVERY`] it reads both filters whole (whatever the event streams said) and
+//! looks at its fleet: a fleet marked `stopped` gets a new `registerDrone`.
 //!
 //! Codes for the agents arrive sealed to the drone's key (made fresh at each start, see [`seal`]);
 //! the drone opens one only for the one call that hands it to the pane host. It takes at most one
@@ -22,12 +35,12 @@ pub mod seal;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use flotte_logic::rules::{self, Debounce};
-use flotte_logic::{AGENT, FLEET, JOB, SESSION, attr_i64, attr_str, first_ref, id_of};
+use flotte_logic::{AGENT, FLEET, JOB, SESSION, attr, attr_i64, attr_str, first_ref, id_of};
 use i3cm_core_client::{Client, Error, Reload, TokenCheck, idempotency_key, is_bearer_refused};
 use serde_json::{Value, json};
 
@@ -35,7 +48,12 @@ use panehost::{HostError, PaneHost, Redeemed};
 use seal::SealKey;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The filter of sessions with an open job.
 pub const JOBS_FILTER: &str = "flotte:jobs";
+/// The filter of sessions with an open snapshot request.
+pub const SCREEN_FILTER: &str = "flotte:screenJobs";
+/// The part type of a session's snapshot request.
+pub const SCREEN_JOB: &str = "flotte:ScreenJob";
 /// Seconds of one long poll.
 pub const WAIT_S: u32 = 30;
 /// How often the pane host's listing is read.
@@ -44,6 +62,12 @@ pub const LIST_EVERY: Duration = Duration::from_secs(2);
 pub const TOKEN_EVERY: Duration = Duration::from_secs(60);
 /// How often the open jobs are read while the kernel has no event stream to spare.
 pub const SCAN_EVERY: Duration = Duration::from_secs(5);
+/// How often both filters are read whole and the fleet is looked at, events or not.
+pub const RECONCILE_EVERY: Duration = Duration::from_secs(60);
+/// How often in a row a session is read again after its job was replaced under the drone.
+pub const CONFLICT_ROUNDS: u32 = 5;
+/// How often a claim or report is repeated after the kernel's `version.changed`.
+pub const VERSION_RETRIES: u32 = 3;
 /// How long after typing the screen is read for the job's outcome.
 pub const KEYS_SETTLE: Duration = Duration::from_secs(1);
 /// Longest pause between two attempts at start.
@@ -64,6 +88,7 @@ pub const LIST_PAGE: usize = 500;
 pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_FLEET: i32 = 3;
 pub const EXIT_TOKEN: i32 = 4;
+pub const EXIT_OUTDATED: i32 = 5;
 
 /// How the drone ends.
 #[derive(Debug)]
@@ -72,6 +97,8 @@ pub enum Stop {
     Token(String),
     /// no fleet, not bound, or retired
     Fleet(String),
+    /// the module takes no drone of this version any more
+    Outdated(String),
 }
 
 impl Stop {
@@ -79,6 +106,7 @@ impl Stop {
         match self {
             Stop::Token(_) => EXIT_TOKEN,
             Stop::Fleet(_) => EXIT_FLEET,
+            Stop::Outdated(_) => EXIT_OUTDATED,
         }
     }
 }
@@ -88,6 +116,7 @@ impl std::fmt::Display for Stop {
         match self {
             Stop::Token(m) => write!(f, "no token accepted: {m}"),
             Stop::Fleet(m) => write!(f, "fleet: {m}"),
+            Stop::Outdated(m) => write!(f, "drone version {VERSION} outdated: {m}"),
         }
     }
 }
@@ -106,6 +135,10 @@ pub fn log(msg: &str) {
     );
 }
 
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// What the drone knows of one agent and its session.
 #[derive(Debug, Clone)]
 pub struct Agent {
@@ -116,6 +149,307 @@ pub struct Agent {
     pub profile: String,
     pub debounce: Debounce,
 }
+
+// ---------------------------------------------------------------------------------------------
+// Jobs as parts of the session
+
+/// The two kinds of work a session carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Part {
+    /// `flotte:Job`: start, stop, keys, enroll, wipe; claimed, then reported
+    Run,
+    /// `flotte:ScreenJob`: a snapshot; reported without a claim
+    Screen,
+}
+
+impl Part {
+    pub const ALL: [Part; 2] = [Part::Run, Part::Screen];
+
+    /// The name in `reportJob`'s `part`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Part::Run => "run",
+            Part::Screen => "screen",
+        }
+    }
+
+    pub fn type_name(self) -> &'static str {
+        match self {
+            Part::Run => JOB,
+            Part::Screen => SCREEN_JOB,
+        }
+    }
+
+    pub fn filter(self) -> &'static str {
+        match self {
+            Part::Run => JOBS_FILTER,
+            Part::Screen => SCREEN_FILTER,
+        }
+    }
+
+    /// The listing's `where` for the open ones, as it goes into the query.
+    pub fn open_where(self) -> &'static str {
+        match self {
+            Part::Run => "jobState%20%3D%20%27open%27",
+            Part::Screen => "screenState%20%3D%20%27open%27",
+        }
+    }
+
+    fn prefix(self) -> &'static str {
+        match self {
+            Part::Run => "job",
+            Part::Screen => "screen",
+        }
+    }
+
+    /// What the open ones are called in the trace.
+    fn what(self) -> &'static str {
+        match self {
+            Part::Run => "jobs",
+            Part::Screen => "snapshots",
+        }
+    }
+}
+
+/// One job: the session that carries it, the part, its sequence number there and when it was
+/// requested. Two jobs with the same key are the same job.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct JobKey {
+    pub session: String,
+    pub part: Part,
+    pub seq: i64,
+    pub requested_at: String,
+}
+
+/// A job's place: session, part, sequence number.
+pub type Slot = (String, Part, i64);
+
+impl JobKey {
+    pub fn slot(&self) -> Slot {
+        (self.session.clone(), self.part, self.seq)
+    }
+
+    pub fn claim_key(&self) -> String {
+        idempotency_key(&[
+            "flotte",
+            "claimJob",
+            &self.session,
+            &self.seq.to_string(),
+            &self.requested_at,
+        ])
+    }
+
+    pub fn report_key(&self, outcome: &str) -> String {
+        idempotency_key(&[
+            "flotte",
+            "reportJob",
+            &self.session,
+            self.part.name(),
+            &self.seq.to_string(),
+            &self.requested_at,
+            outcome,
+        ])
+    }
+
+    pub fn claim_body(&self) -> Value {
+        json!({ "job": self.session, "seq": self.seq })
+    }
+
+    /// `reportJob`'s parameters: the outcome with the job's key.
+    pub fn report_body(&self, outcome: Value) -> Value {
+        let mut body = match outcome {
+            Value::Object(m) => Value::Object(m),
+            _ => json!({}),
+        };
+        body["job"] = json!(self.session);
+        body["part"] = json!(self.part.name());
+        body["seq"] = json!(self.seq);
+        body
+    }
+}
+
+impl std::fmt::Display for JobKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}#{}", self.session, self.part.name(), self.seq)
+    }
+}
+
+/// A part of a session as read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartView {
+    pub key: JobKey,
+    pub state: String,
+    /// the job's kind; `screen` for a snapshot
+    pub kind: String,
+    pub pane_ref: String,
+}
+
+fn text_of(v: &Value) -> String {
+    v.as_str()
+        .map(String::from)
+        .unwrap_or_else(|| v.to_string())
+}
+
+/// The part of a session object as the kernel answers it; none when the session does not carry
+/// it (or carries it without a sequence number).
+pub fn part_view(session: &Value, part: Part) -> Option<PartView> {
+    let id = id_of(session);
+    if id.is_empty() {
+        return None;
+    }
+    let t = part.type_name();
+    let name = |n: &str| format!("{}{n}", part.prefix());
+    let seq = attr_i64(session, t, &name("Seq"))?;
+    let requested_at = attr(session, t, &name("RequestedAt"))
+        .map(text_of)
+        .unwrap_or_default();
+    let kind = match part {
+        Part::Run => attr_str(session, t, "jobKind"),
+        Part::Screen => "screen".to_string(),
+    };
+    Some(PartView {
+        key: JobKey {
+            session: id,
+            part,
+            seq,
+            requested_at,
+        },
+        state: attr_str(session, t, &name("State")),
+        kind,
+        pane_ref: attr_str(session, t, &name("PaneRef")),
+    })
+}
+
+/// Whether a kept job is still the one the session carries, in one of `states`.
+pub fn still_current(key: &JobKey, read: Option<&PartView>, states: &[&str]) -> bool {
+    read.is_some_and(|v| v.key == *key && states.contains(&v.state.as_str()))
+}
+
+/// Sorts kept jobs by the sessions as read (by id; a session not among them is gone): the ones
+/// still current in one of `states`, as read now, and the ones to drop.
+pub fn sift(
+    kept: &[JobKey],
+    sessions: &BTreeMap<String, Value>,
+    states: &[&str],
+) -> (Vec<PartView>, Vec<JobKey>) {
+    let (mut keep, mut drop) = (Vec::new(), Vec::new());
+    for k in kept {
+        let read = sessions.get(&k.session).and_then(|s| part_view(s, k.part));
+        if still_current(k, read.as_ref(), states) {
+            keep.extend(read);
+        } else {
+            drop.push(k.clone());
+        }
+    }
+    (keep, drop)
+}
+
+/// What to do after the kernel answered `version.changed` to a claim or report.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AfterVersionChanged {
+    /// the job is still the session's: the same call again (the same key is safe)
+    Again,
+    /// the session carries another job now: as after `job_taken` or `job_closed`
+    Superseded,
+    /// tried often enough
+    GiveUp,
+}
+
+/// `tries`: the repeats made so far; `read`: the part as read again (`Err` when the session could
+/// not be read).
+pub fn after_version_changed(
+    tries: u32,
+    ours: &JobKey,
+    read: Result<Option<&PartView>, ()>,
+) -> AfterVersionChanged {
+    if tries >= VERSION_RETRIES {
+        return AfterVersionChanged::GiveUp;
+    }
+    match read {
+        Err(()) => AfterVersionChanged::Again,
+        Ok(Some(v)) if v.key == *ours => AfterVersionChanged::Again,
+        Ok(_) => AfterVersionChanged::Superseded,
+    }
+}
+
+/// Whether an error says that the job was replaced under the drone.
+pub fn is_conflict(error_id: &str) -> bool {
+    matches!(error_id, "flotte.job_taken" | "flotte.job_closed")
+}
+
+/// What the drone keeps of the jobs it works on: the ones in hand (never twice at once), the last
+/// one claimed or reported per session and part (a late read of it as open is not taken again),
+/// and the rounds of reading a session again after a conflict.
+#[derive(Debug, Default)]
+pub struct Book {
+    busy: BTreeSet<Slot>,
+    taken: BTreeMap<(String, Part), (i64, String)>,
+    conflicts: BTreeMap<String, u32>,
+}
+
+impl Book {
+    /// Takes the job in hand; false when it is in hand already or was taken before.
+    pub fn begin(&mut self, k: &JobKey) -> bool {
+        if self.busy.contains(&k.slot())
+            || self.taken.get(&(k.session.clone(), k.part))
+                == Some(&(k.seq, k.requested_at.clone()))
+        {
+            return false;
+        }
+        self.busy.insert(k.slot());
+        true
+    }
+
+    pub fn end(&mut self, k: &JobKey) {
+        self.busy.remove(&k.slot());
+    }
+
+    /// The job was claimed (or, a snapshot, reported).
+    pub fn taken(&mut self, k: &JobKey) {
+        self.taken
+            .insert((k.session.clone(), k.part), (k.seq, k.requested_at.clone()));
+    }
+
+    /// One more conflict at the session; whether it may be read again.
+    pub fn conflict(&mut self, session: &str) -> bool {
+        let n = self.conflicts.entry(session.to_string()).or_insert(0);
+        *n += 1;
+        *n <= CONFLICT_ROUNDS
+    }
+
+    /// A claim or report at the session went through: the rounds start anew.
+    pub fn succeeded(&mut self, session: &str) {
+        self.conflicts.remove(session);
+    }
+}
+
+/// Whether to log an error now: once per error id in a row.
+pub fn first_time(last: &mut Option<String>, error_id: &str) -> bool {
+    if last.as_deref() == Some(error_id) {
+        return false;
+    }
+    *last = Some(error_id.to_string());
+    true
+}
+
+/// What follows a claim or report.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Next {
+    Done,
+    /// the job was replaced: read the session again
+    Reread,
+}
+
+/// The answer to a claim or report.
+#[derive(Debug)]
+enum Answer {
+    Ok(Value),
+    Conflict,
+    Failed,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pacing and outcomes
 
 /// Paces a kind of job: at most one per `every`. The clock is passed in, so it can be tested.
 #[derive(Debug, Clone)]
@@ -196,7 +530,7 @@ impl EnrollTurn {
 /// A claimed enrolment job on its way to the enrolment worker. It holds the code only sealed.
 #[derive(Debug)]
 struct Enrolment {
-    job: String,
+    job: JobKey,
     agent_id: String,
     name: String,
     slot: i64,
@@ -271,7 +605,7 @@ pub fn wipe_try(r: Result<(), HostError>) -> WipeTry {
 /// A claimed wipe the pane host could not carry out yet.
 #[derive(Debug, Clone)]
 struct PendingWipe {
-    session: String,
+    requested_at: String,
     name: String,
     since: Instant,
 }
@@ -294,20 +628,26 @@ pub struct Drone {
     token_read: Mutex<Instant>,
     /// why the drone ends, once it knows
     stop: Mutex<Option<Stop>>,
-    /// reading the open jobs every few seconds instead of waiting for events
-    scanning: Mutex<bool>,
+    /// the parts whose open jobs are read every few seconds instead of waiting for events
+    scanning: Mutex<BTreeSet<Part>>,
     /// the key codes are sealed to; made at start, never stored
     seal: SealKey,
+    /// the parameters of the last `registerDrone` that went through
+    registration: Mutex<Option<Value>>,
+    /// the last error of registering again, logged once
+    register_error: Mutex<Option<String>>,
+    /// the jobs in hand, the last ones taken, the rounds after conflicts
+    book: Mutex<Book>,
     /// one enrolment job per [`ENROLL_EVERY`], none while one is redeemed
     enroll_turn: Mutex<EnrollTurn>,
-    /// open enrolment jobs that came before their turn
-    deferred: Mutex<BTreeSet<String>>,
+    /// open enrolment jobs that came before their turn, with when they were requested
+    deferred: Mutex<BTreeMap<Slot, String>>,
     /// claimed enrolment jobs to the enrolment worker
     enrolments: Mutex<Sender<Enrolment>>,
     /// taken by the enrolment worker when it starts
     enrolments_in: Mutex<Option<Receiver<Enrolment>>>,
-    /// claimed wipes to try again, by job id
-    wipes: Mutex<BTreeMap<String, PendingWipe>>,
+    /// claimed wipes to try again
+    wipes: Mutex<BTreeMap<Slot, PendingWipe>>,
 }
 
 /// Lists the ids of a type's objects, page by page.
@@ -361,6 +701,11 @@ pub fn batch(client: &Client, ids: &[String]) -> Result<Vec<Value>, Error> {
     Ok(out)
 }
 
+/// Objects by id.
+fn by_id(objects: Vec<Value>) -> BTreeMap<String, Value> {
+    objects.into_iter().map(|o| (id_of(&o), o)).collect()
+}
+
 fn pause(attempt: &mut u32) {
     let s = Duration::from_secs(1u64 << (*attempt).min(5)).min(RETRY_MAX);
     *attempt += 1;
@@ -369,6 +714,18 @@ fn pause(attempt: &mut u32) {
 
 fn is_auth(e: &Error) -> bool {
     is_bearer_refused(e) || matches!(e, Error::Auth { status: 401, .. })
+}
+
+/// Takes a job in hand for as long as it lives.
+struct InHand<'a> {
+    book: &'a Mutex<Book>,
+    key: JobKey,
+}
+
+impl Drop for InHand<'_> {
+    fn drop(&mut self) {
+        lock(self.book).end(&self.key);
+    }
 }
 
 impl Drone {
@@ -446,10 +803,13 @@ impl Drone {
             agents: Mutex::new(BTreeMap::new()),
             token_read: Mutex::new(Instant::now()),
             stop: Mutex::new(None),
-            scanning: Mutex::new(false),
+            scanning: Mutex::new(BTreeSet::new()),
             seal: SealKey::generate(),
+            registration: Mutex::new(None),
+            register_error: Mutex::new(None),
+            book: Mutex::new(Book::default()),
             enroll_turn: Mutex::new(EnrollTurn::new(ENROLL_EVERY)),
-            deferred: Mutex::new(BTreeSet::new()),
+            deferred: Mutex::new(BTreeMap::new()),
             enrolments: Mutex::new(enrolments),
             enrolments_in: Mutex::new(Some(enrolments_in)),
             wipes: Mutex::new(BTreeMap::new()),
@@ -458,11 +818,11 @@ impl Drone {
 
     /// Why the drone ends, once a lasting refusal said so.
     pub fn stopped(&self) -> Option<Stop> {
-        self.stop.lock().unwrap_or_else(|p| p.into_inner()).take()
+        lock(&self.stop).take()
     }
 
     fn give_up(&self, s: Stop) {
-        let mut stop = self.stop.lock().unwrap_or_else(|p| p.into_inner());
+        let mut stop = lock(&self.stop);
         if stop.is_none() {
             *stop = Some(s);
         }
@@ -470,7 +830,7 @@ impl Drone {
 
     /// Reads the token file; whether a new token was taken.
     fn reload_token(&self) -> bool {
-        *self.token_read.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
+        *lock(&self.token_read) = Instant::now();
         match self.client.reload_token_file(&self.token_file) {
             Ok(Reload::Taken) => match self.client.confirm_token() {
                 Ok(TokenCheck::RolledBack) => {
@@ -506,12 +866,7 @@ impl Drone {
 
     /// Reads the token file when it is due.
     pub fn token_due(&self) {
-        let due = self
-            .token_read
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .elapsed()
-            >= TOKEN_EVERY;
+        let due = lock(&self.token_read).elapsed() >= TOKEN_EVERY;
         if due {
             let _ = self.reload_token();
         }
@@ -532,45 +887,25 @@ impl Drone {
                 self.give_up(Stop::Token(e.to_string()));
             }
         }
-        if let Err(e) = &r
-            && ["flotte.not_bound", "flotte.fleet_retired"].contains(&e.error_id())
-        {
-            self.give_up(Stop::Fleet(e.to_string()));
+        if let Err(e) = &r {
+            match e.error_id() {
+                "flotte.not_bound" | "flotte.fleet_retired" => {
+                    self.give_up(Stop::Fleet(e.to_string()))
+                }
+                "flotte.drone_outdated" => self.give_up(Stop::Outdated(e.to_string())),
+                _ => {}
+            }
         }
         r.map(|x| x.body)
     }
 
-    /// `registerDrone` with the pane host's profiles; fills the agent table. Other errors than a
-    /// refused token, an unbound or a retired fleet are tried again.
-    pub fn register(&self) -> Result<(), Stop> {
-        let mut attempt = 0;
-        let (v, profiles) = loop {
-            let profiles = self.host.profiles().unwrap_or_else(|e| {
-                log(&format!("profiles: {e}"));
-                Vec::new()
-            });
-            let started = now_ms().to_string();
-            let key = idempotency_key(&["flotte", "registerDrone", &self.fleet, &started]);
-            let r = self.op(
-                "registerDrone",
-                json!({ "fleet": self.fleet, "profiles": profiles, "droneVersion": VERSION, "sealKey": self.seal.public_b64() }),
-                &key,
-            );
-            match r {
-                Ok(v) => break (v, profiles),
-                Err(e) if is_auth(&e) => return Err(Stop::Token(e.to_string())),
-                Err(e) if ["flotte.not_bound", "flotte.fleet_retired"].contains(&e.error_id()) => {
-                    return Err(Stop::Fleet(e.to_string()));
-                }
-                Err(e) => {
-                    log(&format!("registerDrone: {e}; trying again"));
-                    pause(&mut attempt);
-                }
-            }
-        };
-        // a refusal during the attempts that was not lasting is forgotten
-        self.stop.lock().unwrap_or_else(|p| p.into_inner()).take();
-        let mut agents = self.agents.lock().unwrap_or_else(|p| p.into_inner());
+    /// One `registerDrone`; on success the agent table is filled from the answer.
+    fn register_with(&self, body: &Value) -> Result<(), Error> {
+        let started = now_ms().to_string();
+        let key = idempotency_key(&["flotte", "registerDrone", &self.fleet, &started]);
+        let v = self.op("registerDrone", body.clone(), &key)?;
+        *lock(&self.registration) = Some(body.clone());
+        let mut agents = lock(&self.agents);
         agents.clear();
         for s in v
             .get("sessions")
@@ -592,19 +927,46 @@ impl Drone {
         log(&format!(
             "registered with {} agent(s), {} profile(s)",
             agents.len(),
-            profiles.len()
+            body.get("profiles")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len)
         ));
+        Ok(())
+    }
+
+    /// `registerDrone` with the pane host's profiles; fills the agent table. Other errors than a
+    /// refused token, an unbound or a retired fleet, or an outdated drone are tried again.
+    pub fn register(&self) -> Result<(), Stop> {
+        let mut attempt = 0;
+        loop {
+            let profiles = self.host.profiles().unwrap_or_else(|e| {
+                log(&format!("profiles: {e}"));
+                Vec::new()
+            });
+            let body = json!({ "fleet": self.fleet, "profiles": profiles, "droneVersion": VERSION, "sealKey": self.seal.public_b64() });
+            match self.register_with(&body) {
+                Ok(()) => break,
+                Err(e) if is_auth(&e) => return Err(Stop::Token(e.to_string())),
+                Err(e) if ["flotte.not_bound", "flotte.fleet_retired"].contains(&e.error_id()) => {
+                    return Err(Stop::Fleet(e.to_string()));
+                }
+                Err(e) if e.error_id() == "flotte.drone_outdated" => {
+                    return Err(Stop::Outdated(e.to_string()));
+                }
+                Err(e) => {
+                    log(&format!("registerDrone: {e}; trying again"));
+                    pause(&mut attempt);
+                }
+            }
+        }
+        // a refusal during the attempts that was not lasting is forgotten
+        lock(&self.stop).take();
         Ok(())
     }
 
     /// The agent of a session, read from the kernel when the drone does not know it yet.
     pub fn agent_of(&self, session: &str) -> Option<Agent> {
-        if let Some(a) = self
-            .agents
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(session)
-        {
+        if let Some(a) = lock(&self.agents).get(session) {
             return Some(a.clone());
         }
         let s = batch(&self.client, &[session.to_string()])
@@ -630,21 +992,93 @@ impl Drone {
         if !rules::name_ok(&agent.name) {
             return None;
         }
-        self.agents
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(session.to_string(), agent.clone());
+        lock(&self.agents).insert(session.to_string(), agent.clone());
         Some(agent)
     }
 
-    fn report(&self, job: &str, outcome: Value) {
-        let done = outcome.get("outcome").and_then(Value::as_str).unwrap_or("");
-        let key = idempotency_key(&["flotte", "reportJob", job, done]);
-        let mut body = outcome;
-        body["job"] = json!(job);
-        match self.op("reportJob", body, &key) {
-            Ok(_) => {}
-            Err(e) => log(&format!("reportJob {job}: {e}")),
+    /// Reads one session with its references; `None` when it is gone or not readable.
+    fn read_session(&self, session: &str) -> Result<Option<Value>, Error> {
+        Ok(batch(&self.client, &[session.to_string()])?
+            .into_iter()
+            .find(|o| id_of(o) == session))
+    }
+
+    /// A claim or report of a job. After `version.changed` the session is read again: while it
+    /// still carries the job, the call is repeated with the same key, at most
+    /// [`VERSION_RETRIES`] times.
+    fn job_call(&self, op: &str, key: &JobKey, body: Value, idem: &str) -> Answer {
+        let mut tries = 0;
+        loop {
+            match self.op(op, body.clone(), idem) {
+                Ok(v) => {
+                    lock(&self.book).succeeded(&key.session);
+                    return Answer::Ok(v);
+                }
+                Err(e) if is_conflict(e.error_id()) => {
+                    log(&format!("{op} {key}: {}", e.error_id()));
+                    return Answer::Conflict;
+                }
+                Err(e) if e.error_id() == "version.changed" => {
+                    let read = self
+                        .read_session(&key.session)
+                        .map(|o| o.and_then(|o| part_view(&o, key.part)))
+                        .map_err(|_| ());
+                    match after_version_changed(
+                        tries,
+                        key,
+                        read.as_ref().map(Option::as_ref).map_err(|_| ()),
+                    ) {
+                        AfterVersionChanged::Again => tries += 1,
+                        AfterVersionChanged::Superseded => {
+                            log(&format!("{op} {key}: version.changed, job replaced"));
+                            return Answer::Conflict;
+                        }
+                        AfterVersionChanged::GiveUp => {
+                            log(&format!("{op} {key}: {e}"));
+                            return Answer::Failed;
+                        }
+                    }
+                }
+                Err(e) => {
+                    log(&format!("{op} {key}: {e}"));
+                    return Answer::Failed;
+                }
+            }
+        }
+    }
+
+    /// Claims a job; the claim's answer, or what to do instead.
+    fn claim(&self, key: &JobKey) -> Result<Value, Next> {
+        match self.job_call("claimJob", key, key.claim_body(), &key.claim_key()) {
+            Answer::Ok(v) => {
+                lock(&self.book).taken(key);
+                Ok(v)
+            }
+            Answer::Conflict => Err(Next::Reread),
+            Answer::Failed => Err(Next::Done),
+        }
+    }
+
+    fn report(&self, key: &JobKey, outcome: Value) -> Next {
+        let done = outcome
+            .get("outcome")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        match self.job_call(
+            "reportJob",
+            key,
+            key.report_body(outcome),
+            &key.report_key(&done),
+        ) {
+            Answer::Ok(_) => {
+                if key.part == Part::Screen {
+                    lock(&self.book).taken(key);
+                }
+                Next::Done
+            }
+            Answer::Conflict => Next::Reread,
+            Answer::Failed => Next::Done,
         }
     }
 
@@ -661,48 +1095,93 @@ impl Drone {
         }
     }
 
-    fn claim(&self, job: &str) -> Option<Value> {
-        let key = idempotency_key(&["flotte", "claimJob", job]);
-        match self.op("claimJob", json!({ "job": job }), &key) {
-            Ok(v) => Some(v),
+    /// Handles what is open at a session as read, for the given parts. When a job was replaced
+    /// under the drone, the session is read again and what is open then is handled, at most
+    /// [`CONFLICT_ROUNDS`] times in a row.
+    pub fn handle_session(&self, session: &Value, parts: &[Part]) {
+        let id = id_of(session);
+        let mut current = session.clone();
+        let mut parts = parts;
+        loop {
+            let mut again = false;
+            for &p in parts {
+                if let Some(v) = part_view(&current, p)
+                    && v.state == "open"
+                    && self.handle_part(&v) == Next::Reread
+                {
+                    again = true;
+                }
+            }
+            if !again {
+                return;
+            }
+            match self.read_again(&id) {
+                Some(o) => current = o,
+                None => return,
+            }
+            parts = &Part::ALL[..];
+        }
+    }
+
+    /// After a conflict: the session read again, unless it was read often enough in a row.
+    fn read_again(&self, session: &str) -> Option<Value> {
+        if !lock(&self.book).conflict(session) {
+            log(&format!(
+                "session {session}: jobs replaced {CONFLICT_ROUNDS} times in a row; giving up for now"
+            ));
+            return None;
+        }
+        match self.read_session(session) {
+            Ok(o) => o,
             Err(e) => {
-                log(&format!("claimJob {job}: {}", e.error_id()));
+                log(&format!("session {session}: {e}"));
                 None
             }
         }
     }
 
-    /// Carries one open job out.
-    pub fn handle_job(&self, job: &Value) {
-        let id = id_of(job);
-        if attr_str(job, JOB, "state") != "open" {
-            return;
+    /// After a conflict outside [`Drone::handle_session`]: reads the session again and handles
+    /// what is open.
+    fn after_conflict(&self, session: &str) {
+        if let Some(o) = self.read_again(session) {
+            self.handle_session(&o, &Part::ALL);
         }
-        let kind = attr_str(job, JOB, "kind");
-        let Some(session) = first_ref(job, "session") else {
-            return;
+    }
+
+    /// Carries one open job out, unless it is in hand already or was taken before.
+    fn handle_part(&self, v: &PartView) -> Next {
+        let key = &v.key;
+        if !lock(&self.book).begin(key) {
+            return Next::Done;
+        }
+        let _in_hand = InHand {
+            book: &self.book,
+            key: key.clone(),
         };
-        let Some(agent) = self.agent_of(&session) else {
-            log(&format!("job {id}: session {session} unknown"));
-            return;
+        let session = &key.session;
+        let Some(agent) = self.agent_of(session) else {
+            log(&format!("job {key}: session unknown"));
+            return Next::Done;
         };
-        let job_ref = attr_str(job, JOB, "paneRef");
-        match kind.as_str() {
-            "screen" => {
-                let outcome = if job_ref.is_empty() {
-                    Self::failed("not_running")
-                } else {
-                    match self.host.capture(&agent.name, &job_ref) {
-                        Ok(c) => {
-                            json!({ "outcome": "done", "screen": c.content, "paneRef": job_ref })
-                        }
-                        Err(e) => Self::host_failure(&e),
+        if key.part == Part::Screen {
+            let outcome = if v.pane_ref.is_empty() {
+                Self::failed("not_running")
+            } else {
+                match self.host.capture(&agent.name, &v.pane_ref) {
+                    Ok(c) => {
+                        json!({ "outcome": "done", "screen": c.content, "paneRef": v.pane_ref })
                     }
-                };
-                self.report(&id, outcome);
-            }
+                    Err(e) => Self::host_failure(&e),
+                }
+            };
+            return self.report(key, outcome);
+        }
+        match v.kind.as_str() {
             "start" => {
-                let Some(c) = self.claim(&id) else { return };
+                let c = match self.claim(key) {
+                    Ok(c) => c,
+                    Err(n) => return n,
+                };
                 // ids of the kernel, no secrets: the agent registers its pane with them
                 let text = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("").to_string();
                 let (sid, account) = (text("session"), text("account"));
@@ -721,20 +1200,20 @@ impl Drone {
                         if !started.registered {
                             // only in the trace: the page sees it on the session's reference
                             log(&format!(
-                                "start {id}: pane of {} not registered ({})",
+                                "start {key}: pane of {} not registered ({})",
                                 agent.name, started.reason
                             ));
                         }
-                        self.set_reported(&session, "running", &started.pane_ref);
+                        self.set_reported(session, "running", &started.pane_ref);
                         json!({ "outcome": "done", "state": "running", "paneRef": started.pane_ref })
                     }
                     Err(e) => Self::host_failure(&e),
                 };
-                self.report(&id, outcome);
+                self.report(key, outcome)
             }
             "stop" => {
-                if self.claim(&id).is_none() {
-                    return;
+                if let Err(n) = self.claim(key) {
+                    return n;
                 }
                 let outcome = match self.host.stop(&agent.name) {
                     Ok(()) => json!({ "outcome": "done" }),
@@ -742,12 +1221,15 @@ impl Drone {
                     Err(e) => Self::host_failure(&e),
                 };
                 if outcome["outcome"] == "done" {
-                    self.set_reported(&session, "stopped", "");
+                    self.set_reported(session, "stopped", "");
                 }
-                self.report(&id, outcome);
+                self.report(key, outcome)
             }
             "keys" => {
-                let Some(c) = self.claim(&id) else { return };
+                let c = match self.claim(key) {
+                    Ok(c) => c,
+                    Err(n) => return n,
+                };
                 let payload = c.get("payload").and_then(Value::as_str).unwrap_or("");
                 let enter = c.get("enter").and_then(Value::as_bool).unwrap_or(false);
                 let pane_ref = c.get("paneRef").and_then(Value::as_str).unwrap_or("");
@@ -767,14 +1249,14 @@ impl Drone {
                         Err(e) => Self::host_failure(&e),
                     }
                 };
-                self.report(&id, outcome);
+                self.report(key, outcome)
             }
             "wipe" => {
-                if self.claim(&id).is_none() {
-                    return;
+                if let Err(n) = self.claim(key) {
+                    return n;
                 }
                 let pending = PendingWipe {
-                    session: session.clone(),
+                    requested_at: key.requested_at.clone(),
                     name: agent.name.clone(),
                     since: Instant::now(),
                 };
@@ -785,45 +1267,42 @@ impl Drone {
                 } else {
                     self.host.remove(&agent.name)
                 };
-                self.wipe_tried(&id, pending, wipe_try(r));
+                self.wipe_tried(key, pending, wipe_try(r))
             }
-            "enroll" => self.enroll(&id, &agent),
-            _ => {}
+            "enroll" => self.enroll(key, &agent),
+            other => {
+                log(&format!("job {key}: unknown kind {other:?}"));
+                Next::Done
+            }
         }
     }
 
     /// An enrolment job: claimed only in its turn (else kept for later) and handed to the
     /// enrolment worker. Without a worker (it ended) the job is carried out here.
-    fn enroll(&self, id: &str, agent: &Agent) {
+    fn enroll(&self, key: &JobKey, agent: &Agent) -> Next {
         let previous = {
-            let mut turn = self.enroll_turn.lock().unwrap_or_else(|p| p.into_inner());
+            let mut turn = lock(&self.enroll_turn);
             match turn.take(Instant::now()) {
                 Ok(p) => p,
                 Err(()) => {
-                    self.deferred
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert(id.to_string());
-                    return;
+                    lock(&self.deferred).insert(key.slot(), key.requested_at.clone());
+                    return Next::Done;
                 }
             }
         };
-        let claimed = self.claim(id);
-        self.deferred
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(id);
-        let Some(c) = claimed else {
-            self.enroll_turn
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .give_back(previous);
-            return;
+        let claimed = self.claim(key);
+        lock(&self.deferred).remove(&key.slot());
+        let c = match claimed {
+            Ok(c) => c,
+            Err(n) => {
+                lock(&self.enroll_turn).give_back(previous);
+                return n;
+            }
         };
         let text = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let of_agent = |k: &str| c.get("agent").and_then(|a| a.get(k));
         let task = Enrolment {
-            job: id.to_string(),
+            job: key.clone(),
             agent_id: of_agent("id")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
@@ -841,51 +1320,46 @@ impl Drone {
             via: text("via"),
             sealed: text("sealed"),
         };
-        let sent = self
-            .enrolments
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .send(task);
+        let sent = lock(&self.enrolments).send(task);
         if let Err(back) = sent {
             log(&format!(
-                "enroll {id}: no enrolment worker; carrying it out here"
+                "enroll {key}: no enrolment worker; carrying it out here"
             ));
-            self.carry_enrolment(back.0);
+            return self.carry_enrolment(back.0);
         }
+        Next::Done
     }
 
     /// The enrolment worker: carries out the claimed enrolment jobs one after the other, until
     /// the drone ends (a redemption still running then is abandoned). Run it on a thread of its
     /// own; a second call returns at once.
     pub fn run_enrolments(&self) {
-        let Some(jobs) = self
-            .enrolments_in
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-        else {
+        let Some(jobs) = lock(&self.enrolments_in).take() else {
             return;
         };
         for task in jobs {
-            self.carry_enrolment(task);
+            let session = task.job.session.clone();
+            if self.carry_enrolment(task) == Next::Reread {
+                self.after_conflict(&session);
+            }
         }
     }
 
-    /// Opens the code, has the pane host redeem it and reports the enroller's exit code; then
-    /// the turn is free again (also if this panics). The code lives only in a buffer that is
-    /// wiped when dropped, and is in no trace.
-    fn carry_enrolment(&self, task: Enrolment) {
+    /// Opens the code, has the pane host redeem it and reports the enroller's exit code with the
+    /// job's own sequence number; then the turn is free again (also if this panics). The code
+    /// lives only in a buffer that is wiped when dropped, and is in no trace.
+    fn carry_enrolment(&self, task: Enrolment) -> Next {
         struct Free<'a>(&'a Mutex<EnrollTurn>);
         impl Drop for Free<'_> {
             fn drop(&mut self) {
-                self.0.lock().unwrap_or_else(|p| p.into_inner()).done();
+                lock(self.0).done();
             }
         }
         let _free = Free(&self.enroll_turn);
-        let (id, name) = (&task.job, &task.name);
+        let (key, name) = (&task.job, &task.name);
         let outcome = match self.seal.open(&task.sealed, &task.agent_id) {
             Err(e) => {
-                log(&format!("enroll {id}: the code cannot be opened ({e:?})"));
+                log(&format!("enroll {key}: the code cannot be opened ({e:?})"));
                 Self::failed("stale_key")
             }
             Ok(code) => {
@@ -895,100 +1369,135 @@ impl Drone {
                 drop(code);
                 match r {
                     Ok(r) => {
-                        log(&format!("enroll {id}: {name}: enroller exit {}", r.exit));
+                        log(&format!("enroll {key}: {name}: enroller exit {}", r.exit));
                         enroll_outcome(r)
                     }
                     Err(e) => {
-                        log(&format!("enroll {id}: {name}: {e}"));
+                        log(&format!("enroll {key}: {name}: {e}"));
                         enroll_host_failure(&e)
                     }
                 }
             }
         };
-        self.report(id, outcome);
+        self.report(key, outcome)
     }
 
-    /// Looks at the deferred enrolment jobs again once their turn has come: a job still open is
-    /// carried out, one that is gone or no longer open is forgotten.
-    pub fn retry_deferred(&self) {
-        let ids: Vec<String> = self
-            .deferred
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+    /// Reads the sessions of kept jobs; `None` when they could not be read.
+    fn read_sessions(&self, keys: &[JobKey]) -> Option<BTreeMap<String, Value>> {
+        let ids: Vec<String> = keys
             .iter()
-            .cloned()
+            .map(|k| k.session.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect();
-        if ids.is_empty()
-            || !self
-                .enroll_turn
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .ready(Instant::now())
-        {
+        match batch(&self.client, &ids) {
+            Ok(objects) => Some(by_id(objects)),
+            Err(e) => {
+                log(&format!("sessions of kept jobs: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Looks at the deferred enrolment jobs again once their turn has come: a job the session
+    /// still carries open is carried out; one it no longer carries (replaced, closed, gone) is
+    /// dropped without a report.
+    pub fn retry_deferred(&self) {
+        let keys: Vec<JobKey> = lock(&self.deferred)
+            .iter()
+            .map(|((session, part, seq), requested_at)| JobKey {
+                session: session.clone(),
+                part: *part,
+                seq: *seq,
+                requested_at: requested_at.clone(),
+            })
+            .collect();
+        if keys.is_empty() || !lock(&self.enroll_turn).ready(Instant::now()) {
             return;
         }
-        let jobs = match batch(&self.client, &ids) {
-            Ok(j) => j,
-            Err(e) => {
-                log(&format!("deferred jobs: {e}"));
-                return;
-            }
+        let Some(sessions) = self.read_sessions(&keys) else {
+            return;
         };
-        let open: BTreeSet<String> = jobs
-            .iter()
-            .filter(|j| attr_str(j, JOB, "state") == "open")
-            .map(id_of)
-            .collect();
-        self.deferred
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .retain(|i| open.contains(i));
-        for j in &jobs {
-            self.handle_job(j);
+        let (keep, dropped) = sift(&keys, &sessions, &["open"]);
+        {
+            let mut d = lock(&self.deferred);
+            for k in &dropped {
+                d.remove(&k.slot());
+            }
+        }
+        for k in dropped {
+            log(&format!("enroll {k}: no longer open; dropped"));
+        }
+        for v in keep {
+            if self.handle_part(&v) == Next::Reread {
+                self.after_conflict(&v.key.session);
+            }
         }
     }
 
     /// Reports a tried wipe, or keeps it for another try while its time lasts.
-    fn wipe_tried(&self, id: &str, pending: PendingWipe, tried: WipeTry) {
+    fn wipe_tried(&self, key: &JobKey, pending: PendingWipe, tried: WipeTry) -> Next {
         let outcome = match tried {
             WipeTry::Done => {
-                self.agents
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove(&pending.session);
+                lock(&self.agents).remove(&key.session);
                 json!({ "outcome": "done" })
             }
             WipeTry::Failed(outcome) => outcome,
             WipeTry::Again(e) if pending.since.elapsed() < WIPE_RETRY_FOR => {
-                log(&format!("wipe {id}: {}: {e}; trying again", pending.name));
-                self.wipes
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(id.to_string(), pending);
-                return;
+                log(&format!("wipe {key}: {}: {e}; trying again", pending.name));
+                lock(&self.wipes).insert(key.slot(), pending);
+                return Next::Done;
             }
             WipeTry::Again(e) => Self::host_failure(&e),
         };
-        self.report(id, outcome);
+        self.report(key, outcome)
     }
 
-    /// Tries the kept wipes again, once the client no longer cools down. A wipe is idempotent:
-    /// one the pane host carried out unseen is `not_found` now, which is done.
+    /// Tries the kept wipes again, once the client no longer cools down. A wipe the session no
+    /// longer carries as claimed (replaced, closed, gone) is dropped without a report. A wipe is
+    /// idempotent: one the pane host carried out unseen is `not_found` now, which is done.
     pub fn retry_wipes(&self) {
-        let due: Vec<(String, PendingWipe)> = {
-            let mut w = self.wipes.lock().unwrap_or_else(|p| p.into_inner());
+        let due: BTreeMap<Slot, PendingWipe> = {
+            let mut w = lock(&self.wipes);
             if w.is_empty() || self.host.cooling() {
                 return;
             }
-            std::mem::take(&mut *w).into_iter().collect()
+            std::mem::take(&mut *w)
         };
-        for (id, pending) in due {
+        let keys: Vec<JobKey> = due
+            .iter()
+            .map(|((session, part, seq), p)| JobKey {
+                session: session.clone(),
+                part: *part,
+                seq: *seq,
+                requested_at: p.requested_at.clone(),
+            })
+            .collect();
+        let Some(sessions) = self.read_sessions(&keys) else {
+            // not read: kept for the next try, unless another try came meanwhile
+            let mut w = lock(&self.wipes);
+            for (slot, p) in due {
+                w.entry(slot).or_insert(p);
+            }
+            return;
+        };
+        let (keep, dropped) = sift(&keys, &sessions, &["claimed"]);
+        for k in dropped {
+            log(&format!("wipe {k}: no longer the session's; dropped"));
+        }
+        let mut due = due;
+        for v in keep {
+            let Some(pending) = due.remove(&v.key.slot()) else {
+                continue;
+            };
             let r = if self.host.cooling() {
                 Err(HostError::Down("cooling down after a failure".into()))
             } else {
                 self.host.remove(&pending.name)
             };
-            self.wipe_tried(&id, pending, wipe_try(r));
+            if self.wipe_tried(&v.key, pending, wipe_try(r)) == Next::Reread {
+                self.after_conflict(&v.key.session);
+            }
         }
     }
 
@@ -1009,31 +1518,26 @@ impl Drone {
     }
 
     fn set_reported(&self, session: &str, state: &str, pane_ref: &str) {
-        if let Some(a) = self
-            .agents
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get_mut(session)
-        {
+        if let Some(a) = lock(&self.agents).get_mut(session) {
             a.debounce.accepted(state, pane_ref);
         }
     }
 
-    /// Reads every open job (at start, after `events.gone`, and while there is no event stream);
-    /// whether every open job was read. On a refused bearer the token file is read at once; when
-    /// no new token is there, the drone ends.
-    pub fn scan(&self) -> bool {
-        let open = list_ids(&self.client, JOB, Some("state%20%3D%20%27open%27"))
+    /// Reads every session with an open job of the part (at start, after `events.gone`, while
+    /// there is no event stream, and at each reconcile); whether all of them were read. On a
+    /// refused bearer the token file is read at once; when no new token is there, the drone ends.
+    pub fn scan(&self, part: Part) -> bool {
+        let open = list_ids(&self.client, SESSION, Some(part.open_where()))
             .and_then(|ids| batch(&self.client, &ids));
         match open {
-            Ok(jobs) => {
-                for j in &jobs {
-                    self.handle_job(j);
+            Ok(sessions) => {
+                for s in &sessions {
+                    self.handle_session(s, &[part]);
                 }
                 true
             }
             Err(e) => {
-                log(&format!("open jobs: {e}"));
+                log(&format!("open {}: {e}", part.what()));
                 if is_auth(&e) {
                     let _ = self.renew_or_stop(&e);
                 }
@@ -1042,59 +1546,112 @@ impl Drone {
         }
     }
 
-    /// One step of the event loop; returns the cursor for the next step.
+    /// The safety net besides the event streams: reads both filters whole and handles what is
+    /// open and not in hand; then looks at the fleet, and registers again when it is marked
+    /// `stopped`.
+    pub fn reconcile(&self) {
+        for part in Part::ALL {
+            let _ = self.scan(part);
+        }
+        self.check_fleet();
+    }
+
+    /// Registers again when the fleet is marked `stopped`, with the parameters of the start;
+    /// errors are logged once per error id and tried at the next reconcile.
+    fn check_fleet(&self) {
+        let state = match batch(&self.client, std::slice::from_ref(&self.fleet)) {
+            Ok(f) => f
+                .iter()
+                .find(|f| id_of(f) == self.fleet)
+                .map(|f| attr_str(f, FLEET, "state")),
+            Err(e) => {
+                self.register_failed("reading the fleet", &e);
+                return;
+            }
+        };
+        if state.as_deref() != Some("stopped") {
+            return;
+        }
+        let Some(body) = lock(&self.registration).clone() else {
+            return;
+        };
+        match self.register_with(&body) {
+            Ok(()) => {
+                *lock(&self.register_error) = None;
+                log("the fleet was marked stopped: registered again");
+            }
+            Err(e) => self.register_failed("registerDrone again", &e),
+        }
+    }
+
+    fn register_failed(&self, what: &str, e: &Error) {
+        let id = match e.error_id() {
+            "" => "infrastructure",
+            id => id,
+        };
+        if first_time(&mut lock(&self.register_error), id) {
+            log(&format!("{what}: {e}; trying at the next reconcile"));
+        }
+    }
+
+    /// One step of the event loop of a part's filter; returns the cursor for the next step.
     ///
     /// Without a cursor (at start, after `events.gone`, or while there is no event stream) the
     /// drone sets up again without a gap: it takes the head of the event stream without waiting,
-    /// reads every open job, and then waits for events after that head. A job that changed while
-    /// the open jobs were read comes again as an event; handling a job twice is harmless, as the
-    /// claim decides.
-    pub fn poll(&self, after: Option<String>) -> Option<String> {
+    /// reads every session with an open job of the part, and then waits for events after that
+    /// head. A session that changed while they were read comes again as an event; handling it
+    /// twice is harmless, as the drone keeps what it has in hand and the claim decides.
+    pub fn poll(&self, part: Part, after: Option<String>) -> Option<String> {
         let Some(after) = after else {
-            return self.resync();
+            return self.resync(part);
         };
-        match self.client.wait_events(JOBS_FILTER, Some(&after), WAIT_S) {
+        match self.client.wait_events(part.filter(), Some(&after), WAIT_S) {
             Ok(ev) => {
-                self.events_again();
+                self.events_again(part);
                 let ids: Vec<String> = ev
                     .events
                     .iter()
                     .filter(|e| e.kind != "leave")
                     .map(|e| e.object.clone())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
                     .collect();
                 if !ids.is_empty() {
                     match batch(&self.client, &ids) {
-                        Ok(jobs) => {
-                            for j in &jobs {
-                                self.handle_job(j);
+                        Ok(sessions) => {
+                            for s in &sessions {
+                                self.handle_session(s, &[part]);
                             }
                         }
-                        Err(err) => log(&format!("jobs: {err}")),
+                        Err(err) => log(&format!("{}: {err}", part.what())),
                     }
                 }
                 Some(ev.next.unwrap_or(after))
             }
-            Err(e) => self.events_failed(e, Some(after)),
+            Err(e) => self.events_failed(part, e, Some(after)),
         }
     }
 
-    /// Takes the head of the event stream at once, then reads every open job. Only when every
-    /// open job was read does the drone continue after that head; otherwise it sets up again a
-    /// little later, so that nothing counts as read that was not.
-    fn resync(&self) -> Option<String> {
-        match self.client.wait_events(JOBS_FILTER, None, 0) {
+    /// Takes the head of the event stream at once, then reads every open job of the part. Only
+    /// when every one was read does the drone continue after that head; otherwise it sets up
+    /// again a little later, so that nothing counts as read that was not.
+    fn resync(&self, part: Part) -> Option<String> {
+        match self.client.wait_events(part.filter(), None, 0) {
             Ok(ev) => {
-                self.events_again();
+                self.events_again(part);
                 // The events in this answer are left aside on purpose: they lie between the head
                 // and `next`, and the scan below reads the state after them. A job still open is
                 // found there; one that is no longer open has nothing left to do.
-                if !self.scan() {
+                if !self.scan(part) {
                     std::thread::sleep(Duration::from_secs(2));
                     return None;
                 }
                 if ev.next.is_none() {
                     // no cursor to continue from: read the open jobs again a little later
-                    log("events: no cursor in the answer");
+                    log(&format!(
+                        "events of {}: no cursor in the answer",
+                        part.what()
+                    ));
                     std::thread::sleep(SCAN_EVERY);
                 }
                 ev.next
@@ -1105,31 +1662,34 @@ impl Drone {
                     // setting up again from turning into a tight loop
                     std::thread::sleep(Duration::from_secs(2));
                 }
-                self.events_failed(e, None)
+                self.events_failed(part, e, None)
             }
         }
     }
 
-    fn events_again(&self) {
-        if std::mem::take(&mut *self.scanning.lock().unwrap_or_else(|p| p.into_inner())) {
-            log("events again");
+    fn events_again(&self, part: Part) {
+        if lock(&self.scanning).remove(&part) {
+            log(&format!("events of {} again", part.what()));
         }
     }
 
-    fn events_failed(&self, e: Error, after: Option<String>) -> Option<String> {
+    fn events_failed(&self, part: Part, e: Error, after: Option<String>) -> Option<String> {
         match e.error_id() {
             "events.gone" => {
-                log("events gone: reading the open jobs again");
+                log(&format!(
+                    "events gone: reading the open {} again",
+                    part.what()
+                ));
                 None
             }
             "events.too_many" => {
-                let mut scanning = self.scanning.lock().unwrap_or_else(|p| p.into_inner());
-                if !*scanning {
-                    log("no event stream free: reading the open jobs every few seconds");
-                    *scanning = true;
+                if lock(&self.scanning).insert(part) {
+                    log(&format!(
+                        "no event stream free: reading the open {} every few seconds",
+                        part.what()
+                    ));
                 }
-                drop(scanning);
-                let _ = self.scan();
+                let _ = self.scan(part);
                 std::thread::sleep(SCAN_EVERY);
                 None
             }
@@ -1137,7 +1697,7 @@ impl Drone {
                 if is_auth(&e) && !self.renew_or_stop(&e) {
                     return after;
                 }
-                log(&format!("events: {e}"));
+                log(&format!("events of {}: {e}", part.what()));
                 std::thread::sleep(Duration::from_secs(2));
                 after
             }
@@ -1154,13 +1714,7 @@ impl Drone {
             }
         };
         let now = now_ms();
-        let agents: Vec<Agent> = self
-            .agents
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .values()
-            .cloned()
-            .collect();
+        let agents: Vec<Agent> = lock(&self.agents).values().cloned().collect();
         for a in agents {
             let (state, pane_ref) = match records.iter().find(|r| r.agent == a.name) {
                 Some(r) if r.state == "unknown" || r.state == "leftover" => continue,
@@ -1173,7 +1727,7 @@ impl Drone {
                 pane_ref
             };
             let todo = {
-                let mut all = self.agents.lock().unwrap_or_else(|p| p.into_inner());
+                let mut all = lock(&self.agents);
                 let Some(x) = all.get_mut(&a.session) else {
                     continue;
                 };
@@ -1210,7 +1764,7 @@ impl Drone {
             &now.to_string(),
         ]);
         let r = self.op("reportState", body, &key);
-        let mut all = self.agents.lock().unwrap_or_else(|p| p.into_inner());
+        let mut all = lock(&self.agents);
         let Some(x) = all.get_mut(&a.session) else {
             return;
         };
@@ -1233,6 +1787,256 @@ impl Drone {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const S: &str = "0190a0b0-0000-7000-8000-000000000001";
+
+    /// A session as `get` answers it, with a job part and a snapshot part.
+    fn session(job: Option<(i64, &str, &str, &str)>, screen: Option<(i64, &str, &str)>) -> Value {
+        let mut parts = vec![json!({ "type": SESSION, "attributes": { "state": "running" } })];
+        if let Some((seq, state, kind, at)) = job {
+            parts.push(json!({ "type": JOB, "attributes": {
+                "jobSeq": seq, "jobState": state, "jobKind": kind, "jobRequestedAt": at,
+                "jobPaneRef": "%1",
+                // unused legacy attributes are never read
+                "state": "open", "kind": "screen", "seq": 99,
+            } }));
+        }
+        if let Some((seq, state, at)) = screen {
+            parts.push(json!({ "type": SCREEN_JOB, "attributes": {
+                "screenSeq": seq, "screenState": state, "screenRequestedAt": at,
+                "screenPaneRef": "%2",
+            } }));
+        }
+        json!({ "id": S, "parts": parts })
+    }
+
+    fn key(part: Part, seq: i64, at: &str) -> JobKey {
+        JobKey {
+            session: S.into(),
+            part,
+            seq,
+            requested_at: at.into(),
+        }
+    }
+
+    #[test]
+    fn parts_are_read_from_the_session_with_their_prefixed_attributes() {
+        let s = session(
+            Some((3, "open", "keys", "2026-12-20T10:00:00.000Z")),
+            Some((7, "done", "2026-12-20T10:00:01.000Z")),
+        );
+        assert_eq!(
+            part_view(&s, Part::Run),
+            Some(PartView {
+                key: key(Part::Run, 3, "2026-12-20T10:00:00.000Z"),
+                state: "open".into(),
+                kind: "keys".into(),
+                pane_ref: "%1".into(),
+            })
+        );
+        assert_eq!(
+            part_view(&s, Part::Screen),
+            Some(PartView {
+                key: key(Part::Screen, 7, "2026-12-20T10:00:01.000Z"),
+                state: "done".into(),
+                kind: "screen".into(),
+                pane_ref: "%2".into(),
+            })
+        );
+        // a session without the part, or without an id
+        assert_eq!(part_view(&session(None, None), Part::Run), None);
+        assert_eq!(part_view(&json!({ "parts": [] }), Part::Run), None);
+        // a sequence number written as text is taken too
+        let mut s = session(Some((1, "open", "stop", "t")), None);
+        s["parts"][1]["attributes"]["jobSeq"] = json!("12");
+        assert_eq!(part_view(&s, Part::Run).unwrap().key.seq, 12);
+    }
+
+    #[test]
+    fn keys_and_bodies_carry_session_part_seq_and_request_time() {
+        let a = key(Part::Run, 1, "t1");
+        assert_eq!(a.claim_body(), json!({ "job": S, "seq": 1 }));
+        assert_eq!(
+            a.report_body(json!({ "outcome": "failed", "error": "host_down" })),
+            json!({ "job": S, "part": "run", "seq": 1, "outcome": "failed", "error": "host_down" })
+        );
+        let s = key(Part::Screen, 1, "t1");
+        assert_eq!(
+            s.report_body(json!({ "outcome": "done" }))["part"],
+            json!("screen")
+        );
+        // the keys follow the brief's parts
+        assert_eq!(
+            a.claim_key(),
+            idempotency_key(&["flotte", "claimJob", S, "1", "t1"])
+        );
+        assert_eq!(
+            a.report_key("done"),
+            idempotency_key(&["flotte", "reportJob", S, "run", "1", "t1", "done"])
+        );
+        // a new job, a new request time, another part or outcome: another key
+        assert_ne!(a.claim_key(), key(Part::Run, 2, "t1").claim_key());
+        assert_ne!(a.claim_key(), key(Part::Run, 1, "t2").claim_key());
+        assert_ne!(a.report_key("done"), s.report_key("done"));
+        assert_ne!(a.report_key("done"), a.report_key("failed"));
+    }
+
+    #[test]
+    fn a_job_is_never_in_hand_twice_nor_taken_again() {
+        let mut b = Book::default();
+        let k1 = key(Part::Run, 1, "t1");
+        assert!(b.begin(&k1));
+        // a second handler (event loop and reconcile at once) gets nothing
+        assert!(!b.begin(&k1));
+        // the snapshot part and the next job are other jobs
+        assert!(b.begin(&key(Part::Screen, 1, "t1")));
+        assert!(b.begin(&key(Part::Run, 2, "t2")));
+        b.taken(&k1);
+        b.end(&k1);
+        // a late read of it as open is not taken again
+        assert!(!b.begin(&k1));
+        // a job that was handled but not taken (the claim failed) may be tried again
+        let k3 = key(Part::Run, 3, "t3");
+        assert!(b.begin(&k3));
+        b.end(&k3);
+        assert!(b.begin(&k3));
+    }
+
+    #[test]
+    fn a_session_is_read_again_at_most_five_times_in_a_row() {
+        let mut b = Book::default();
+        for _ in 0..CONFLICT_ROUNDS {
+            assert!(b.conflict(S));
+        }
+        assert!(!b.conflict(S));
+        assert!(!b.conflict(S));
+        // another session counts on its own
+        assert!(b.conflict("other"));
+        // a claim or report that went through starts the rounds anew
+        b.succeeded(S);
+        for _ in 0..CONFLICT_ROUNDS {
+            assert!(b.conflict(S));
+        }
+        assert!(!b.conflict(S));
+    }
+
+    #[test]
+    fn version_changed_is_tried_again_while_the_job_is_the_sessions() {
+        let ours = key(Part::Run, 4, "t4");
+        let same = PartView {
+            key: ours.clone(),
+            state: "open".into(),
+            kind: "keys".into(),
+            pane_ref: String::new(),
+        };
+        let newer = PartView {
+            key: key(Part::Run, 5, "t5"),
+            ..same.clone()
+        };
+        use AfterVersionChanged::*;
+        for tries in 0..VERSION_RETRIES {
+            assert_eq!(after_version_changed(tries, &ours, Ok(Some(&same))), Again);
+            assert_eq!(after_version_changed(tries, &ours, Err(())), Again);
+            assert_eq!(
+                after_version_changed(tries, &ours, Ok(Some(&newer))),
+                Superseded
+            );
+            assert_eq!(after_version_changed(tries, &ours, Ok(None)), Superseded);
+        }
+        assert_eq!(
+            after_version_changed(VERSION_RETRIES, &ours, Ok(Some(&same))),
+            GiveUp
+        );
+        assert!(is_conflict("flotte.job_taken"));
+        assert!(is_conflict("flotte.job_closed"));
+        assert!(!is_conflict("version.changed"));
+        assert!(!is_conflict("flotte.drone_outdated"));
+    }
+
+    #[test]
+    fn a_deferred_enrolment_replaced_by_a_newer_one_drops() {
+        // seq 1 was deferred, then replaced by seq 2 (deferred as well)
+        let first = key(Part::Run, 1, "t1");
+        let second = key(Part::Run, 2, "t2");
+        let sessions = by_id(vec![session(Some((2, "open", "enroll", "t2")), None)]);
+        let (keep, dropped) = sift(&[first.clone(), second.clone()], &sessions, &["open"]);
+        assert_eq!(
+            keep.iter().map(|v| v.key.clone()).collect::<Vec<_>>(),
+            vec![second]
+        );
+        assert_eq!(dropped, vec![first.clone()]);
+        // the same seq with another request time is another job
+        let (keep, dropped) = sift(&[key(Part::Run, 2, "t0")], &sessions, &["open"]);
+        assert!(keep.is_empty());
+        assert_eq!(dropped.len(), 1);
+        // a session gone drops its jobs
+        let (keep, dropped) = sift(&[first], &BTreeMap::new(), &["open"]);
+        assert!(keep.is_empty());
+        assert_eq!(dropped.len(), 1);
+    }
+
+    #[test]
+    fn a_kept_wipe_is_tried_again_only_while_the_session_carries_it_claimed() {
+        let ours = key(Part::Run, 3, "t3");
+        let claimed = by_id(vec![session(Some((3, "claimed", "wipe", "t3")), None)]);
+        let ours_only = std::slice::from_ref(&ours);
+        assert_eq!(sift(ours_only, &claimed, &["claimed"]).0.len(), 1);
+        // replaced by another job, or closed meanwhile (expired)
+        for s in [
+            session(Some((4, "open", "start", "t4")), None),
+            session(Some((3, "expired", "wipe", "t3")), None),
+            session(None, None),
+        ] {
+            let (keep, dropped) = sift(ours_only, &by_id(vec![s]), &["claimed"]);
+            assert!(keep.is_empty());
+            assert_eq!(dropped, ours_only);
+        }
+    }
+
+    #[test]
+    fn a_kept_slot_holds_its_request_time() {
+        // deferred jobs and wipes are kept by (session, part, seq) and remember when they were
+        // requested: the job is rebuilt whole for the read-again check
+        let mut deferred: BTreeMap<Slot, String> = BTreeMap::new();
+        for k in [key(Part::Run, 1, "t1"), key(Part::Run, 2, "t2")] {
+            deferred.insert(k.slot(), k.requested_at.clone());
+        }
+        assert_eq!(
+            deferred.len(),
+            2,
+            "two enrolments at one session stay apart"
+        );
+        let back: Vec<JobKey> = deferred
+            .iter()
+            .map(|((s, p, n), at)| JobKey {
+                session: s.clone(),
+                part: *p,
+                seq: *n,
+                requested_at: at.clone(),
+            })
+            .collect();
+        assert_eq!(back, [key(Part::Run, 1, "t1"), key(Part::Run, 2, "t2")]);
+    }
+
+    #[test]
+    fn register_errors_are_logged_once_per_error_id() {
+        let mut last = None;
+        assert!(first_time(&mut last, "infrastructure"));
+        assert!(!first_time(&mut last, "infrastructure"));
+        assert!(first_time(&mut last, "flotte.something"));
+        assert!(first_time(&mut last, "infrastructure"));
+    }
+
+    #[test]
+    fn parts_name_their_filters_and_types() {
+        assert_eq!(Part::Run.filter(), "flotte:jobs");
+        assert_eq!(Part::Screen.filter(), "flotte:screenJobs");
+        assert_eq!(Part::Run.type_name(), "flotte:Job");
+        assert_eq!(Part::Screen.type_name(), "flotte:ScreenJob");
+        assert_eq!(Part::Run.open_where(), "jobState%20%3D%20%27open%27");
+        assert_eq!(Part::Screen.open_where(), "screenState%20%3D%20%27open%27");
+        assert_eq!(Stop::Outdated(String::new()).code(), EXIT_OUTDATED);
+    }
 
     #[test]
     fn one_enrolment_per_turn() {
