@@ -5,12 +5,12 @@
 #
 # The module needs kernel 0.12.7 (WIT i3cm:module@0.11.0: pane routes, `directOnly`, `humanOnly`,
 # `secretResult`, agent accounts of a module that its carrier deletes, the frame that opens pages
-# by level, `i3cm op`); its tests run against a kernel mock and have not yet run against a live
-# kernel. The shared workflow runs typecat against v0.12.7 (`typecat: true`, `kernel-ref`): it
-# fails on any error. It does not compare warnings, so the job `typecat` below stays, against the
-# same release: it allows only the errors listed in tests/typecat/expected-errors.txt (none) and
-# only the warnings listed in tests/typecat/expected-warnings.txt; on a tag it must pass without
-# errors. Drop the job once the shared workflow takes a list of expected warnings. The job `ui`
+# by level, `i3cm op`); its tests run against a kernel mock, and its checks have also run against
+# a real kernel 0.12.7. The shared workflow runs typecat against v0.12.7 (`typecat: true`,
+# `kernel-ref`): it fails on any error. It does not compare warnings, so the job `typecat` below
+# stays, against the same release: it allows only the errors listed in
+# tests/typecat/expected-errors.txt (none) and only the warnings listed in
+# tests/typecat/expected-warnings.txt; on a tag it must pass without errors. Drop the job once the shared workflow takes a list of expected warnings. The job `ui`
 # runs against v0.12.7 too.
 name: module
 

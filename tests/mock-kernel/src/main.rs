@@ -16,7 +16,8 @@
 //! - `POST /v1/invitations/redeem {"secret"}` (no token, `X-I3cm-Request: 1`): a redemption
 //!   code of an agent account of the module, once, for a token of 90 days.
 //! - `GET /v1/filters/{ns:name}/events?after=&wait=`: filter events with long-poll; an old cursor
-//!   gets `410 events.gone`; without `after` the poll starts at the head and waits like with it.
+//!   gets `410 events.gone`; without `after` the poll starts at the head and waits like with it;
+//!   a `wait` over 60 s gets `400 events.wait_too_long`, as the kernel answers.
 //! - `GET /v1/agents/{account}/pane` and `POST /v1/agents/{account}/pane/keys`: the pane routes.
 //!   They call `showPane` with `{agent, object}` and `sendKeys` with `{agent, object, keys,
 //!   enter}` (`agent` the account, `object` the session), with the rights check of the table
@@ -30,9 +31,18 @@
 //!   `references` except from the batch with `references: true`, lists as bare arrays of summaries.
 //! - `GET /v1/ui/pages`: the module's pages as the kernel would list them for the caller.
 //! - `/mock/...`: test control (accounts, assignments, clock, schedule, audit, events, a dump
-//!   of the tenant with every version for the search of a marker, and what a tenant
-//!   administrator does outside the module: switch an agent account off, delete it, end an
-//!   assignment).
+//!   of the tenant with every version for the search of a marker, what a tenant administrator
+//!   does outside the module: switch an agent account off, delete it, end an assignment, and
+//!   `POST /mock/fail-lists {"type", "times"}`: the next lists of objects of that type answer
+//!   `503 server.unavailable`).
+//!
+//! Where the mock is simpler than the kernel's event stream:
+//! - it does not check the token and the rights again while a long poll waits (the kernel
+//!   does so every 30 s);
+//! - `events.gone` comes only for a cursor the mock dropped itself (`POST /mock/drop-events`),
+//!   not for a cursor that grew too old;
+//! - while a poll waits, its cursor does not move on; this has no effect, as the poll answers
+//!   with the first events it finds.
 //!
 //! Agent accounts the module makes behave as in kernel 0.12.7: a new code ends the open code but
 //! no token; `revoke-tokens` ends every token (they answer `401` afterwards) and the open code;
@@ -85,6 +95,8 @@ struct State {
     last_tick: i64,
     /// answer every long poll with `409 events.too_many` (test control)
     streams_full: bool,
+    /// answer this many lists of objects of a type with `503 server.unavailable` (test control)
+    fail_lists: Option<(String, u32)>,
 }
 
 impl State {
@@ -224,6 +236,7 @@ fn write_response(stream: &mut TcpStream, r: &Response) {
         404 => "Not Found",
         409 => "Conflict",
         410 => "Gone",
+        503 => "Service Unavailable",
         _ => "Status",
     };
     let replay = if r.replay {
@@ -331,6 +344,11 @@ fn control(s: &mut State, req: &Request, p: &[&str]) -> Response {
         ("POST", "drop-events") => {
             s.k.drop_events();
             ok(json!({}))
+        }
+        ("POST", "fail-lists") => {
+            let times = b.get("times").and_then(Value::as_u64).unwrap_or(1) as u32;
+            s.fail_lists = Some((str_of("type"), times));
+            ok(json!({ "type": str_of("type"), "times": times }))
         }
         ("POST", "streams-full") => {
             s.streams_full = b.get("on").and_then(Value::as_bool).unwrap_or(true);
@@ -528,6 +546,20 @@ fn handle(s: &mut State, req: &Request) -> Response {
             }
         }
         // as the kernel: a bare array of summaries, ordered by id, paged with after and limit
+        ("GET", ["v1", "types", t, "objects"])
+            if s.fail_lists
+                .as_ref()
+                .is_some_and(|(ty, n)| ty.as_str() == *t && *n > 0) =>
+        {
+            if let Some((_, n)) = s.fail_lists.as_mut() {
+                *n -= 1;
+            }
+            refuse(
+                503,
+                "server.unavailable",
+                "the object list is not available (mock)",
+            )
+        }
         ("GET", ["v1", "types", t, "objects"]) => {
             let where_ = req.query.get("where").cloned().unwrap_or_default();
             let after = req.query.get("after").cloned().unwrap_or_default();
@@ -583,8 +615,7 @@ fn events(shared: &Shared, req: &Request, name: &str) -> Response {
         .query
         .get("wait")
         .and_then(|w| w.parse::<u64>().ok())
-        .unwrap_or(0)
-        .min(MAX_WAIT_S);
+        .unwrap_or(0);
     let until = Instant::now() + Duration::from_secs(wait);
     // as the kernel: without `after` the poll starts at the head and waits for what comes next
     let mut cursor = after;
@@ -595,6 +626,18 @@ fn events(shared: &Shared, req: &Request, name: &str) -> Response {
             let Some(who) = caller(&s, req) else {
                 return refuse(401, "auth.invalid_token", "no or unknown bearer token");
             };
+            if wait > MAX_WAIT_S {
+                return Response {
+                    status: 400,
+                    body: json!({
+                        "error_id": "events.wait_too_long",
+                        "description": "the wait of a long poll is too long",
+                        "status": 400,
+                        "params": { "limit": format!("{MAX_WAIT_S} s") },
+                    }),
+                    replay: false,
+                };
+            }
             if s.streams_full {
                 return refuse(
                     409,
@@ -660,6 +703,7 @@ fn main() {
         offset: 0,
         last_tick: start_clock,
         streams_full: false,
+        fail_lists: None,
     }));
     let listener = TcpListener::bind(&listen).unwrap_or_else(|e| {
         eprintln!("cannot listen on {listen}: {e}");

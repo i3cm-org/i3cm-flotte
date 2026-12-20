@@ -1,5 +1,7 @@
-# CI of fleetd 0.3 for every push: builds its container image, whose build runs
-# its test suite (the runtime stage depends on the test stage). Uses the shared workflows of i3cm-org.
+# CI of the fleet container image for every push: the Dockerfile at the root builds fleetd, the
+# web service with its pane host for tmux sessions (python3 -m fleet) that the module flotte
+# follows. Its build runs the test suite (the runtime stage depends on the test stage). Uses the
+# shared workflows of i3cm-org.
 # The release job (signing, publishing to ghcr.io) is added before the first tag,
 # together with pinning the workflow to a commit SHA.
 name: ci

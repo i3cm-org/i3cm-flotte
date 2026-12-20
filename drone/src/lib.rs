@@ -621,8 +621,10 @@ impl Drone {
         }
     }
 
-    /// Reads every open job (at start, after `events.gone`, and while there is no event stream).
-    pub fn scan(&self) {
+    /// Reads every open job (at start, after `events.gone`, and while there is no event stream);
+    /// whether every open job was read. On a refused bearer the token file is read at once; when
+    /// no new token is there, the drone ends.
+    pub fn scan(&self) -> bool {
         let open = list_ids(&self.client, JOB, Some("state%20%3D%20%27open%27"))
             .and_then(|ids| batch(&self.client, &ids));
         match open {
@@ -630,8 +632,15 @@ impl Drone {
                 for j in &jobs {
                     self.handle_job(j);
                 }
+                true
             }
-            Err(e) => log(&format!("open jobs: {e}")),
+            Err(e) => {
+                log(&format!("open jobs: {e}"));
+                if is_auth(&e) {
+                    let _ = self.renew_or_stop(&e);
+                }
+                false
+            }
         }
     }
 
@@ -671,12 +680,20 @@ impl Drone {
         }
     }
 
-    /// Takes the head of the event stream at once, then reads every open job.
+    /// Takes the head of the event stream at once, then reads every open job. Only when every
+    /// open job was read does the drone continue after that head; otherwise it sets up again a
+    /// little later, so that nothing counts as read that was not.
     fn resync(&self) -> Option<String> {
         match self.client.wait_events(JOBS_FILTER, None, 0) {
             Ok(ev) => {
                 self.events_again();
-                self.scan();
+                // The events in this answer are left aside on purpose: they lie between the head
+                // and `next`, and the scan below reads the state after them. A job still open is
+                // found there; one that is no longer open has nothing left to do.
+                if !self.scan() {
+                    std::thread::sleep(Duration::from_secs(2));
+                    return None;
+                }
                 if ev.next.is_none() {
                     // no cursor to continue from: read the open jobs again a little later
                     log("events: no cursor in the answer");
@@ -684,7 +701,14 @@ impl Drone {
                 }
                 ev.next
             }
-            Err(e) => self.events_failed(e, None),
+            Err(e) => {
+                if e.error_id() == "events.gone" {
+                    // without a cursor the kernel should not answer so; a short pause keeps
+                    // setting up again from turning into a tight loop
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+                self.events_failed(e, None)
+            }
         }
     }
 
@@ -707,7 +731,7 @@ impl Drone {
                     *scanning = true;
                 }
                 drop(scanning);
-                self.scan();
+                let _ = self.scan();
                 std::thread::sleep(SCAN_EVERY);
                 None
             }
