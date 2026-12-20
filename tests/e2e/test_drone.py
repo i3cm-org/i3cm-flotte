@@ -735,7 +735,7 @@ class EnrolmentTests(World):
                       f"drone: {self.output(self.drone_proc)}\npane host: {self.output(self.panehost)}")
         return self.entry(agent_id)
 
-    def enroll_jobs(self) -> list[dict]:
+    def enroll_jobs(self, kind="enroll") -> list[dict]:
         status, v = self.http.call("GET", "/v1/types/flotte:Job/objects?limit=500", token=self.drone["token"])
         self.assertEqual(status, 200, v)
         ids = [o["id"] for o in v]
@@ -744,7 +744,7 @@ class EnrolmentTests(World):
         status, v = self.http.call("POST", "/v1/objects/batch", {"ids": ids}, token=self.drone["token"])
         self.assertEqual(status, 200, v)
         jobs = [o["parts"][0]["attributes"] for o in v["objects"]]
-        return [j for j in jobs if j.get("kind") == "enroll"]
+        return [j for j in jobs if j.get("kind") == kind]
 
     def token_file(self, name) -> str:
         return os.path.join(self.homes, name, ".config", "i3cm", "token")
@@ -843,6 +843,53 @@ class EnrolmentTests(World):
         jobs = self.enroll_jobs()
         self.assertFalse([j for j in jobs if j.get("state") == "open"], jobs)
         self.assertIn(("failed", "rejected"), [(j.get("state"), j.get("error")) for j in jobs], jobs)
+
+
+@unittest.skipUnless(HAVE_CRYPTO, "python3-cryptography not installed")
+class HeldPaneHostTests(World):
+    """The pane host is held while a code is redeemed; meanwhile the agent is removed."""
+
+    seal_key = EnrolmentTests.seal_key
+    new_agent = EnrolmentTests.new_agent
+    wait_enroll = EnrolmentTests.wait_enroll
+    enroll_jobs = EnrolmentTests.enroll_jobs
+    token_file = EnrolmentTests.token_file
+    files_with = RegistrationTests.files_with
+
+    def test_a_redemption_left_over_in_a_held_pane_host_never_reaches_a_removed_agent(self):
+        self.drone_proc = self.running_drone()
+        r, acct, code = self.new_agent("upsilon")
+        os.kill(self.panehost.pid, signal.SIGSTOP)
+        try:
+            self.ok(self.admin, "deliverCode", {"agent": r["agent"],
+                                                "sealed": seal(self.seal_key(), r["agent"], code)})
+            # the drone sends the request into the held pane host's socket and stops waiting for
+            # it: the outcome is open, the code is dropped
+            entry = self.wait_enroll(r["agent"], "failed", timeout=70)
+            self.assertEqual(entry.get("enrollError"), "outcome_unknown", entry)
+            self.assertEqual([(j.get("state"), j.get("error")) for j in self.enroll_jobs()],
+                             [("failed", "redeem_timeout")])
+            # the agent is removed while the request still lies in the socket; the drone cannot
+            # wipe now (it cools down after the failure, then the pane host does not answer)
+            self.ok(self.admin, "removeAgent", {"agent": r["agent"]})
+            time.sleep(3)
+            self.assertEqual([j.get("state") for j in self.enroll_jobs("wipe")], ["claimed"],
+                             self.output(self.drone_proc))
+        finally:
+            os.kill(self.panehost.pid, signal.SIGCONT)
+        # the wipe is tried again until the pane host carries it out
+        if not wait_for(lambda: [j.get("state") for j in self.enroll_jobs("wipe")] == ["done"], timeout=60):
+            self.fail(f"the wipe never ended: {self.enroll_jobs('wipe')}\n"
+                      f"drone: {self.output(self.drone_proc)}\npane host: {self.output(self.panehost)}")
+        # the late request was refused: no home, no token, and the code was never used
+        self.assertFalse(os.path.exists(os.path.join(self.homes, "upsilon")), self.output(self.panehost))
+        self.assertIn('"status": 409', [line for line in self.output(self.panehost).splitlines()
+                                        if "redeem-code" in line and '"status"' in line][-1])
+        self.assertEqual(self.files_with(code), [])
+        status, v = self.http.call("POST", "/v1/invitations/redeem", {"secret": code},
+                                   headers={"X-I3cm-Request": "1"})
+        self.assertEqual(status, 200, f"the code was used: {v}")
+        self.assertEqual(self.files_with(v["token"]), [])
 
 
 class HoldingProxy:

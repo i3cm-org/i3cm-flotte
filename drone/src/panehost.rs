@@ -23,8 +23,12 @@ use zeroize::{Zeroize, Zeroizing};
 pub const DEADLINE: Duration = Duration::from_secs(12);
 /// Deadline of a start: the pane host runs the agent's registration (at most 10 s) first.
 pub const START_DEADLINE: Duration = Duration::from_secs(25);
-/// Deadline of redeeming a code: the pane host gives the enroller 30 s.
-pub const REDEEM_DEADLINE: Duration = Duration::from_secs(40);
+/// How long after it was sent the pane host may still start a redemption (`notAfter`); a request
+/// it takes later is refused with `stale`, so a request left over while the pane host was held is
+/// never carried out after the drone stopped waiting for it.
+pub const REDEEM_START_WINDOW: Duration = Duration::from_secs(10);
+/// Deadline of redeeming a code: the start window, then the pane host gives the enroller 30 s.
+pub const REDEEM_DEADLINE: Duration = Duration::from_secs(45);
 /// Largest answer of a listing (and of everything but a capture).
 pub const MAX_ANSWER: usize = 64 * 1024;
 /// Most records in a listing.
@@ -219,7 +223,8 @@ impl PaneHost {
         }
     }
 
-    fn cooling(&self) -> bool {
+    /// Whether the client waits after a failure of the host (a call now fails at once).
+    pub fn cooling(&self) -> bool {
         let c = self.cool_until.lock().unwrap_or_else(|p| p.into_inner());
         c.is_some_and(|t| Instant::now() < t)
     }
@@ -405,7 +410,10 @@ impl PaneHost {
     /// Lets the pane host redeem the agent's code (home and slot as for a start, then the
     /// enroller). The code goes only into the request body; it is wiped afterwards and never
     /// logged. [`HostError::NoAnswer`] means the code may have been redeemed: the outcome is
-    /// open. The call blocks for up to [`REDEEM_DEADLINE`].
+    /// open. The call blocks for up to [`REDEEM_DEADLINE`]. The request names the time it was
+    /// made (`issuedAt`, milliseconds since the epoch, `now_ms`) and the end of its start window
+    /// (`notAfter`); the pane host shares the clock and refuses it later (`stale`), or when the
+    /// agent was removed after it was made (`removed`).
     pub fn redeem(
         &self,
         agent: &str,
@@ -413,8 +421,13 @@ impl PaneHost {
         account: &str,
         code: &str,
         via: &str,
+        now_ms: i64,
     ) -> Result<Redeemed, HostError> {
-        let mut body = json!({ "slot": slot, "account": account, "code": code, "via": via });
+        let not_after = now_ms + REDEEM_START_WINDOW.as_millis() as i64;
+        let mut body = json!({
+            "slot": slot, "account": account, "code": code, "via": via,
+            "issuedAt": now_ms, "notAfter": not_after,
+        });
         let r = self.call_within(
             "PUT",
             &format!("/v1/agents/{}/redeem-code", quote(agent)),
@@ -624,7 +637,7 @@ mod tests {
 
         // a redemption answered without an exit code leaves its outcome open
         let host = one_answer(Some(b"HTTP/1.0 200 OK\r\n\r\n{}"), Duration::ZERO);
-        let r = host.redeem("alpha", 0, "x", "c0de", "kernel");
+        let r = host.redeem("alpha", 0, "x", "c0de", "kernel", 1_700_000_000_000);
         assert!(matches!(r, Err(HostError::NoAnswer(_))), "{r:?}");
     }
 }

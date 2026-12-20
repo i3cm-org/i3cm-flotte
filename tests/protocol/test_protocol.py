@@ -307,8 +307,10 @@ class ProtocolBasics(Base):
         self.assertFalse(os.path.lexists(target))
 
     def test_redeem_code_without_a_kernel_address(self):
+        now = int(time.time() * 1000)
         status, out = self.ph.call("PUT", "/v1/agents/alpha/redeem-code",
-                                   {"slot": 0, "account": ACCOUNT_ID, "code": "inv_code-1", "via": "kernel"})
+                                   {"slot": 0, "account": ACCOUNT_ID, "code": "inv_code-1", "via": "kernel",
+                                    "issuedAt": now, "notAfter": now + 10_000})
         self.assertEqual((status, out["error"]), (409, "no_kernel"))
         self.assertFalse(os.path.exists(self.ph.home("alpha")))
         self.assertEqual(self.ph.call("GET", "/v1/agents/alpha/redeem-code")[0], 405)
@@ -1057,7 +1059,9 @@ class RedeemCode(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def redeem(self, agent="alpha", **fields) -> tuple[int, dict]:
-        body = {"slot": 0, "account": ACCOUNT_ID, "code": CODE, "via": "kernel", **fields}
+        now = int(time.time() * 1000)
+        body = {"slot": 0, "account": ACCOUNT_ID, "code": CODE, "via": "kernel",
+                "issuedAt": now, "notAfter": now + 10_000, **fields}
         body = {k: v for k, v in body.items() if v is not None}
         status, out = self.ph.call("PUT", f"/v1/agents/{agent}/redeem-code", body)
         self.assertNotIn(CODE, json.dumps(out), "the code is never in an answer")
@@ -1141,7 +1145,9 @@ class RedeemCode(unittest.TestCase):
     def test_refused_input(self):
         for fields in ({"code": ""}, {"code": "with space"}, {"code": "line\nbreak"}, {"code": "x" * 513},
                        {"code": 5}, {"code": None}, {"account": "not-an-id"}, {"account": None},
-                       {"slot": -1}, {"slot": True}, {"slot": "0"}, {"slot": None}, {"extra": 1}):
+                       {"slot": -1}, {"slot": True}, {"slot": "0"}, {"slot": None}, {"extra": 1},
+                       {"issuedAt": None}, {"notAfter": None}, {"issuedAt": "1"}, {"notAfter": True},
+                       {"notAfter": 1_000}, {"issuedAt": 0, "notAfter": 0}, {"issuedAt": 0, "notAfter": 60_001}):
             status, out = self.redeem(**fields)
             self.assertEqual((status, out["error"]), (400, "invalid"), fields)
         status, out = self.redeem("Bad_Name")
@@ -1151,6 +1157,49 @@ class RedeemCode(unittest.TestCase):
         self.assertEqual(self.redemptions(), [])
         self.assertEqual(os.listdir(self.ph.homes), [".panehost"])
         self.assertNotIn(CODE, self.ph.output())
+
+    def test_a_request_out_of_time_is_not_carried_out(self):
+        self.kernel.redeem = (200, {"account": ACCOUNT_ID, "token": CANARY, "expires": "2027-03-01T00:00:00Z"})
+        now = int(time.time() * 1000)
+        status, out = self.redeem(issuedAt=now - 20_000, notAfter=now - 10_000)
+        self.assertEqual((status, out["error"]), (409, "stale"))
+        self.assertEqual(self.redemptions(), [], "the enroller did not run")
+        self.assertEqual(os.listdir(self.ph.homes), [".panehost"], "no home was made")
+
+    def test_a_request_made_before_a_removal_is_not_carried_out(self):
+        self.kernel.redeem = (200, {"account": ACCOUNT_ID, "token": CANARY, "expires": "2027-03-01T00:00:00Z"})
+        made = int(time.time() * 1000)
+        time.sleep(0.01)
+        # the agent never had a home: the removal is noted all the same
+        status, out = self.ph.call("DELETE", "/v1/agents/alpha")
+        self.assertEqual((status, out["error"]), (404, "not_found"))
+        status, out = self.redeem(issuedAt=made, notAfter=made + 30_000)
+        self.assertEqual((status, out["error"]), (409, "removed"))
+        self.assertEqual(self.redemptions(), [])
+        self.assertEqual(os.listdir(self.ph.homes), [".panehost"])
+        # a request made after the removal is carried out
+        time.sleep(0.01)
+        self.assertEqual(self.redeem(), (200, {"exit": 0}))
+        self.assertTrue(os.path.isfile(os.path.join(self.ph.home("alpha"), ".config", "i3cm", "token")))
+
+    def test_a_removal_waits_for_a_running_redemption_and_wipes_its_token(self):
+        self.kernel.redeem = (200, {"account": ACCOUNT_ID, "token": CANARY, "expires": "2027-03-01T00:00:00Z"})
+        answers: list = []
+        removal = threading.Thread(target=lambda: answers.append(self.ph.call("DELETE", "/v1/agents/alpha")))
+
+        def remove_meanwhile():
+            # while the enroller waits for the kernel, the agent is removed; the removal waits
+            removal.start()
+            time.sleep(0.5)
+            waited.append(answers == [])
+        waited: list = []
+        self.kernel.on_redeem = remove_meanwhile
+        self.assertEqual(self.redeem(), (200, {"exit": 0}))
+        removal.join(15)
+        self.assertEqual(waited, [True], "the removal waited for the redemption")
+        self.assertEqual(answers[0][0], 200, answers)
+        self.assertFalse(os.path.exists(self.ph.home("alpha")), "the token went with the home")
+        self.assertEqual(self.files_with(CANARY), [])
 
     def test_exit_codes_are_passed_on(self):
         self.kernel.redeem = (200, {"account": OTHER_ID, "token": CANARY, "expires": "2027-03-01T00:00:00Z"})

@@ -23,6 +23,17 @@ answer is the enroller's exit code, or 124 when it did not end within 30 s
 and was killed (then the outcome is open: the code may have been redeemed at
 the kernel and the token lost); it never holds the code or the token.
 
+A redemption is carried out only while the client still waits for it. The
+request names when the client made it (``issuedAt``) and until when it may
+start (``notAfter``), both in milliseconds since the epoch by the clock the
+client and the pane host share (they run on one machine). Under the agent's
+lock, before anything is made, the pane host refuses a request whose
+``notAfter`` has passed (409 ``stale``) and one made before the agent was last
+removed (409 ``removed``). Removing an agent takes the same lock and notes the
+time first, so a redemption either ends before the removal, which then wipes
+its token with the home, or is refused after it: a request left over in the
+socket while the pane host was held never puts a token in a removed home.
+
 Every call that touches a pane names the agent and the ``paneRef`` the caller
 last saw: ``<server-pid>:<session-id>:<created>:<pane-id>``. If the agent's
 pane is no longer that pane (the session was restarted), the call fails with
@@ -64,6 +75,8 @@ ENROLL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "enroll.py")
 ENROLL_TIMEOUT = 30.0
 ENROLL_KILLED = 124            # the enroller did not end within its time: the outcome is open, not a refusal
 CODE_RE = re.compile(r"[!-~]{1,512}")
+REDEEM_WINDOW_MAX_MS = 60_000  # notAfter is at most this long after issuedAt
+REMOVED_KEEP_MS = 10 * 60_000  # how long the time of a removal is kept (longer than any window)
 VIAS = ("kernel", "gateway")
 JOINED_RE = re.compile(r"joined=(true|false)")
 REGISTER_REASONS = ("no_token", "unreachable", "refused")
@@ -78,6 +91,14 @@ REGISTRY_FILE = "slots.json"
 
 def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 class Rejected(Exception):
@@ -138,6 +159,7 @@ class PaneHost:
         self._agent_locks: dict[str, threading.Lock] = {}
         self._slots: dict[str, int] = {}              # agent -> slot
         self._leftovers: set[str] = set()             # homes without a slot
+        self._removed: dict[str, int] = {}            # agent -> when it was last removed (ms)
         self._registry = os.path.join(homes, REGISTRY_DIR, REGISTRY_FILE)
         self._load()
 
@@ -319,10 +341,29 @@ class PaneHost:
                     raise Rejected(409, "slot_taken", f"slot {slot} is taken")
                 self._new_home(agent, slot)
 
-    def redeem_code(self, agent: str, slot, account, code, via) -> dict:
+    def _note_removal(self, agent: str) -> None:
+        """Note that the agent is being removed now; call under the agent's lock."""
+        now = _now_ms()
+        with self._lock:
+            for name in [n for n, t in self._removed.items() if now - t > REMOVED_KEEP_MS]:
+                del self._removed[name]
+            self._removed[agent] = now
+
+    def _check_current(self, agent: str, issued_at: int, not_after: int) -> None:
+        """Refuse a redemption the client no longer waits for, or one made before the agent was
+        last removed; call under the agent's lock, before anything is made."""
+        if _now_ms() > not_after:
+            raise Rejected(409, "stale", "the request ran out of time before it could be carried out")
+        with self._lock:
+            removed = self._removed.get(agent)
+        if removed is not None and issued_at <= removed:
+            raise Rejected(409, "removed", "the agent was removed after the request was made")
+
+    def redeem_code(self, agent: str, slot, account, code, via, issued_at=None, not_after=None) -> dict:
         """Redeem an agent's code: home and slot as for a start, then the enroller under the
         agent's uid, the code on its standard input only. Answers the enroller's exit code (and
-        ``joined`` when it says so); never the code, never the token."""
+        ``joined`` when it says so); never the code, never the token. Only while the request is
+        current (see the module's description)."""
         check_agent(agent)
         if via not in VIAS:
             raise Rejected(400, "invalid", "via must be kernel or gateway")
@@ -333,9 +374,15 @@ class PaneHost:
             raise Rejected(400, "invalid", "account must be an id")
         if not (isinstance(code, str) and CODE_RE.fullmatch(code)):
             raise Rejected(400, "invalid", "code must be 1 to 512 printable characters without spaces")
+        if not (_is_int(issued_at) and _is_int(not_after)
+                and 0 < not_after - issued_at <= REDEEM_WINDOW_MAX_MS):
+            raise Rejected(400, "invalid",
+                           f"issuedAt and notAfter must be milliseconds, notAfter at most "
+                           f"{REDEEM_WINDOW_MAX_MS // 1000} s after issuedAt")
         if not self.kernel:
             raise Rejected(409, "no_kernel", "no kernel address is configured")
         with self._agent_lock(agent):
+            self._check_current(agent, issued_at, not_after)
             self._take_slot(agent, slot)
             tm = self._tmux(agent)
             argv = [sys.executable, "-I", "-B", ENROLL, "--agent", agent, "--account", account,
@@ -390,11 +437,15 @@ class PaneHost:
         return {"ok": True}
 
     def remove(self, agent: str) -> dict:
+        """Remove the agent: its tmux server, home and slot. Under the agent's lock, so it never
+        overlaps a redemption; the time is noted first, also for an agent without a home, so a
+        redemption made earlier is refused afterwards."""
         check_agent(agent)
-        with self._lock:
-            if agent not in self._slots and agent not in self._leftovers:
-                raise Rejected(404, "not_found", f"no agent {agent}")
         with self._agent_lock(agent):
+            self._note_removal(agent)
+            with self._lock:
+                if agent not in self._slots and agent not in self._leftovers:
+                    raise Rejected(404, "not_found", f"no agent {agent}")
             home = self._home(agent)
             self._end_server(self._tmux(agent))
             try:
@@ -604,8 +655,9 @@ class _Handler(BaseHTTPRequestHandler):
             if method == "POST" and parts[2:] == ["wake"]:
                 return h.wake(agent)
             if method == "PUT" and parts[2:] == ["redeem-code"]:
-                slot, account, code, via = self._only(self._body(), "slot", "account", "code", "via")
-                return h.redeem_code(agent, slot, account, code, via)
+                slot, account, code, via, issued_at, not_after = self._only(
+                    self._body(), "slot", "account", "code", "via", "issuedAt", "notAfter")
+                return h.redeem_code(agent, slot, account, code, via, issued_at, not_after)
         if _known_path(parts):
             raise Rejected(405, "method_not_allowed", "method not allowed for this endpoint")
         raise Rejected(404, "not_found", "no such endpoint")

@@ -52,6 +52,9 @@ pub const RETRY_MAX: Duration = Duration::from_secs(30);
 pub const ENROLL_EVERY: Duration = Duration::from_secs(15);
 /// How often deferred enrolment jobs are looked at again.
 pub const DEFERRED_EVERY: Duration = Duration::from_secs(1);
+/// How long a wipe the pane host could not carry out (not reachable, held, failed itself) is
+/// tried again, from its claim: within the time the module still takes a late report.
+pub const WIPE_RETRY_FOR: Duration = Duration::from_secs(9 * 60);
 /// Objects per batch read with references (the kernel's limit).
 pub const BATCH_REFS: usize = 50;
 /// Objects per page of a type listing (the kernel's limit).
@@ -228,17 +231,49 @@ pub fn enroll_outcome(r: Redeemed) -> Value {
 }
 
 /// The outcome of an enrolment job without an exit code of the enroller: the request did not
-/// reach the pane host, or the pane host failed itself (5xx), gives `host_down`; a request sent
-/// whole without a readable answer in time `redeem_timeout` (the pane host may have redeemed the
-/// code); a refusal `rejected`.
+/// reach the pane host, the pane host failed itself (5xx), or it took the request too late to
+/// start it (`stale`), gives `host_down` (the code was not used); a request sent whole without a
+/// readable answer in time `redeem_timeout` (the pane host may have redeemed the code); a
+/// refusal `rejected`.
 pub fn enroll_host_failure(e: &HostError) -> Value {
     let error = match e {
         HostError::Down(_) => "host_down",
         HostError::NoAnswer(_) => "redeem_timeout",
         HostError::Refused { status, .. } if *status >= 500 => "host_down",
+        e if e.is("stale") => "host_down",
         HostError::Refused { .. } => "rejected",
     };
     json!({ "outcome": "failed", "error": error })
+}
+
+/// What one try of a wipe gave.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WipeTry {
+    /// The agent is gone from the pane host (also when it was not there).
+    Done,
+    /// The pane host refused for good: the job's outcome.
+    Failed(Value),
+    /// The pane host could not carry it out now (not reachable, held, failed itself): try again.
+    Again(HostError),
+}
+
+/// Judges one try of a wipe.
+pub fn wipe_try(r: Result<(), HostError>) -> WipeTry {
+    match r {
+        Ok(()) => WipeTry::Done,
+        Err(e) if e.is("not_found") => WipeTry::Done,
+        Err(e @ (HostError::Down(_) | HostError::NoAnswer(_))) => WipeTry::Again(e),
+        Err(e @ HostError::Refused { status, .. }) if status >= 500 => WipeTry::Again(e),
+        Err(_) => WipeTry::Failed(json!({ "outcome": "failed", "error": "rejected" })),
+    }
+}
+
+/// A claimed wipe the pane host could not carry out yet.
+#[derive(Debug, Clone)]
+struct PendingWipe {
+    session: String,
+    name: String,
+    since: Instant,
 }
 
 pub struct Config {
@@ -271,6 +306,8 @@ pub struct Drone {
     enrolments: Mutex<Sender<Enrolment>>,
     /// taken by the enrolment worker when it starts
     enrolments_in: Mutex<Option<Receiver<Enrolment>>>,
+    /// claimed wipes to try again, by job id
+    wipes: Mutex<BTreeMap<String, PendingWipe>>,
 }
 
 /// Lists the ids of a type's objects, page by page.
@@ -415,6 +452,7 @@ impl Drone {
             deferred: Mutex::new(BTreeSet::new()),
             enrolments: Mutex::new(enrolments),
             enrolments_in: Mutex::new(Some(enrolments_in)),
+            wipes: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -735,18 +773,19 @@ impl Drone {
                 if self.claim(&id).is_none() {
                     return;
                 }
-                let outcome = match self.host.remove(&agent.name) {
-                    Ok(()) => json!({ "outcome": "done" }),
-                    Err(e) if e.is("not_found") => json!({ "outcome": "done" }),
-                    Err(e) => Self::host_failure(&e),
+                let pending = PendingWipe {
+                    session: session.clone(),
+                    name: agent.name.clone(),
+                    since: Instant::now(),
                 };
-                if outcome["outcome"] == "done" {
-                    self.agents
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .remove(&session);
-                }
-                self.report(&id, outcome);
+                // while the client cools down after a failure the try fails at once: the wipe
+                // waits for its next try instead
+                let r = if self.host.cooling() {
+                    Err(HostError::Down("cooling down after a failure".into()))
+                } else {
+                    self.host.remove(&agent.name)
+                };
+                self.wipe_tried(&id, pending, wipe_try(r));
             }
             "enroll" => self.enroll(&id, &agent),
             _ => {}
@@ -850,9 +889,9 @@ impl Drone {
                 Self::failed("stale_key")
             }
             Ok(code) => {
-                let r = self
-                    .host
-                    .redeem(name, task.slot, &task.account, &code, &task.via);
+                let r =
+                    self.host
+                        .redeem(name, task.slot, &task.account, &code, &task.via, now_ms());
                 drop(code);
                 match r {
                     Ok(r) => {
@@ -906,6 +945,50 @@ impl Drone {
             .retain(|i| open.contains(i));
         for j in &jobs {
             self.handle_job(j);
+        }
+    }
+
+    /// Reports a tried wipe, or keeps it for another try while its time lasts.
+    fn wipe_tried(&self, id: &str, pending: PendingWipe, tried: WipeTry) {
+        let outcome = match tried {
+            WipeTry::Done => {
+                self.agents
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&pending.session);
+                json!({ "outcome": "done" })
+            }
+            WipeTry::Failed(outcome) => outcome,
+            WipeTry::Again(e) if pending.since.elapsed() < WIPE_RETRY_FOR => {
+                log(&format!("wipe {id}: {}: {e}; trying again", pending.name));
+                self.wipes
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(id.to_string(), pending);
+                return;
+            }
+            WipeTry::Again(e) => Self::host_failure(&e),
+        };
+        self.report(id, outcome);
+    }
+
+    /// Tries the kept wipes again, once the client no longer cools down. A wipe is idempotent:
+    /// one the pane host carried out unseen is `not_found` now, which is done.
+    pub fn retry_wipes(&self) {
+        let due: Vec<(String, PendingWipe)> = {
+            let mut w = self.wipes.lock().unwrap_or_else(|p| p.into_inner());
+            if w.is_empty() || self.host.cooling() {
+                return;
+            }
+            std::mem::take(&mut *w).into_iter().collect()
+        };
+        for (id, pending) in due {
+            let r = if self.host.cooling() {
+                Err(HostError::Down("cooling down after a failure".into()))
+            } else {
+                self.host.remove(&pending.name)
+            };
+            self.wipe_tried(&id, pending, wipe_try(r));
         }
     }
 
@@ -1214,7 +1297,40 @@ mod tests {
         assert_eq!(enroll_host_failure(&refused(503))["error"], "host_down");
         assert_eq!(enroll_host_failure(&refused(500))["error"], "host_down");
         assert_eq!(enroll_host_failure(&refused(409))["error"], "rejected");
+        // taken too late to start: the code was not used
+        let stale = HostError::Refused {
+            status: 409,
+            error: "stale".into(),
+            description: String::new(),
+        };
+        assert_eq!(enroll_host_failure(&stale)["error"], "host_down");
         assert_eq!(enroll_host_failure(&refused(400))["error"], "rejected");
+    }
+
+    #[test]
+    fn a_wipe_is_tried_again_until_the_pane_host_carries_it_out() {
+        let refused = |status, error: &str| HostError::Refused {
+            status,
+            error: error.into(),
+            description: String::new(),
+        };
+        assert_eq!(wipe_try(Ok(())), WipeTry::Done);
+        assert_eq!(wipe_try(Err(refused(404, "not_found"))), WipeTry::Done);
+        for again in [
+            HostError::Down("cooling down after a failure".into()),
+            HostError::NoAnswer("deadline".into()),
+            refused(502, "tmux"),
+            refused(503, "busy"),
+        ] {
+            assert!(
+                matches!(wipe_try(Err(again.clone())), WipeTry::Again(_)),
+                "{again}"
+            );
+        }
+        assert_eq!(
+            wipe_try(Err(refused(400, "invalid"))),
+            WipeTry::Failed(json!({ "outcome": "failed", "error": "rejected" }))
+        );
     }
 
     #[test]

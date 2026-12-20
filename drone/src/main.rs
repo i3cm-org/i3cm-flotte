@@ -127,12 +127,14 @@ fn main() {
     // the enrolment worker: redeeming a code takes long, the event loop does not wait for it
     let worker = drone.clone();
     std::thread::spawn(move || worker.run_enrolments());
-    // enrolment jobs that came before their turn are taken when it comes
+    // enrolment jobs that came before their turn are taken when it comes; wipes the pane host
+    // could not carry out are tried again
     let pacer = drone.clone();
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(DEFERRED_EVERY);
             pacer.retry_deferred();
+            pacer.retry_wipes();
         }
     });
     let mut after = None;
