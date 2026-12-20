@@ -356,6 +356,7 @@ test("manage fleets: a missing right or any other refusal shows no way out", asy
       [`POST /v1/modules/flotte/ops/${op}`]: { status, body },
     });
     await settle(); await settle();
+    if (op === "linkAccount") find(p, "data-agent", A1).querySelector("input").value = ACC;
     click(find(p, "data-do", op === "linkAccount" ? "link" : "remove"));
     await settle(); await settle();
     const note = p.querySelector(".flotte-note");
