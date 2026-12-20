@@ -4445,9 +4445,35 @@ fn a_new_drone_names_the_stale_wakers() {
         overview_entry(&f.t, &f.t.admin, &f.agent)["wakerStale"],
         json!(true)
     );
-    ok(f.link(&f.t.admin, json!({ "waker": drone2 })));
+    // a caller who does not read the drone's account sees the mark all the same
+    let view = ok(f.t.k.call(&f.t.op, "overview", json!({}), Via::Request));
+    assert_eq!(view["fleets"][0]["drone"], Value::Null, "{view}");
     assert_eq!(
-        overview_entry(&f.t, &f.t.admin, &f.agent)["wakerStale"],
-        json!(false)
+        overview_entry(&f.t, &f.t.op, &f.agent)["wakerStale"],
+        json!(true)
+    );
+    ok(f.link(&f.t.admin, json!({ "waker": drone2 })));
+    for who in [&f.t.admin, &f.t.op] {
+        assert_eq!(
+            overview_entry(&f.t, who, &f.agent)["wakerStale"],
+            json!(false)
+        );
+    }
+    // the schedule keeps the mark when the fleet's drone changes otherwise
+    ok(f.link(&f.t.admin, json!({ "waker": f.t.drone })));
+    assert_eq!(f.attr("wakerStale"), json!(true));
+    f.t.k
+        .w
+        .borrow_mut()
+        .objs
+        .get_mut(&f.agent)
+        .unwrap()
+        .attrs
+        .remove("wakerStale");
+    ok(f.t.k.schedule());
+    assert_eq!(f.attr("wakerStale"), json!(true));
+    assert_eq!(
+        overview_entry(&f.t, &f.t.op, &f.agent)["wakerStale"],
+        json!(true)
     );
 }

@@ -54,6 +54,9 @@ export class Agent {
   linkedBy?: string;
   /** The drone account the sponsor named as the agent's waker (an id, as given). */
   wakerDrone?: string;
+  /** True while `wakerDrone` is set and is not the fleet's drone; written by the module's carrier
+   * (`bindDrone`, `linkAccount`, the schedule), so that everyone who sees the agent sees it. */
+  wakerStale?: boolean;
   /** False once the bound account is switched off; written by the schedule on a change only. */
   accountActive?: boolean;
   /** True once the account's sponsor is no longer `linkedBy`; written by the schedule on a

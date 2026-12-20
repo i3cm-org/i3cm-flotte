@@ -515,13 +515,16 @@ pub fn bind_drone(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
     if refs(&d, "flotteFleet").iter().any(|f| f != fleet_id) {
         return Err(bad());
     }
-    let stale = stale_wakers(sys, fleet_id, drone)?;
+    let (stale, marks) = stale_wakers(sys, fleet_id, drone)?;
     if first_ref(&fleet, "drone").as_deref() == Some(drone) {
+        if !marks.is_empty() {
+            sys.order(&json!(marks))?;
+        }
         return Ok(
             json!({ "fleet": fleet_id, "drone": drone, "unchanged": true, "staleWakers": stale }),
         );
     }
-    let mut ops = Vec::new();
+    let mut ops = marks;
     let old = attr_str(&fleet, FLEET, "droneAssignment");
     if !old.is_empty() && sys.get(&old).is_ok() {
         ops.push(json!({ "op": "delete", "id": old }));
@@ -542,19 +545,41 @@ pub fn bind_drone(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
     Ok(json!({ "fleet": fleet_id, "drone": drone, "staleWakers": stale }))
 }
 
-/// The active agents of a fleet whose sponsor named another drone than `drone` as their waker.
-/// Nothing is written to them: the sponsor changes the waker in the messaging module and tells
-/// `linkAccount`.
-fn stale_wakers(sys: &dyn Host, fleet_id: &str, drone: &str) -> Result<Vec<String>, String> {
+/// The active agents of a fleet whose sponsor named another drone than `drone` as their waker,
+/// and the updates of `wakerStale` for the fleet's agents where it changes. Only that mark is
+/// written: the sponsor changes the waker in the messaging module and tells `linkAccount`.
+fn stale_wakers(
+    sys: &dyn Host,
+    fleet_id: &str,
+    drone: &str,
+) -> Result<(Vec<String>, Vec<Value>), String> {
     let mut out = Vec::new();
+    let mut marks = Vec::new();
     for a in all_ends(sys, fleet_id, "agents")? {
         let agent = object(sys, &a, AGENT)?;
         let waker = attr_str(&agent, AGENT, "wakerDrone");
-        if attr_str(&agent, AGENT, "state") == "active" && !waker.is_empty() && waker != drone {
-            out.push(a);
+        let stale = waker_stale(&waker, Some(drone));
+        if attr_str(&agent, AGENT, "state") == "active" && stale {
+            out.push(a.clone());
+        }
+        if marked_stale(&agent) != stale {
+            marks.push(update(&a, AGENT, json!({ "wakerStale": stale })));
         }
     }
-    Ok(out)
+    Ok((out, marks))
+}
+
+/// Whether the waker an agent's sponsor named is not the fleet's drone: computed by the carrier,
+/// which reads the fleet's drone, and kept on the agent as `wakerStale`, so that everyone who
+/// sees the agent sees the mark, also without reading the drone's account.
+fn waker_stale(waker: &str, fleet_drone: Option<&str>) -> bool {
+    !waker.is_empty() && fleet_drone.is_some_and(|d| d != waker)
+}
+
+fn marked_stale(agent: &Value) -> bool {
+    attr(agent, AGENT, "wakerStale")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 pub fn retire_fleet(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
@@ -868,7 +893,8 @@ pub fn create_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Va
             "accountAssignment": asg, "accountOrigin": ORIGIN, "accountActive": true,
             "sponsorChanged": false, "enroll": "none", "enrollError": null,
             "sealedCode": null, "sealedAt": null,
-            "a2aAgent": null, "a2aMember": null, "wakerDrone": null, "linkedBy": null,
+            "a2aAgent": null, "a2aMember": null, "wakerDrone": null, "wakerStale": null,
+            "linkedBy": null,
         }),
     ));
     sys.order(&json!(ops))?;
@@ -1165,6 +1191,7 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
         for (k, v) in &differs {
             attrs[*k] = json!(v);
         }
+        mark_waker(&ctx, &mut attrs);
         ops.push(update(agent_id, AGENT, attrs));
         if let Err(e) = sys.order(&json!(ops)) {
             let _ = sys.order(&json!([{ "op": "delete", "id": asg }]));
@@ -1223,6 +1250,7 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
         attrs["sealedCode"] = Value::Null;
         attrs["sealedAt"] = Value::Null;
     }
+    mark_waker(&ctx, &mut attrs);
     ops.push(update(agent_id, AGENT, attrs));
     if let Err(e) = sys.order(&json!(ops)) {
         let _ = sys.order(&json!([{ "op": "delete", "id": asg }]));
@@ -1238,6 +1266,15 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
         r["replaced"] = json!(o);
     }
     Ok(r)
+}
+
+/// Sets `wakerStale` along with a `wakerDrone` that an update of the agent writes.
+fn mark_waker(ctx: &Ctx, attrs: &mut Value) {
+    if let Some(w) = attrs.get("wakerDrone") {
+        let waker = w.as_str().unwrap_or("").to_string();
+        let drone = first_ref(&ctx.fleet, "drone");
+        attrs["wakerStale"] = json!(waker_stale(&waker, drone.as_deref()));
+    }
 }
 
 /// Delivers a redemption code to the agent: `sealed` is the code sealed in the browser for the
@@ -2192,8 +2229,6 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
                 let v = attr_str(&a, AGENT, k);
                 if v.is_empty() { Value::Null } else { json!(v) }
             };
-            let waker = attr_str(&a, AGENT, "wakerDrone");
-            let fleet_drone = first_ref(&f, "drone");
             let mut entry = json!({
                 "id": aid, "name": attr_str(&a, AGENT, "name"), "slot": attr_i64(&a, AGENT, "slot"),
                 "profile": attr_str(&a, AGENT, "profile"), "state": attr_str(&a, AGENT, "state"),
@@ -2204,8 +2239,8 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
                 "enroll": text("enroll"), "enrollError": text("enrollError"),
                 "codeWaiting": !attr_str(&a, AGENT, "sealedCode").is_empty(),
                 "sponsorChanged": attr(&a, AGENT, "sponsorChanged"),
-                // the drone shows only to a caller who reads its account
-                "wakerStale": !waker.is_empty() && fleet_drone.as_ref().is_some_and(|d| *d != waker),
+                // kept by the carrier, which reads the fleet's drone: the same for every caller
+                "wakerStale": marked_stale(&a),
                 "linkedByMe": attr_str(&a, AGENT, "linkedBy") == caller.me(),
             });
             // the state of an account the module made, for its sponsor (token expiry, use of
@@ -2480,6 +2515,15 @@ pub fn tick(h: &dyn Host, _p: &Value) -> Result<Value, String> {
             if was != now_changed {
                 m.insert("sponsorChanged".into(), json!(now_changed));
             }
+        }
+        // 6. the waker the sponsor named is not (or again) the fleet's drone: kept up to date
+        // here too, should the fleet's drone change other than by `bindDrone`
+        let fleet_drone = first_ref(&a, "fleet")
+            .and_then(|fid| h.get(&fid).ok())
+            .and_then(|f| first_ref(&f, "drone"));
+        let stale = waker_stale(&attr_str(&a, AGENT, "wakerDrone"), fleet_drone.as_deref());
+        if marked_stale(&a) != stale {
+            m.insert("wakerStale".into(), json!(stale));
         }
         if !m.is_empty() {
             shown += 1;
