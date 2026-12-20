@@ -59,9 +59,6 @@ impl Host for Kernel<'_> {
     fn issue_redeem_code(&self, account: &str, ttl_minutes: u32) -> Result<Value, String> {
         parse(self.0.issue_redeem_code(account, ttl_minutes))
     }
-    fn deactivate_account(&self, account: &str) -> Result<(), String> {
-        self.0.deactivate_account(account)
-    }
     fn revoke_tokens(&self, account: &str) -> Result<u32, String> {
         self.0.revoke_tokens(account)
     }

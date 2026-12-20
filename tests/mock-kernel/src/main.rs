@@ -29,8 +29,15 @@
 //!   refused for the module's types), in the answer forms of the kernel: object reads without
 //!   `references` except from the batch with `references: true`, lists as bare arrays of summaries.
 //! - `GET /v1/ui/pages`: the module's pages as the kernel would list them for the caller.
-//! - `/mock/...`: test control (accounts, assignments, clock, schedule, audit, events, and a dump
-//!   of the tenant with every version for the search of a marker).
+//! - `/mock/...`: test control (accounts, assignments, clock, schedule, audit, events, a dump
+//!   of the tenant with every version for the search of a marker, and what a tenant
+//!   administrator does to an agent account outside the module: switch it off, delete it).
+//!
+//! Agent accounts the module makes behave as in kernel 0.12.7: a new code ends the open code but
+//! no token; `revoke-tokens` ends every token (they answer `401` afterwards) and the open code;
+//! the module's carrier deletes such an account with `{"op": "delete"}` (refused when it holds an
+//! assignment outside the module's rooms), after which `account-info` answers `agent.not_found`.
+//! Switched-off accounts count against the sponsor's limit of 20, deleted ones do not.
 //!
 //! Rights of the pane routes (caller's profiles on the session's room or above):
 //!
@@ -327,6 +334,15 @@ fn control(s: &mut State, req: &Request, p: &[&str]) -> Response {
         ("POST", "streams-full") => {
             s.streams_full = b.get("on").and_then(Value::as_bool).unwrap_or(true);
             ok(json!({ "on": s.streams_full }))
+        }
+        // a tenant administrator switches an account off, or deletes it
+        ("POST", "switch-off") => {
+            s.k.switch_off(&str_of("account"));
+            ok(json!({}))
+        }
+        ("POST", "delete-account") => {
+            s.k.delete_as_admin(&str_of("account"));
+            ok(json!({}))
         }
         ("POST", "revoke") => {
             let token = str_of("token");

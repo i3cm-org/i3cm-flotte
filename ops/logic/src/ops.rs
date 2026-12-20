@@ -656,19 +656,31 @@ pub fn add_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, 
     )
 }
 
-/// Whether an agent account was made by this module (the kernel answers `account-info` only for
-/// those).
-fn module_account(sys: &dyn Host, account: &str) -> Option<Value> {
-    sys.account_info(account).ok()
+/// Whether an agent account was made by this module: the kernel answers `account-info` to the
+/// carrier only for those, and `agent.not_found` for any other account (also one already
+/// deleted). Any other error is passed on.
+fn module_account(sys: &dyn Host, account: &str) -> Result<bool, String> {
+    match sys.account_info(account) {
+        Ok(_) => Ok(true),
+        Err(e) if error_id(&e) == "agent.not_found" => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
-/// Switches off an account the module made and ends its tokens and its open code.
-fn retire_account(sys: &dyn Host, account: &str) -> Result<(), String> {
-    if let Some(info) = module_account(sys, account) {
-        if info.get("active").and_then(Value::as_bool).unwrap_or(false) {
-            sys.deactivate_account(account)?;
-        }
+/// Deletes an account the module made, once it is no agent's account any more: first its tokens
+/// and its open code end, then the carrier deletes it (with its assignments). A deleted account
+/// no longer counts against the sponsor's limit of agent accounts for the module, a switched-off
+/// one would. An account the module did not make (one a tenant administrator made and
+/// `linkAccount` bound) is left as it is. The carrier's right to delete reaches every agent
+/// account below the room `flotte`, so the check with `account-info` comes first, always.
+///
+/// The operation is one order: when ending the tokens or deleting fails (the kernel refuses to
+/// delete an account that holds assignments or memberships outside the module's rooms), the
+/// kernel aborts the whole operation, and nothing of it stays.
+fn delete_module_account(sys: &dyn Host, account: &str) -> Result<(), String> {
+    if module_account(sys, account)? {
         sys.revoke_tokens(account)?;
+        sys.order(&json!([{ "op": "delete", "id": account }]))?;
     }
     Ok(())
 }
@@ -723,6 +735,8 @@ fn admin_agent(caller: &dyn Host, sys: &dyn Host, agent_id: &str) -> Result<Ctx,
 /// Makes the agent account of the module for an agent: in the room `_accounts` of its fleet, the
 /// caller its sponsor, with the profile `flotte:agent` at the agent's room. The kernel takes this
 /// only from a person with a token of their own (`agent.token_required` from a browser session).
+/// An agent whose earlier account was deleted outside the module (the kernel ended the reference
+/// with it) gets a new one; the ids kept on the agent and the session are overwritten.
 pub fn create_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
     let agent_id = param(p, "agent")?;
     let ctx = admin_agent(caller, sys, agent_id)?;
@@ -752,10 +766,19 @@ pub fn create_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Va
 /// A redemption code for the agent's account: 60 minutes, once. Only the account's sponsor gets
 /// one (the kernel checks it), only with a token of their own; the answer is never kept.
 ///
+/// A new code ends the account's tokens: the kernel ends only the open code when it issues one,
+/// and each redemption adds a token, so the operation first ends every token and the open code
+/// (`revoke-tokens`), then issues the code. At most one token per account is valid that way, and
+/// a lost or stolen one ends with the next code. `revoked` in the answer is the number of tokens
+/// ended. Every check of the module comes before the two calls to the kernel; when the kernel
+/// refuses the code (not the sponsor, a switched-off account, a browser session), it aborts the
+/// whole operation, the revocation included, and the tokens stay valid.
+///
 /// A soft lock: while the agent's session runs or starts, the operation refuses with
-/// `flotte.session_running` and issues no code, unless `force: true` is given. The usual way is
-/// to stop the agent, issue the code, enroll and start again; `force` is for an emergency (a lost
-/// token while the agent runs).
+/// `flotte.session_running`, ends no token and issues no code, unless `force: true` is given. The
+/// usual way is to stop the agent, issue the code, enroll and start again. `force` is for an
+/// emergency (a lost or stolen token while the agent runs): the running agent loses its access to
+/// the kernel at once, until the new code is redeemed.
 pub fn issue_code(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
     let agent_id = param(p, "agent")?;
     let force = match p.get("force") {
@@ -783,7 +806,7 @@ pub fn issue_code(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
             "flotte.session_running",
             409,
             "the agent's session runs or is starting",
-            "Stop the agent first, then issue the code. To issue one anyway, call again with `force: true`.",
+            "Stop the agent first, then issue the code. In an emergency call again with `force: true`: a new code ends the agent's current token at once.",
             json!({ "agent": agent_id, "sessionState": state }),
         ));
     }
@@ -796,18 +819,20 @@ pub fn issue_code(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
             json!({ "agent": agent_id }),
         )
     })?;
+    let revoked = sys.revoke_tokens(&account)?;
     let code = sys.issue_redeem_code(&account, CODE_MINUTES)?;
     Ok(json!({
         "agent": agent_id, "agentName": attr_str(&ctx.agent, AGENT, "name"), "account": account,
         "code": code.get("secret").cloned().unwrap_or(Value::Null),
         "expires": code.get("expires").cloned().unwrap_or(Value::Null),
+        "revoked": revoked,
     }))
 }
 
 /// Makes an agent account the module did not make the agent's account (one a tenant
 /// administrator made): assigns it `flotte:agent` at the agent's room and ends an earlier
-/// account's assignment and registration. It does not register the pane: the agent does that
-/// itself, with its own token.
+/// account's assignment and registration; an earlier account the module made is deleted. It does
+/// not register the pane: the agent does that itself, with its own token.
 pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
     let agent_id = param(p, "agent")?;
     let account = param(p, "account")?;
@@ -858,11 +883,12 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
         let _ = sys.order(&json!([{ "op": "delete", "id": asg }]));
         return Err(e);
     }
-    // last, the old account is switched off, once the new one is bound. The operation is one
-    // order: when switching it off or ending its tokens fails, the kernel aborts the whole order,
-    // the binding above included, so nothing is left half done and a repeated call does it all.
+    // last, an old account the module made ends its tokens and is deleted, once the new one is
+    // bound. The operation is one order: when ending the tokens or deleting fails, the kernel
+    // aborts the whole order, the binding above included, so nothing is left half done and a
+    // repeated call does it all.
     if let Some(o) = old.filter(|o| o != account) {
-        retire_account(sys, &o)?;
+        delete_module_account(sys, &o)?;
     }
     Ok(json!({ "agent": agent_id, "account": account }))
 }
@@ -877,6 +903,12 @@ fn agent_removed(agent_id: &str) -> String {
     )
 }
 
+/// Removes an agent: ends every assignment at its room, unbinds its account, and leaves a job
+/// `wipe` for the drone; the schedule deletes the objects once the wipe is done. An account the
+/// module made for the agent ends its tokens and is deleted in the same operation; one a tenant
+/// administrator made stays as it is, only unbound. When the kernel refuses to delete the account
+/// (it holds assignments or memberships outside the module's rooms), the whole operation is
+/// aborted and the agent stays.
 pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
     let agent_id = param(p, "agent")?;
     let room = module_room(sys)?;
@@ -916,9 +948,10 @@ pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     ops.push(update(&ctx.session_id, SESSION, json!({ "holders": [] })));
     ops.extend(job_ops("job", &ctx, "wipe", &caller.me(), t, json!({})));
     let r = sys.order(&json!(ops))?;
-    // an account the module made is switched off and keeps lying in `_accounts`
+    // an account the module made ends its tokens and is deleted: it no longer counts against
+    // its sponsor's limit
     if let Some(a) = account {
-        retire_account(sys, &a)?;
+        delete_module_account(sys, &a)?;
     }
     Ok(json!({ "agent": agent_id, "job": created(&r, "job"), "state": "open" }))
 }

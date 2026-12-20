@@ -32,17 +32,19 @@ pub trait Host {
     /// Milliseconds since 1970-01-01 UTC by the kernel's clock.
     fn now_ms(&self) -> Result<i64, String>;
 
-    // Agent accounts of the module (kernel 0.12.6). The writing functions need the carrier's
-    // handle and the request of a person with a token of their own; a failure aborts the order.
+    // Agent accounts of the module (kernel 0.12.7). The writing functions need the carrier's
+    // handle; creating one and issuing its code also the request of a person with a token of
+    // their own. A failure aborts the whole order of the operation. An account the module made
+    // is deleted like any object, with `{"op": "delete", "id": …}` in an `order` of the carrier.
 
     /// A new agent account for the person who asks, in a room of the module; its id.
     fn create_agent_account(&self, name: &str, room: &str) -> Result<String, String>;
     /// A redemption code for an agent account of the module, for its sponsor only:
-    /// `{"invitation", "secret", "expires"}`. Only in an operation marked `secretResult`.
+    /// `{"invitation", "secret", "expires"}`. Only in an operation marked `secretResult`. It ends
+    /// the account's open code, but none of its tokens.
     fn issue_redeem_code(&self, account: &str, ttl_minutes: u32) -> Result<Value, String>;
-    /// Switches an agent account of the module off.
-    fn deactivate_account(&self, account: &str) -> Result<(), String>;
-    /// Ends the valid tokens and the open code of an agent account of the module.
+    /// Ends the valid tokens and the open code of an agent account of the module; the number of
+    /// tokens it ended.
     fn revoke_tokens(&self, account: &str) -> Result<u32, String>;
     /// The state of an agent account of the module: `{"account", "active", "sponsor",
     /// "redeemedAt", "attemptsAfterUse", "tokens", "tokenExpires", "lastUsed"}`. Never aborts.

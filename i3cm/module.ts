@@ -10,7 +10,8 @@ export const module = { name: "flotte", requires: ["base"], version: "0.4.0" };
  * the agent's room. Rights act at these rooms: nothing of the module carries a condition. */
 export const rooms: string[] = ["flotte"];
 // Below each fleet's room lies the room `_accounts` with the agent accounts the module makes for
-// the fleet: the kernel never deletes an account, so they do not lie in an agent's room.
+// the fleet. They do not lie in an agent's room: an account outlives a removal only until the
+// carrier deletes it (removeAgent, linkAccount), and the agent's room goes later, with the wipe.
 
 /** Who a profile is meant for (not yet in a kernel release): `person` is assigned to people by
  * hand, `account` to drones and carriers, `data` arises from data (the module's code assigns it). */
@@ -69,11 +70,15 @@ export const profiles: (ProfileDef & { assign?: Assign })[] = [
     { sign: "+", art: ["read", "write"], types: ["flotte:Session"], room: "flotte" },
   ] },
   /** The module's own account: builds rooms, writes the module's objects, assigns and ends the
-   * pane and drone profiles inside the operations, which check who asks. */
+   * pane and drone profiles inside the operations, which check who asks. It deletes the agent
+   * accounts the module made (removeAgent, linkAccount), after asking the kernel with
+   * `account-info` that an account is one of them: the right reaches every agent account below
+   * the room `flotte`. */
   { name: "system", assign: "account", selfService: "Only the module's own account holds it: it writes sessions, jobs and assignments inside the module's operations, which check who asks.", rights: [
     { sign: "+", art: ["read", "write", "create", "delete"], types: ["flotte:Fleet", "flotte:Agent", "flotte:Session", "flotte:Screen", "flotte:Job"], room: "flotte" },
     { sign: "+", art: ["read", "create", "delete"], types: ["base:Room"], room: "flotte" },
     { sign: "+", art: ["read", "grant", "delete"], types: ["base:Assignment"], room: "flotte" },
+    { sign: "+", art: ["delete"], types: ["base:AgentAccount"], room: "flotte" },
     { sign: "+", art: ["read"], types: ["base:Account", "base:PersonAccount", "base:AgentAccount", "base:DroneAccount", "base:Profile", "base:Room"], room: "root" },
   ] },
 ];
@@ -93,10 +98,12 @@ export const operations: Op[] = [
   { name: "addAgent", impersonates: ["system"], directOnly: true, humanOnly: true },
   /** Makes the agent's account (`create-agent-account`), the caller its sponsor. */
   { name: "createAccount", impersonates: ["system"], directOnly: true, humanOnly: true },
-  /** A redemption code for the agent's account, for its sponsor (`issue-redeem-code`). */
+  /** A redemption code for the agent's account, for its sponsor: ends the account's tokens and
+   * open code first (`revoke-tokens`), then issues the code (`issue-redeem-code`). */
   { name: "issueCode", impersonates: ["system"], directOnly: true, humanOnly: true, secretResult: true },
   /** Makes an account the module did not make the agent's account. */
   { name: "linkAccount", impersonates: ["system"], directOnly: true, humanOnly: true },
+  /** Removes an agent; deletes an account the module made for it. */
   { name: "removeAgent", impersonates: ["system"], directOnly: true, humanOnly: true },
   { name: "startSession", impersonates: ["system"], directOnly: true },
   { name: "stopSession", impersonates: ["system"], directOnly: true },

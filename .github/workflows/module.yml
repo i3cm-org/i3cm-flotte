@@ -3,13 +3,15 @@
 # acceptance cases run against the in-memory tenant), the component for wasm32-wasip2, and the
 # component tests of the pages (job ui; no browser).
 #
-# The module needs kernel 0.12.6 (WIT i3cm:module@0.11.0: pane routes, `directOnly`, `humanOnly`,
-# `secretResult`, agent accounts of a module); its tests run against a kernel mock and have not
-# yet run against a live kernel. The page `fleets` needs the frame of the next kernel release
-# (pages by level), so the job `typecat` below checks module.ts against the kernel's main branch
-# and allows only the errors listed in tests/typecat/expected-errors.txt (none at present); on a
-# tag it must pass without errors. Once a kernel release passes typecat for module.ts, set
-# `typecat: true` with `kernel-ref` here and drop the job. The job `ui` runs against v0.12.6.
+# The module needs kernel 0.12.7 (WIT i3cm:module@0.11.0: pane routes, `directOnly`, `humanOnly`,
+# `secretResult`, agent accounts of a module that its carrier deletes, the frame that opens pages
+# by level, `i3cm op`); its tests run against a kernel mock and have not yet run against a live
+# kernel. The shared workflow runs typecat against v0.12.7 (`typecat: true`, `kernel-ref`): it
+# fails on any error. It does not compare warnings, so the job `typecat` below stays, against the
+# same release: it allows only the errors listed in tests/typecat/expected-errors.txt (none) and
+# only the warnings listed in tests/typecat/expected-warnings.txt; on a tag it must pass without
+# errors. Drop the job once the shared workflow takes a list of expected warnings. The job `ui`
+# runs against v0.12.7 too.
 name: module
 
 on:
@@ -30,7 +32,9 @@ jobs:
       public: false
       tag-runner: github
       rust-toolchain: stable
-      typecat: false
+      typecat: true
+      # v0.12.7, the minimum kernel
+      kernel-ref: 4e234f9bddc0d2b6b7975790cfbe872b178411ca
       test-command: cargo test --locked -p flotte-logic
       clippy-args: -p flotte-logic --all-targets -- -D warnings
 
@@ -46,7 +50,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: i3cm-org/i3cm-base
-          ref: c90784e7a84c5388486a9c8e9c5681d171f99c5f # v0.12.6
+          ref: 4e234f9bddc0d2b6b7975790cfbe872b178411ca # v0.12.7
           path: .i3cm-kernel
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -57,7 +61,7 @@ jobs:
           node tests/ui/run.mjs .i3cm-kernel
 
   typecat:
-    # typecat against the kernel's main branch. Errors listed in tests/typecat/expected-errors.txt
+    # typecat against kernel v0.12.7, the minimum kernel. Errors listed in tests/typecat/expected-errors.txt
     # (kernel parts the module is built ahead of) are allowed on branches; any other error, or a
     # warning not in tests/typecat/expected-warnings.txt, fails. A tag needs no error at all.
     name: typecat
@@ -70,7 +74,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: i3cm-org/i3cm-base
-          ref: main
+          ref: 4e234f9bddc0d2b6b7975790cfbe872b178411ca # v0.12.7
           path: .i3cm-kernel
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

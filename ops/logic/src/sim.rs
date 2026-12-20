@@ -7,7 +7,10 @@
 //! link of `flotte:Session.account` only when the agent account wrote it itself. Writes of
 //! accounts other than the carrier run the module's own `before` hook (`guard`), with the
 //! parameters the kernel gives it. Agent accounts of the module (`create-agent-account`,
-//! redemption codes, tokens of 90 days) are kept with hashes of their secrets only.
+//! redemption codes, tokens of 90 days) are kept with hashes of their secrets only; as in kernel
+//! 0.12.7 a new code ends no token, `revoke-tokens` ends the tokens and the open code, and the
+//! carrier deletes such an account with `{"op": "delete"}` in the module's rooms (switched-off
+//! accounts count against the sponsor's limit, deleted ones do not).
 //!
 //! It knows only what the module uses, and decides rights the way the kernel's rules describe
 //! them: a right of a profile assigned at room R covers what lies in R or below; `write`
@@ -355,8 +358,11 @@ impl World {
     /// The account a valid token names.
     pub fn token_account(&self, token: &str) -> Option<String> {
         let t = self.tokens.get(&hash(token))?;
-        (!t.revoked && t.expires > self.clock && !self.deactivated(&t.account))
-            .then(|| t.account.clone())
+        (!t.revoked
+            && t.expires > self.clock
+            && self.objs.contains_key(&t.account)
+            && !self.deactivated(&t.account))
+        .then(|| t.account.clone())
     }
 
     pub fn deactivated(&self, account: &str) -> bool {
@@ -719,6 +725,10 @@ impl World {
                     if !self.objs.contains_key(&id) {
                         return Err(err("object.not_found", 404));
                     }
+                    if self.is(&id, "base:AgentAccount") {
+                        self.delete_account_checked(account, &id)?;
+                        continue;
+                    }
                     self.touch(&id);
                     self.objs.remove(&id);
                     self.links.retain(|l| l.from != id && l.to != id);
@@ -844,6 +854,63 @@ impl World {
         self.audit.push(line);
     }
 
+    /// Whether a room lies in the module's tree (`flotte` or below).
+    fn in_module_tree(&self, room: &str) -> bool {
+        self.up(room).contains(&self.flotte)
+    }
+
+    /// `{"op": "delete"}` of an agent account in an order of `account`. The module's carrier holds
+    /// `delete` on `base:AgentAccount` only in the room `flotte` and below (its profile `system`),
+    /// and may end assignments only there: an account outside that tree, or one that holds an
+    /// assignment outside it, is refused (`rights.denied`), and the order aborts. Others delete
+    /// accounts only as a tenant administrator ([`Kernel::delete_as_admin`]).
+    fn delete_account_checked(&mut self, account: &str, id: &str) -> Result<(), String> {
+        if account != self.carrier {
+            return Err(err("rights.denied", 404));
+        }
+        let rooms = self.objs[id].rooms.clone();
+        if !rooms.iter().any(|r| self.in_module_tree(r)) {
+            return Err(err("rights.denied", 404));
+        }
+        if self
+            .assignments(id)
+            .iter()
+            .any(|(_, _, room)| !self.in_module_tree(room))
+        {
+            return Err(err("rights.denied", 404));
+        }
+        self.delete_account(id);
+        Ok(())
+    }
+
+    /// Deletes an account with its assignments, as the kernel does: the references to it end,
+    /// no hook of the module runs for them, and the objects at their other ends get a new version.
+    /// A deleted account is no account of the module any more; its tokens are no longer valid.
+    pub fn delete_account(&mut self, id: &str) {
+        for (asg, _, _) in self.assignments(id) {
+            self.objs.remove(&asg);
+            self.links.retain(|l| l.from != asg && l.to != asg);
+        }
+        let others: Vec<String> = self
+            .links
+            .iter()
+            .filter_map(|l| {
+                if l.to == id {
+                    Some(l.from.clone())
+                } else if l.from == id {
+                    Some(l.to.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for o in others {
+            self.touch(&o);
+        }
+        self.objs.remove(id);
+        self.links.retain(|l| l.from != id && l.to != id);
+    }
+
     fn create_agent_account(&mut self, me: &str, name: &str, room: &str) -> Result<String, String> {
         if me != self.carrier {
             return Err(err("module.not_carrier", 400));
@@ -961,21 +1028,6 @@ impl World {
         Ok(json!({ "account": code.account, "token": token, "expires": crate::time::iso(expires) }))
     }
 
-    fn deactivate_account(&mut self, me: &str, account: &str) -> Result<(), String> {
-        if me != self.carrier {
-            return Err(err("module.not_carrier", 400));
-        }
-        if !self.module_agent(account) {
-            return Err(err("agent.not_found", 404));
-        }
-        if let Some(o) = self.objs.get_mut(account) {
-            o.attrs.insert("deactivated".into(), json!(true));
-            o.attrs.insert("deactivatedBy".into(), json!("module"));
-        }
-        self.audit_line("agent.deactivate", account);
-        Ok(())
-    }
-
     fn revoke_tokens(&mut self, me: &str, account: &str) -> Result<u32, String> {
         if me != self.carrier {
             return Err(err("module.not_carrier", 400));
@@ -1080,9 +1132,6 @@ impl Host for View<'_> {
         Err(err("module.read_only", 400))
     }
     fn issue_redeem_code(&self, _account: &str, _ttl: u32) -> Result<Value, String> {
-        Err(err("module.read_only", 400))
-    }
-    fn deactivate_account(&self, _account: &str) -> Result<(), String> {
         Err(err("module.read_only", 400))
     }
     fn revoke_tokens(&self, _account: &str) -> Result<u32, String> {
@@ -1205,10 +1254,6 @@ impl Host for Handle<'_> {
         self.writable()?;
         self.w.borrow_mut().issue_code(&self.me, account, ttl)
     }
-    fn deactivate_account(&self, account: &str) -> Result<(), String> {
-        self.writable()?;
-        self.w.borrow_mut().deactivate_account(&self.me, account)
-    }
     fn revoke_tokens(&self, account: &str) -> Result<u32, String> {
         self.writable()?;
         self.w.borrow_mut().revoke_tokens(&self.me, account)
@@ -1288,6 +1333,24 @@ impl Kernel {
 
     pub fn is_person(&self, account: &str) -> bool {
         self.w.borrow().is(account, "base:PersonAccount")
+    }
+
+    /// A tenant administrator switches an account off (`deactivatedBy: admin`). It still counts
+    /// against its sponsor's limit of agent accounts for the module.
+    pub fn switch_off(&self, account: &str) {
+        let mut w = self.w.borrow_mut();
+        if let Some(o) = w.objs.get_mut(account) {
+            o.attrs.insert("deactivated".into(), json!(true));
+            o.attrs.insert("deactivatedBy".into(), json!("admin"));
+        }
+    }
+
+    /// A tenant administrator deletes an account (`DELETE /v1/objects/{id}`), outside the module:
+    /// its assignments and the references to it end without the module's hook.
+    pub fn delete_as_admin(&self, account: &str) {
+        let mut w = self.w.borrow_mut();
+        w.delete_account(account);
+        w.commit();
     }
 
     fn run(&self, caller: &str, def: &OpDef, params: &Value) -> Result<Value, String> {
