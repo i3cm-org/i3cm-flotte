@@ -168,18 +168,20 @@ class World(unittest.TestCase):
         self.assertEqual(status, 200, f"{op}: {v}")
         return v
 
-    def start_drone(self, token_file=None):
+    def start_drone(self, token_file=None, reconcile_s=None):
         if token_file is None:
             token_file = os.path.join(self.tmp, "token")
             fd = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             os.write(fd, self.drone["token"].encode())
             os.close(fd)
         env = dict(os.environ, I3CM_FLOTTE_SOCKET=self.socket)
+        if reconcile_s is not None:
+            env["I3CM_FLOTTE_RECONCILE_S"] = str(reconcile_s)
         return self.start(DRONE + ["--server", self.http.base, "--token-file", token_file], "drone.log", env)
 
-    def running_drone(self):
+    def running_drone(self, reconcile_s=None):
         """Starts the drone and waits until it has registered (agents need its profiles)."""
-        p = self.start_drone()
+        p = self.start_drone(reconcile_s=reconcile_s)
         fleet = lambda: self.http.call("GET", f"/v1/objects/{self.fleet}", token=self.admin["token"])[1]
         self.assertTrue(wait_for(lambda: fleet()["parts"][0]["attributes"].get("state") == "running"),
                         self.output(p))
@@ -226,10 +228,47 @@ class World(unittest.TestCase):
     def pane(self, account_id, who=None):
         return self.http.call("GET", f"/v1/agents/{account_id}/pane", token=(who or self.op)["token"])
 
+    @staticmethod
+    def part(obj, type_):
+        """The attributes of one part of an object as the kernel answers it; None without it."""
+        for p in (obj or {}).get("parts") or []:
+            if p.get("type") == type_:
+                return p.get("attributes") or {}
+        return None
+
+    def jobs(self, session, who=None):
+        """The data source `jobs`: the session's job part and snapshot part (or None each)."""
+        return self.ok(who or self.op, "jobs", {"session": session})
+
+    def job(self, session, who=None):
+        return self.jobs(session, who).get("job") or {}
+
+    def job_done(self, session, seq, who=None) -> bool:
+        """Whether the job with this sequence number is the session's and done."""
+        j = self.job(session, who)
+        return j.get("jobSeq") == seq and j.get("jobState") == "done"
+
+    def drone_job(self, session) -> dict:
+        """The session's job part as the drone reads it (also after the agent was removed)."""
+        status, v = self.http.call("POST", "/v1/objects/batch", {"ids": [session]}, token=self.drone["token"])
+        self.assertEqual(status, 200, v)
+        return World.part((v["objects"] or [None])[0], "flotte:Job") or {}
+
+    def ops_log(self, op=None, session=None) -> list[dict]:
+        """The operations called through HTTP (the mock's log), of one operation and job."""
+        status, v = self.http.call("GET", "/mock/ops")
+        self.assertEqual(status, 200, v)
+        return [o for o in v["ops"] if (op is None or o["op"] == op)
+                and (session is None or (o.get("params") or {}).get("job") == session)]
+
+    def before(self, op, actions, times=1):
+        """Actions the mock runs before the next calls of an operation."""
+        self.ctl("before-op", {"op": op, "times": times, "actions": actions})
+
     def session_state(self, who, session):
         status, v = self.http.call("GET", f"/v1/objects/{session}", token=who["token"])
         self.assertEqual(status, 200, v)
-        return v["parts"][0]["attributes"]
+        return self.part(v, "flotte:Session")
 
     def wait_state(self, who, session, want, timeout=30.0):
         got = wait_for(lambda: self.session_state(who, session).get("state") == want, timeout)
@@ -261,12 +300,10 @@ class DroneTests(World):
         status, v = self.http.call("POST", f"/v1/agents/{acct}/pane/keys", {"keys": "hello-fleet", "enter": True},
                                    token=self.op["token"])
         self.assertEqual(status, 200, v)
-        job = v["job"]
-
-        def typed():
-            s, j = self.http.call("GET", f"/v1/objects/{job}", token=self.op["token"])
-            return s == 200 and j["parts"][0]["attributes"]["state"] == "done"
-        self.assertTrue(wait_for(typed), self.output(self.procs[-1]))
+        # the job is a part of the session: the answer names the session and the job's number
+        self.assertEqual(v["job"], session, v)
+        seq = v["seq"]
+        self.assertTrue(wait_for(lambda: self.job_done(session, seq)), self.output(self.procs[-1]))
 
         # the outcome of typing carries the screen a moment later: no new snapshot needed
         def echoed():
@@ -334,22 +371,18 @@ class DroneTests(World):
         self.ok(self.op, "startSession", {"agent": r["agent"]})
         self.wait_state(self.op, session, "running")
 
-        def job_state(job):
-            s, j = self.http.call("GET", f"/v1/objects/{job}", token=self.op["token"])
-            return j["parts"][0]["attributes"]["state"] if s == 200 else None
-
         # input typed during a short pause of the drone
         p.send_signal(signal.SIGTERM)
         self.assertEqual(p.wait(5), 0, self.output(p))
         status, v = self.http.call("POST", f"/v1/agents/{acct}/pane/keys",
                                    {"keys": "typed-while-down", "enter": True}, token=self.op["token"])
         self.assertEqual(status, 200, v)
-        job = v["job"]
+        seq = v["seq"]
         time.sleep(0.5)
-        self.assertEqual(job_state(job), "open")
+        self.assertEqual((self.job(session).get("jobSeq"), self.job(session).get("jobState")), (seq, "open"))
         began = time.monotonic()
         p = self.start_drone()
-        self.assertTrue(wait_for(lambda: job_state(job) == "done", timeout=10), self.output(p))
+        self.assertTrue(wait_for(lambda: self.job_done(session, seq), timeout=10), self.output(p))
         self.assertLess(time.monotonic() - began, 10)
         self.assertTrue(wait_for(lambda: "typed-while-down" in (self.pane(acct)[1].get("text") or ""),
                                  timeout=5), self.output(p))
@@ -370,8 +403,9 @@ class DroneTests(World):
     def test_a_failed_first_read_of_open_jobs_is_repeated(self):
         """When reading the open jobs fails at start, the drone reads them again soon, instead of
         waiting a long poll (30 s) for events after a head it never read up to. The client tries
-        a read three times (pauses of 4 s and 8 s) before it gives up, so the list fails three
-        times; the drone then sets up again 2 s later."""
+        a read three times (pauses of 4 s and 8 s) before it gives up; the drone reads two
+        filters at start (jobs and snapshots), so the list fails six times and both first reads
+        fail whole; the drone then sets up again 2 s later."""
         p = self.running_drone()
         r = self.add_agent("theta", "shell")
         session, acct = r["session"], self.agent_account["id"]
@@ -382,16 +416,11 @@ class DroneTests(World):
         status, v = self.http.call("POST", f"/v1/agents/{acct}/pane/keys",
                                    {"keys": "typed-before-a-failed-read", "enter": True}, token=self.op["token"])
         self.assertEqual(status, 200, v)
-        job = v["job"]
-        self.ctl("fail-lists", {"type": "flotte:Job", "times": 3})
+        seq = v["seq"]
+        self.ctl("fail-lists", {"type": "flotte:Session", "times": 6})
         began = time.monotonic()
         p = self.start_drone()
-
-        def job_state():
-            s, j = self.http.call("GET", f"/v1/objects/{job}", token=self.op["token"])
-            return j["parts"][0]["attributes"]["state"] if s == 200 else None
-
-        self.assertTrue(wait_for(lambda: job_state() == "done", timeout=25), self.output(p))
+        self.assertTrue(wait_for(lambda: self.job_done(session, seq), timeout=25), self.output(p))
         self.assertLess(time.monotonic() - began, 25)
         self.assertIn("open jobs:", self.output(p))
         self.assertTrue(wait_for(lambda: "typed-before-a-failed-read" in (self.pane(acct)[1].get("text") or ""),
@@ -440,6 +469,200 @@ class DroneTests(World):
         p = self.start_drone(loose)
         self.assertEqual(p.wait(60), 4, self.output(p))
 
+
+class JobProtocolTests(World):
+    """Jobs as parts of the session: read after an event, claimed and reported with the sequence
+    number read; jobs replaced under the drone, the kernel's `version.changed`, the reconcile and
+    the fleet's state. The mock's log of operations shows what the drone called."""
+
+    def started(self, name="alpha", reconcile_s=None):
+        p = self.running_drone(reconcile_s=reconcile_s)
+        r = self.add_agent(name, "shell")
+        self.ok(self.op, "startSession", {"agent": r["agent"]})
+        self.wait_state(self.op, r["session"], "running")
+        return p, r
+
+    def keys(self, text, enter=True):
+        status, v = self.http.call("POST", f"/v1/agents/{self.agent_account['id']}/pane/keys",
+                                   {"keys": text, "enter": enter}, token=self.op["token"])
+        self.assertEqual(status, 200, v)
+        return v
+
+    def claims(self, session, from_seq=0):
+        """The drone's claims at the session: (seq, status, error id)."""
+        return [(o["params"].get("seq"), o["status"], o.get("error_id"))
+                for o in self.ops_log("claimJob", session) if (o["params"].get("seq") or 0) >= from_seq]
+
+    def run_reports(self, session, from_seq=0):
+        """The drone's reports of the session's jobs: (seq, status, error id)."""
+        return [(o["params"].get("seq"), o["status"], o.get("error_id"))
+                for o in self.ops_log("reportJob", session)
+                if o["params"].get("part") == "run" and (o["params"].get("seq") or 0) >= from_seq]
+
+    def stop_order(self, r):
+        return {"run": "stopSession", "as": self.op["id"], "params": {"agent": r["agent"]}}
+
+    def test_claims_and_reports_with_the_sequence_number_read(self):
+        p, r = self.started()
+        s = r["session"]
+        v = self.keys("seq-marker")
+        self.assertEqual(v["job"], s, v)
+        self.assertTrue(wait_for(lambda: self.job_done(s, v["seq"])), self.output(p))
+        claims = [o for o in self.ops_log("claimJob", s) if o["params"].get("seq") == v["seq"]]
+        self.assertEqual([(o["params"], o["status"]) for o in claims], [({"job": s, "seq": v["seq"]}, 200)])
+        reports = [o for o in self.ops_log("reportJob", s) if o["params"].get("seq") == v["seq"]]
+        self.assertEqual([(o["params"]["part"], o["params"]["outcome"], o["status"]) for o in reports],
+                         [("run", "done", 200)])
+        self.assertNotEqual(claims[0]["key"], reports[0]["key"])
+
+    def test_a_job_replaced_before_the_claim_is_claimed_as_the_new_one(self):
+        p, r = self.started()
+        s = r["session"]
+        p.send_signal(signal.SIGTERM)
+        self.assertEqual(p.wait(5), 0, self.output(p))
+        first = self.keys("first-input")
+        second = self.keys("second-input")
+        self.assertGreater(second["seq"], first["seq"])
+        p = self.start_drone()
+        self.assertTrue(wait_for(lambda: self.job_done(s, second["seq"]), timeout=10), self.output(p))
+        self.assertEqual(self.claims(s, first["seq"]), [(second["seq"], 200, None)])
+
+    def test_resume_reads_both_filters(self):
+        """Work ordered while the drone is down, a job and a snapshot, is found at its start."""
+        p, r = self.started()
+        s, acct = r["session"], self.agent_account["id"]
+        p.send_signal(signal.SIGTERM)
+        self.assertEqual(p.wait(5), 0, self.output(p))
+        v = self.keys("while-both-wait")
+        # a snapshot older than its time: showing the pane asks for a new one
+        self.ctl("advance", {"ms": 11_000})
+        self.pane(acct)
+        screen = self.jobs(s).get("screen") or {}
+        self.assertEqual(screen.get("screenState"), "open", self.jobs(s))
+        p = self.start_drone()
+        self.assertTrue(wait_for(lambda: self.job_done(s, v["seq"]), timeout=10), self.output(p))
+
+        def snapshot_done():
+            sc = self.jobs(s).get("screen") or {}
+            return sc.get("screenSeq", 0) >= screen["screenSeq"] and sc.get("screenState") == "done"
+        self.assertTrue(wait_for(snapshot_done, timeout=10), self.output(p))
+        snaps = [o for o in self.ops_log("reportJob", s) if o["params"].get("part") == "screen"]
+        self.assertIn((screen["screenSeq"], 200), [(o["params"]["seq"], o["status"]) for o in snaps])
+        self.assertFalse([o for o in self.ops_log("claimJob", s) if o["params"].get("part") == "screen"],
+                         "a snapshot is not claimed")
+
+    def test_an_older_drone_is_refused_at_registration(self):
+        status, v = self.call(self.drone, "registerDrone",
+                              {"fleet": self.fleet, "profiles": ["shell"], "droneVersion": "0.4.3"})
+        self.assertEqual((status, v.get("error_id")), (409, "flotte.drone_outdated"), v)
+
+    def test_a_job_replaced_between_read_and_claim_is_taken_after_reading_again(self):
+        """The keys job is replaced by a stop just before the drone's claim, and events stop: the
+        drone reads the session again after `job_taken` and carries the stop out by itself."""
+        p, r = self.started()
+        s = r["session"]
+        self.before("claimJob", [{"mute": True}, self.stop_order(r)])
+        v = self.keys("never-typed")
+        began = time.monotonic()
+        self.wait_state(self.op, s, "stopped", timeout=15)
+        self.assertLess(time.monotonic() - began, 15)
+        self.assertEqual(self.claims(s, v["seq"]),
+                         [(v["seq"], 409, "flotte.job_taken"), (v["seq"] + 1, 200, None)])
+        self.assertEqual(self.run_reports(s, v["seq"]), [(v["seq"] + 1, 200, None)])
+
+    def test_a_job_replaced_before_its_report_is_closed_and_the_new_one_taken(self):
+        p, r = self.started()
+        s = r["session"]
+        self.before("reportJob", [{"mute": True}, self.stop_order(r)])
+        v = self.keys("typed-then-replaced")
+        self.wait_state(self.op, s, "stopped", timeout=15)
+        reports = self.run_reports(s, v["seq"])
+        self.assertEqual(reports[0], (v["seq"], 409, "flotte.job_closed"), reports)
+        self.assertIn((v["seq"] + 1, 200, None), reports)
+        self.assertIn((v["seq"] + 1, 200, None), self.claims(s, v["seq"]))
+
+    def test_the_drone_reads_a_session_again_at_most_five_times_in_a_row(self):
+        p, r = self.started()
+        s, acct = r["session"], self.agent_account["id"]
+        # before every claim a new input replaces the job; events stop
+        self.before("claimJob", [{"mute": True},
+                                 {"pane": acct, "as": self.op["id"], "body": {"keys": "again", "enter": False}}],
+                    times=20)
+        v = self.keys("first")
+        self.assertTrue(wait_for(lambda: "giving up" in self.output(p), timeout=20), self.output(p))
+        time.sleep(2)
+        claims = self.claims(s, v["seq"])
+        self.assertEqual(len(claims), 1 + 5, claims)
+        self.assertTrue(all(c[1:] == (409, "flotte.job_taken") for c in claims), claims)
+        self.ctl("before-op", {"op": "claimJob", "times": 0})
+
+    def test_version_changed_repeats_the_call_with_the_same_key(self):
+        p, r = self.started()
+        s = r["session"]
+        self.ctl("fail-ops", {"op": "claimJob", "error_id": "version.changed", "status": 409, "times": 2})
+        v = self.keys("after-version-changed")
+        self.assertTrue(wait_for(lambda: self.job_done(s, v["seq"])), self.output(p))
+        claims = [o for o in self.ops_log("claimJob", s) if o["params"].get("seq") == v["seq"]]
+        self.assertEqual([(o["status"], o.get("error_id")) for o in claims],
+                         [(409, "version.changed"), (409, "version.changed"), (200, None)])
+        self.assertEqual(len({o["key"] for o in claims}), 1, claims)
+
+    def test_the_reconcile_finds_an_open_job_within_a_minute_without_an_event(self):
+        p, r = self.started()
+        s = r["session"]
+        self.ctl("mute-events", {"on": True})
+        time.sleep(1)
+        v = self.keys("found-by-reconcile")
+        self.assertTrue(wait_for(lambda: self.job_done(s, v["seq"]), timeout=75, step=1.0), self.output(p))
+
+    def test_a_job_in_hand_is_not_taken_twice(self):
+        """The drone's claim waits in the kernel while reconciles read the job as open."""
+        p, r = self.started(reconcile_s=2)
+        s = r["session"]
+        self.ctl("delay-ops", {"op": "claimJob", "ms": 7000, "times": 1})
+        v = self.keys("only-once")
+        self.assertTrue(wait_for(lambda: self.job_done(s, v["seq"]), timeout=20), self.output(p))
+        time.sleep(3)
+        self.assertEqual(self.claims(s, v["seq"]), [(v["seq"], 200, None)])
+        self.assertEqual(len(self.run_reports(s, v["seq"])), 1)
+
+    def test_a_stopped_fleet_registers_again_at_the_next_reconcile(self):
+        p = self.running_drone(reconcile_s=2)
+        self.assertEqual(len(self.ops_log("registerDrone")), 1)
+        time.sleep(5)
+        self.assertEqual(len(self.ops_log("registerDrone")), 1, "a running fleet is not registered again")
+        self.ctl("write", {"ops": [{"op": "update", "id": self.fleet,
+                                    "types": {"flotte:Fleet": {"state": "stopped"}}}]})
+        self.assertTrue(wait_for(lambda: len(self.ops_log("registerDrone")) == 2, timeout=10), self.output(p))
+        fleet = lambda: self.http.call("GET", f"/v1/objects/{self.fleet}", token=self.admin["token"])[1]
+        self.assertTrue(wait_for(lambda: self.part(fleet(), "flotte:Fleet").get("state") == "running"))
+        first, again = self.ops_log("registerDrone")
+        self.assertEqual(first["params"], again["params"], "the parameters of the start")
+        self.assertNotEqual(first["key"], again["key"])
+        time.sleep(5)
+        self.assertEqual(len(self.ops_log("registerDrone")), 2)
+
+    def test_a_kept_wipe_whose_job_was_replaced_is_dropped(self):
+        p = self.running_drone()
+        r = self.add_agent("omega", "shell")
+        s = r["session"]
+        os.kill(self.panehost.pid, signal.SIGSTOP)
+        try:
+            self.ok(self.admin, "removeAgent", {"agent": r["agent"]})
+            # the pane host does not answer: the claimed wipe is kept for another try
+            kept = lambda: [l for l in self.output(p).splitlines() if "wipe " in l and "trying again" in l]
+            self.assertTrue(wait_for(kept, timeout=30), self.output(p))
+            j = self.drone_job(s)
+            self.assertEqual((j.get("jobKind"), j.get("jobState")), ("wipe", "claimed"), j)
+            seq = j["jobSeq"]
+            # the session's job part moves on meanwhile
+            self.ctl("write", {"ops": [{"op": "update", "id": s, "types": {
+                "flotte:Job": {"jobSeq": seq + 1, "jobKind": "wipe", "jobState": "failed"}}}]})
+        finally:
+            os.kill(self.panehost.pid, signal.SIGCONT)
+        self.assertTrue(wait_for(lambda: "no longer the session's; dropped" in self.output(p), timeout=60),
+                        self.output(p))
+        self.assertEqual([c for c in self.run_reports(s) if c[0] == seq], [])
 
 
 class Cmdlines:
@@ -556,9 +779,7 @@ class RegistrationTests(World):
             status, v = self.http.call("POST", f"/v1/agents/{acct}/pane/keys", {"keys": "canary-input", "enter": True},
                                        token=self.op["token"])
             self.assertEqual(status, 200, v)
-            job = v["job"]
-            self.assertTrue(wait_for(lambda: self.http.call("GET", f"/v1/objects/{job}", token=self.op["token"])[1]
-                                     ["parts"][0]["attributes"]["state"] == "done"), self.output(self.procs[-1]))
+            self.assertTrue(wait_for(lambda: self.job_done(r["session"], v["seq"])), self.output(self.procs[-1]))
             self.assertTrue(wait_for(lambda: "canary-input" in (self.pane(acct)[1].get("text") or "")))
             # the agent itself, with its own token, does not type into its own pane
             status, v = self.http.call("POST", f"/v1/agents/{acct}/pane/keys", {"keys": "x"}, token=token)
@@ -736,15 +957,16 @@ class EnrolmentTests(World):
         return self.entry(agent_id)
 
     def enroll_jobs(self, kind="enroll") -> list[dict]:
-        status, v = self.http.call("GET", "/v1/types/flotte:Job/objects?limit=500", token=self.drone["token"])
+        """The job parts of that kind at the sessions the drone reads."""
+        status, v = self.http.call("GET", "/v1/types/flotte:Session/objects?limit=500", token=self.drone["token"])
         self.assertEqual(status, 200, v)
         ids = [o["id"] for o in v]
         if not ids:
             return []
         status, v = self.http.call("POST", "/v1/objects/batch", {"ids": ids}, token=self.drone["token"])
         self.assertEqual(status, 200, v)
-        jobs = [o["parts"][0]["attributes"] for o in v["objects"]]
-        return [j for j in jobs if j.get("kind") == kind]
+        jobs = [World.part(o, "flotte:Job") for o in v["objects"]]
+        return [j for j in jobs if j and j.get("jobKind") == kind]
 
     def token_file(self, name) -> str:
         return os.path.join(self.homes, name, ".config", "i3cm", "token")
@@ -823,7 +1045,7 @@ class EnrolmentTests(World):
         try:
             self.ok(self.admin, "deliverCode", {"agent": r["agent"],
                                                 "sealed": seal(self.seal_key(), r["agent"], code)})
-            self.assertTrue(wait_for(lambda: [j for j in self.enroll_jobs() if j.get("state") == "claimed"],
+            self.assertTrue(wait_for(lambda: [j for j in self.enroll_jobs() if j.get("jobState") == "claimed"],
                                      timeout=8, step=0.1), self.output(self.drone_proc))
             # the job is claimed: the agent cannot be removed now
             status, v = self.call(self.admin, "removeAgent", {"agent": r["agent"]})
@@ -838,11 +1060,57 @@ class EnrolmentTests(World):
         self.assertEqual(self.drone_proc.wait(5), 0, self.output(self.drone_proc))
         r2, _, code2 = self.new_agent("rho")
         self.ok(self.admin, "deliverCode", {"agent": r2["agent"], "sealed": seal(self.seal_key(), r2["agent"], code2)})
-        self.assertEqual(len([j for j in self.enroll_jobs() if j.get("state") == "open"]), 1)
+        self.assertEqual(len([j for j in self.enroll_jobs() if j.get("jobState") == "open"]), 1)
         self.ok(self.admin, "removeAgent", {"agent": r2["agent"]})
+        # the removal replaces the open enrolment at the session (by the wipe) or closes it
         jobs = self.enroll_jobs()
-        self.assertFalse([j for j in jobs if j.get("state") == "open"], jobs)
-        self.assertIn(("failed", "rejected"), [(j.get("state"), j.get("error")) for j in jobs], jobs)
+        self.assertFalse([j for j in jobs if j.get("jobState") == "open"], jobs)
+
+
+@unittest.skipUnless(HAVE_CRYPTO, "python3-cryptography not installed")
+class EnrolmentProtocolTests(World):
+    """Enrolment jobs as parts of the session: kept apart by their sequence numbers."""
+
+    seal_key = EnrolmentTests.seal_key
+    new_agent = EnrolmentTests.new_agent
+    wait_enroll = EnrolmentTests.wait_enroll
+
+    def test_two_enrolments_at_one_session_stay_apart(self):
+        """One enrolment takes the turn; the next agent's first enrolment (seq n) waits for its
+        turn and is replaced by a second one (seq n+1) meanwhile: the first drops without a
+        claim or report, the second is carried out and reported with its own number."""
+        self.drone_proc = self.running_drone()
+        key = self.seal_key()
+        ra, _, code_a = self.new_agent("phi")
+        rb, _, code_b = self.new_agent("chi")
+        self.ok(self.admin, "deliverCode", {"agent": ra["agent"], "sealed": seal(key, ra["agent"], code_a)})
+        self.assertTrue(wait_for(lambda: [o for o in self.ops_log("claimJob", ra["session"]) if o["status"] == 200]),
+                        self.output(self.drone_proc))
+        # the turn is taken: this one waits
+        self.ok(self.admin, "deliverCode", {"agent": rb["agent"], "sealed": seal(key, rb["agent"], code_b)})
+        first = self.drone_job(rb["session"])
+        self.assertEqual((first.get("jobKind"), first.get("jobState")), ("enroll", "open"), first)
+        time.sleep(1)
+        # a new code, delivered again: the session's enrolment moves on
+        code_b2 = self.ok(self.admin, "issueCode", {"agent": rb["agent"]})["code"]
+        self.ok(self.admin, "deliverCode", {"agent": rb["agent"], "sealed": seal(key, rb["agent"], code_b2)})
+        second = self.drone_job(rb["session"])
+        self.assertEqual((second.get("jobSeq"), second.get("jobState")), (first["jobSeq"] + 1, "open"), second)
+        self.wait_enroll(ra["agent"], "enrolled")
+        self.wait_enroll(rb["agent"], "enrolled", timeout=60)
+        claims = [(o["params"]["seq"], o["status"]) for o in self.ops_log("claimJob", rb["session"])]
+        self.assertEqual(claims, [(second["jobSeq"], 200)])
+        reports = [(o["params"]["part"], o["params"]["seq"], o["params"]["outcome"], o["status"])
+                   for o in self.ops_log("reportJob", rb["session"])]
+        self.assertEqual(reports, [("run", second["jobSeq"], "done", 200)])
+        # the worker reported the first agent's job with that job's own number
+        a_claims = [o["params"]["seq"] for o in self.ops_log("claimJob", ra["session"]) if o["status"] == 200]
+        a_reports = [o["params"]["seq"] for o in self.ops_log("reportJob", ra["session"])]
+        self.assertEqual(a_reports, a_claims)
+        # the second code was redeemed, the first not
+        status, v = self.http.call("POST", "/v1/invitations/redeem", {"secret": code_b2},
+                                   headers={"X-I3cm-Request": "1"})
+        self.assertEqual((status, v.get("error_id")), (401, "invitation.used"), v)
 
 
 @unittest.skipUnless(HAVE_CRYPTO, "python3-cryptography not installed")
@@ -867,18 +1135,20 @@ class HeldPaneHostTests(World):
             # it: the outcome is open, the code is dropped
             entry = self.wait_enroll(r["agent"], "failed", timeout=70)
             self.assertEqual(entry.get("enrollError"), "outcome_unknown", entry)
-            self.assertEqual([(j.get("state"), j.get("error")) for j in self.enroll_jobs()],
+            self.assertEqual([(j.get("jobState"), j.get("jobError")) for j in self.enroll_jobs()],
                              [("failed", "redeem_timeout")])
             # the agent is removed while the request still lies in the socket; the drone cannot
             # wipe now (it cools down after the failure, then the pane host does not answer)
             self.ok(self.admin, "removeAgent", {"agent": r["agent"]})
             time.sleep(3)
-            self.assertEqual([j.get("state") for j in self.enroll_jobs("wipe")], ["claimed"],
+            self.assertEqual([j.get("jobState") for j in self.enroll_jobs("wipe")], ["claimed"],
                              self.output(self.drone_proc))
         finally:
             os.kill(self.panehost.pid, signal.SIGCONT)
-        # the wipe is tried again until the pane host carries it out
-        if not wait_for(lambda: [j.get("state") for j in self.enroll_jobs("wipe")] == ["done"], timeout=60):
+        # the wipe is tried again until the pane host carries it out (the session may be gone
+        # after it, with its job part)
+        if not wait_for(lambda: [j.get("jobState") for j in self.enroll_jobs("wipe")] in (["done"], []),
+                        timeout=60):
             self.fail(f"the wipe never ended: {self.enroll_jobs('wipe')}\n"
                       f"drone: {self.output(self.drone_proc)}\npane host: {self.output(self.panehost)}")
         # the late request was refused: no home, no token, and the code was never used
@@ -973,15 +1243,10 @@ class SlowRedemptionTests(World):
             status, v = self.http.call("POST", f"/v1/agents/{acct}/pane/keys",
                                        {"keys": "while-redeeming", "enter": True}, token=self.op["token"])
             self.assertEqual(status, 200, v)
-            job = v["job"]
-
-            def typed():
-                s, j = self.http.call("GET", f"/v1/objects/{job}", token=self.op["token"])
-                return s == 200 and j["parts"][0]["attributes"]["state"] == "done"
-            self.assertTrue(wait_for(typed, timeout=6, step=0.1),
+            self.assertTrue(wait_for(lambda: self.job_done(r["session"], v["seq"]), timeout=6, step=0.1),
                             f"keys waited for the redemption\ndrone: {self.output(self.drone_proc)}")
             self.assertTrue(self.proxy.holding, "the redemption was still running")
-            self.assertEqual([j.get("state") for j in self.enroll_jobs()], ["claimed"])
+            self.assertEqual([j.get("jobState") for j in self.enroll_jobs()], ["claimed"])
         finally:
             self.proxy.release.set()
         self.wait_enroll(r2["agent"], "enrolled")
