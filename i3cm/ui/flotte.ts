@@ -12,7 +12,10 @@
 //   off or not, token expiry with a warning 14 days ahead, when the code was redeemed, attempts with
 //   a used code) and whether the agent registered its pane, and the lines to copy that make the
 //   account and issue a code (`i3cm op`, with the caller's own token) and redeem it where the
-//   fleet runs; the page itself holds no token and shows no raw HTTP call.
+//   fleet runs; the page itself holds no token and shows no raw HTTP call. A code pasted into the
+//   page is sealed in the browser for the fleet's key (WebCrypto) and delivered to the drone
+//   (`deliverCode`); the page shows the state of the enrolment and why an account cannot be used
+//   (assignment ended, switched off, sponsor changed, waker on another drone).
 // Everything goes through the module's operations and the kernel's snapshot route; the server
 // checks every call. Texts from the pane are shown as text, never as markup.
 import { I3cmElement, ApiError, el, objectHref } from "@i3cm/ui";
@@ -42,6 +45,23 @@ export interface AgentView {
     active?: boolean; tokens?: number; tokenExpires?: string | null;
     redeemedAt?: string | null; attemptsAfterUse?: number | null; lastUsed?: string | null;
   } | null;
+  /** who made the account: "module:flotte", "module:<other>", or "tenant", null or "" for an
+   * account a tenant administrator made; absent when the server does not tell */
+  accountOrigin?: string | null;
+  a2aAgent?: string | null;
+  /** whether the assignment of the agent profile to the account exists */
+  assigned?: boolean;
+  /** false when the account is switched off */
+  accountActive?: boolean | null;
+  enroll?: "none" | "delivered" | "enrolled" | "failed" | null;
+  enrollError?: string | null;
+  /** whether a sealed code is kept, which "Deliver again" sends to the drone once more */
+  codeWaiting?: boolean;
+  sponsorChanged?: boolean | null;
+  /** whether the account's waker points to another drone than the fleet's */
+  wakerStale?: boolean;
+  /** whether the caller linked the account */
+  linkedByMe?: boolean;
   session?: SessionView;
   canStart?: boolean;
   canShare?: boolean;
@@ -59,6 +79,17 @@ export interface FleetView {
   sealKey: string;
   droneVersion: string;
   agents: AgentView[];
+}
+
+/** The answer of `removeAgent`: an account another module made, which stays active. */
+interface RemoveAnswer {
+  foreignAccount?: { account: string; origin: string | null; a2aAgent: string | null } | null;
+}
+
+/** The answer of `linkAccount`. */
+interface LinkAnswer {
+  replaced?: string | null;
+  relinked?: boolean;
 }
 
 export interface Overview {
@@ -116,6 +147,121 @@ export function accountCommands(agent: string, name: string, account: string | n
   };
 }
 
+/** Characters of a sealed code the module takes. */
+export const MAX_SEALED = 512;
+/** Bytes of the fleet's key, of the one-time key, of the nonce and of the tag. */
+const KEY_BYTES = 65;
+const NONCE_BYTES = 12;
+const TAG_BYTES = 16;
+/** Bytes of a code (UTF-8) that fit: 512 Base64 characters hold 384 bytes. */
+export const MAX_CODE_BYTES = (MAX_SEALED / 4) * 3 - KEY_BYTES - NONCE_BYTES - TAG_BYTES;
+/** The info of the key derivation. */
+export const SEAL_INFO = "i3cm-flotte seal v1";
+
+/** Why a code could not be sealed: "empty", "too_long" or "key" (the fleet's key is unusable). */
+export class SealError extends Error {
+  constructor(readonly reason: "empty" | "too_long" | "key") {
+    super(`cannot seal: ${reason}`);
+    this.name = "SealError";
+  }
+}
+
+function utf8(s: string) {
+  const e = new TextEncoder().encode(s);
+  const out = new Uint8Array(e.length);
+  out.set(e);
+  return out;
+}
+
+function fromBase64(s: string) {
+  const b = atob(s);
+  const out = new Uint8Array(b.length);
+  for (let i = 0; i < b.length; i++) out[i] = b.charCodeAt(i);
+  return out;
+}
+
+/** The bytes of a Base64 key; null for text that is not Base64. */
+function keyBytes(s: string) {
+  try {
+    return fromBase64(s);
+  } catch {
+    return null;
+  }
+}
+
+function toBase64(b: Uint8Array): string {
+  let s = "";
+  for (const x of b) s += String.fromCharCode(x);
+  return btoa(s);
+}
+
+/** Seals a code for a fleet's key, in the browser and with WebCrypto only: an ECDH key pair on
+ * P-256 made for this code alone, the shared secret through HKDF-SHA-256 (empty salt, info
+ * `SEAL_INFO`) to an AES-256-GCM key, a random 12-byte nonce, the agent's id as additional data.
+ * The answer is Base64 of the one-time public key (65 bytes, uncompressed), the nonce, and the
+ * ciphertext with its tag. `sealKey`: Base64 of the fleet's uncompressed P-256 public key. */
+export async function seal(sealKey: string, agent: string, code: string): Promise<string> {
+  const data = utf8(code);
+  if (data.length === 0) throw new SealError("empty");
+  if (data.length > MAX_CODE_BYTES) throw new SealError("too_long");
+  const raw = keyBytes(sealKey);
+  if (!raw || raw.length !== KEY_BYTES || raw[0] !== 4) throw new SealError("key");
+  const subtle = globalThis.crypto.subtle;
+  const curve = { name: "ECDH", namedCurve: "P-256" };
+  let fleetKey: CryptoKey;
+  try {
+    fleetKey = await subtle.importKey("raw", raw, curve, false, []);
+  } catch {
+    throw new SealError("key");
+  }
+  const pair = (await subtle.generateKey(curve, true, ["deriveBits"])) as CryptoKeyPair;
+  const shared = await subtle.deriveBits({ name: "ECDH", public: fleetKey }, pair.privateKey, 256);
+  const hkdf = await subtle.importKey("raw", shared, "HKDF", false, ["deriveKey"]);
+  const key = await subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: utf8(SEAL_INFO) },
+    hkdf, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+  const nonce = globalThis.crypto.getRandomValues(new Uint8Array(NONCE_BYTES));
+  const sealed = new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv: nonce, additionalData: utf8(agent) }, key, data));
+  const eph = new Uint8Array(await subtle.exportKey("raw", pair.publicKey));
+  const out = new Uint8Array(eph.length + nonce.length + sealed.length);
+  out.set(eph);
+  out.set(nonce, eph.length);
+  out.set(sealed, eph.length + nonce.length);
+  const text = toBase64(out);
+  if (text.length > MAX_SEALED) throw new SealError("too_long");
+  return text;
+}
+
+/** Enrolment errors after which the sealed code is kept and can be delivered again. */
+export const DELIVER_AGAIN = ["host_down", "not_writable", "rate_limited", "rejected"];
+
+/** Enrolment errors the page explains in its own words. */
+const ENROLL_ERRORS = [
+  "stale_key", "code_expired", "host_down", "wrong_account", "not_writable", "token_lost",
+  "rate_limited", "rejected", "drone_timeout", "not_joined", "unknown",
+];
+
+/** Whether a code can be delivered to an agent now: its session is stopped or exited, the fleet
+ * runs with a key, and the agent has an account. */
+export function canDeliver(f: FleetView, a: AgentView): boolean {
+  const st = a.session?.state ?? "stopped";
+  return (st === "stopped" || st === "exited") && f.state === "running" && !!f.sealKey && !!a.account;
+}
+
+/** Whether "Deliver again" applies: a sealed code is kept after an error that keeps it. */
+export function canDeliverAgain(a: AgentView): boolean {
+  return !!a.codeWaiting && a.enroll === "failed" && !!a.enrollError && DELIVER_AGAIN.includes(a.enrollError);
+}
+
+/** The kind of an agent's account: "flotte" (made by this module), "admin" (made by a tenant
+ * administrator), "module" (made by another module), or null when the page cannot tell. */
+export function accountKind(a: AgentView): "flotte" | "admin" | "module" | null {
+  if (!a.account || a.accountOrigin === undefined) return null;
+  if (a.accountOrigin === null || a.accountOrigin === "" || a.accountOrigin === "tenant") return "admin";
+  if (a.accountOrigin === "module:flotte") return "flotte";
+  return "module";
+}
+
 /** Days a token's end is announced ahead. */
 export const TOKEN_WARN_DAYS = 14;
 
@@ -132,6 +278,18 @@ const PANE_ERRORS = [
   "operation.pane_only", "module.upgrade_pending", "module.no_runtime", "flotte.own_pane",
   // not of the pane routes: `sharePane` and the other operations for people
   "operation.human_only",
+];
+
+/** Error ids of the module's operations that the page explains in its own words. */
+const MODULE_ERRORS = [
+  "flotte.session_busy", "flotte.no_account", "flotte.fleet_not_running", "flotte.enroll_pending",
+  "flotte.no_code", "flotte.bad_starter", "flotte.foreign_account",
+];
+
+/** Reasons of `flotte.bad_account` with a text of their own. */
+const BAD_ACCOUNT_REASONS = [
+  "account", "notLinker", "notSponsorRequest", "notSponsor", "profileGrants", "foreignRoom", "admin",
+  "guardian", "reserved", "delegated", "assign",
 ];
 
 /** Signal class of a session state. */
@@ -245,9 +403,24 @@ abstract class FlottePage extends I3cmElement {
    * from the pane route, whose `rights.denied` means no right to type into the pane. */
   protected fail(e: unknown, pane = false): void {
     let text: HTMLElement | string = String(e);
-    if (e instanceof ApiError) {
+    if (e instanceof SealError) {
+      text = this.t(`flotte-ui-seal-error-${e.reason.replace("_", "-")}`);
+    } else if (e instanceof ApiError) {
+      const params = (e.params ?? {}) as Record<string, unknown>;
+      const reason = typeof params.reason === "string" ? params.reason
+        : typeof params.kernelError === "string" ? params.kernelError : null;
       if (e.error_id === "flotte.account_not_deleted") {
         text = el("span", { class: "flotte-way-out" }, this.t("flotte-ui-delete-account-failed"));
+      } else if (e.error_id && MODULE_ERRORS.includes(e.error_id)) {
+        text = this.t(`flotte-ui-error-${e.error_id.replace(".", "-")}`);
+      } else if (e.error_id === "flotte.bad_parameters") {
+        text = reason === "memberTaken"
+          ? this.t("flotte-ui-error-flotte-bad_parameters-memberTaken")
+          : [this.t("flotte-ui-error-flotte-bad_parameters"), e.description].filter((x) => !!x).join(" ");
+      } else if (e.error_id === "flotte.bad_account") {
+        if (reason && BAD_ACCOUNT_REASONS.includes(reason)) text = this.t(`flotte-ui-error-flotte-bad_account-${reason}`);
+        else if (reason) text = `${this.t("flotte-ui-error-flotte-bad_account")} (${reason})`;
+        else text = [this.t("flotte-ui-error-flotte-bad_account"), e.description].filter((x) => !!x).join(" ");
       } else {
         text = e.error_id && PANE_ERRORS.includes(e.error_id) && (pane || e.error_id !== "rights.denied")
           ? this.t(`flotte-ui-error-${e.error_id.replace(".", "-")}`)
@@ -257,10 +430,13 @@ abstract class FlottePage extends I3cmElement {
     this.note.replaceChildren(el("strong", {}, this.t("flotte-ui-error")), ": ", text);
   }
 
-  protected async act(name: string, params: Record<string, unknown>): Promise<void> {
+  /** Runs an operation and reads the overview again; `after` may put a notice from the answer into
+   * the note. */
+  protected async act<T = unknown>(name: string, params: Record<string, unknown>, after?: (answer: T) => void): Promise<void> {
     try {
-      await this.op(name, params);
+      const answer = await this.op<T>(name, params);
       this.note.replaceChildren();
+      after?.(answer);
       this.changed();
       await this.reload();
     } catch (e) {
@@ -492,10 +668,25 @@ export class FlotteMain extends FlottePage {
 // Page "Manage fleets"
 
 export class FlotteFleets extends FlottePage {
+  /** the text fields of the last render: while one holds text, the regular reading does not
+   * render (it would empty them, a pasted code among them) */
+  private fields: HTMLInputElement[] = [];
+
+  protected override quiet(): boolean {
+    return !this.fields.some((f) => !!f.value);
+  }
+
+  private field(label: string, attrs: Record<string, string> = {}): HTMLInputElement {
+    const f = el("input", { type: "text", "aria-label": label, ...attrs }) as HTMLInputElement;
+    this.fields.push(f);
+    return f;
+  }
+
   protected render(): void {
     const d = this.data;
     if (!d) return;
-    const name = el("input", { type: "text", "aria-label": this.t("flotte-ui-fleet-name") }) as HTMLInputElement;
+    this.fields = [];
+    const name = this.field(this.t("flotte-ui-fleet-name"));
     const max = el("input", { type: "number", min: "1", max: "20", value: "10", "aria-label": this.t("flotte-ui-max-agents") }) as HTMLInputElement;
     const create = el("section", { class: "flotte-create" }, el("h3", {}, this.t("flotte-ui-create-fleet")),
       el("label", {}, this.t("flotte-ui-fleet-name"), " ", name), el("label", {}, this.t("flotte-ui-max-agents"), " ", max),
@@ -507,8 +698,8 @@ export class FlotteFleets extends FlottePage {
   }
 
   private fleet(f: FleetView, d: Overview): HTMLElement {
-    const drone = el("input", { type: "text", "aria-label": this.t("flotte-ui-drone-account") }) as HTMLInputElement;
-    const agentName = el("input", { type: "text", "aria-label": this.t("flotte-ui-agent-name") }) as HTMLInputElement;
+    const drone = this.field(this.t("flotte-ui-drone-account"));
+    const agentName = this.field(this.t("flotte-ui-agent-name"));
     const profile = el("select", { "aria-label": this.t("flotte-ui-profile") }) as HTMLSelectElement;
     for (const p of f.profiles) profile.append(el("option", { value: p }, p));
     const retired = f.state === "retired";
@@ -522,23 +713,88 @@ export class FlotteFleets extends FlottePage {
     box.append(
       el("div", { class: "flotte-actions" },
         el("label", {}, this.t("flotte-ui-drone-account"), " ", drone),
-        el("button", { type: "button", "data-do": "bind", onclick: () => void this.act("bindDrone", { fleet: f.id, drone: drone.value.trim() }) }, this.t("flotte-ui-bind-drone")),
+        el("button", { type: "button", "data-do": "bind", onclick: () => void this.act<{ staleWakers?: string[] }>("bindDrone", { fleet: f.id, drone: drone.value.trim() }, (r) => this.staleWakers(r?.staleWakers)) }, this.t("flotte-ui-bind-drone")),
         el("button", { type: "button", "data-do": "retire", onclick: () => { if (confirm(this.t("flotte-ui-retire-confirm"))) void this.act("retireFleet", { fleet: f.id }); } }, this.t("flotte-ui-retire"))),
       el("div", { class: "flotte-actions" },
         el("label", {}, this.t("flotte-ui-agent-name"), " ", agentName), profile,
         el("button", { type: "button", "data-do": "add", onclick: () => void this.act("addAgent", { fleet: f.id, name: agentName.value.trim(), profile: profile.value }) }, this.t("flotte-ui-add-agent"))));
     const agents = el("ul", {});
     for (const a of f.agents) {
-      const acct = el("input", { type: "text", "aria-label": this.t("flotte-ui-agent-account") }) as HTMLInputElement;
+      const acct = this.field(this.t("flotte-ui-agent-account"));
       agents.append(el("li", { "data-agent": a.id }, link(a.id, a.name), ` · ${this.t("flotte-ui-slot")} ${a.slot} · ${a.profile} · ${this.state("Agent", a.state)} `,
         a.account ? link(a.account, a.account) : el("span", {}, acct,
-          el("button", { type: "button", "data-do": "link", onclick: () => void this.act("linkAccount", { agent: a.id, account: acct.value.trim() }) }, this.t("flotte-ui-link-account"))),
-        a.state === "active" ? el("button", { type: "button", "data-do": "remove", onclick: () => { if (confirm(this.removeQuestion(a))) void this.act("removeAgent", { agent: a.id }); } }, this.t("flotte-ui-remove")) : "",
+          el("button", { type: "button", "data-do": "link", onclick: () => void this.act<LinkAnswer>("linkAccount", { agent: a.id, account: acct.value.trim() }, (r) => this.linked(r)) }, this.t("flotte-ui-link-account"))),
+        a.state === "active" ? el("button", { type: "button", "data-do": "remove", onclick: () => { if (confirm(this.removeQuestion(a))) void this.act<RemoveAnswer>("removeAgent", { agent: a.id }, (r) => this.removed(r)); } }, this.t("flotte-ui-remove")) : "",
         a.state === "active" ? this.accountState(a, d.now) : "",
+        a.state === "active" ? this.delivery(f, a) : "",
         a.state === "active" ? this.accountLines(a) : ""));
     }
     box.append(agents);
     return box;
+  }
+
+  /** After `bindDrone`: the number of agents whose waker points to another drone. */
+  private staleWakers(ids: string[] | undefined): void {
+    if (!Array.isArray(ids) || ids.length === 0) return;
+    this.note.append(el("p", { class: "flotte-stale-wakers flotte-warning", "data-notice": "stale-wakers" },
+      `${this.t("flotte-ui-stale-wakers")} ${ids.length}`));
+  }
+
+  /** After `linkAccount`: an account that was replaced, or a binding a new sponsor took over. */
+  private linked(r: LinkAnswer | undefined): void {
+    if (r?.relinked) this.note.append(el("p", { class: "flotte-relinked", "data-notice": "relinked" }, this.t("flotte-ui-relinked")));
+    if (r?.replaced) {
+      this.note.append(el("p", { class: "flotte-replaced", "data-notice": "replaced" }, this.t("flotte-ui-replaced"), " ", link(r.replaced, r.replaced)));
+    }
+  }
+
+  /** After `removeAgent`: an account another module made stays active until it is removed there. */
+  private removed(r: RemoveAnswer | undefined): void {
+    const fa = r?.foreignAccount;
+    if (!fa) return;
+    this.note.append(el("p", { class: "flotte-foreign-account flotte-warning", "data-notice": "foreign-account" },
+      this.t("flotte-ui-foreign-account", { origin: fa.origin ?? "" }), " ", fa.account ? link(fa.account, fa.account) : ""));
+  }
+
+  /** Delivering a code: pasted into the page, sealed in the browser for the fleet's key, sent to
+   * the drone; the field is emptied before the sealed code leaves. Offered only while the session
+   * is stopped or exited, the fleet runs with a key, and the agent has an account; otherwise the
+   * page says why. "Deliver again" sends a kept code once more after an error that keeps it. */
+  private delivery(f: FleetView, a: AgentView): HTMLElement | string {
+    if (!a.account) return "";
+    const box = el("div", { class: "flotte-delivery", "data-delivery": a.id });
+    const st = a.session?.state ?? "stopped";
+    if (!canDeliver(f, a)) {
+      const why = st !== "stopped" && st !== "exited" ? "flotte-ui-deliver-stop-first" : "flotte-ui-deliver-no-key";
+      box.append(el("p", { class: "flotte-deliver-why", "data-deliver-why": why }, this.t(why)));
+      return box;
+    }
+    const code = this.field(this.t("flotte-ui-code"), { autocomplete: "off", spellcheck: "false" });
+    box.append(el("label", {}, this.t("flotte-ui-code"), " ", code),
+      el("button", {
+        type: "button", "data-do": "deliver",
+        onclick: () => {
+          const text = (code.value ?? "").trim();
+          code.value = "";
+          void this.deliver(f, a, text);
+        },
+      }, this.t("flotte-ui-deliver")));
+    if (canDeliverAgain(a)) {
+      box.append(el("button", { type: "button", "data-do": "deliver-again", onclick: () => void this.act("deliverCode", { agent: a.id }) }, this.t("flotte-ui-deliver-again")));
+    }
+    box.append(el("p", { class: "flotte-deliver-note" }, this.t("flotte-ui-deliver-note")));
+    return box;
+  }
+
+  private async deliver(f: FleetView, a: AgentView, code: string): Promise<void> {
+    let sealed: string;
+    try {
+      sealed = await seal(f.sealKey, a.id, code);
+    } catch (e) {
+      this.fail(e);
+      return;
+    }
+    await this.act("deliverCode", { agent: a.id, sealed });
   }
 
   /** The question before an agent is removed. The kernel tells the state of an account (in
@@ -548,7 +804,9 @@ export class FlotteFleets extends FlottePage {
   private removeQuestion(a: AgentView): string {
     const parts = [this.t("flotte-ui-remove-confirm")];
     if (a.account) {
-      if (a.accountInfo) parts.push(this.t("flotte-ui-remove-confirm-deleted"));
+      const kind = accountKind(a);
+      if (a.accountInfo || kind === "flotte") parts.push(this.t("flotte-ui-remove-confirm-deleted"));
+      else if (kind) parts.push(this.t("flotte-ui-remove-confirm-unbound"));
       else parts.push(this.t("flotte-ui-remove-confirm-maybe-deleted"), this.t("flotte-ui-remove-confirm-unbound"));
     }
     return parts.join(" ");
@@ -563,8 +821,22 @@ export class FlotteFleets extends FlottePage {
     const item = (name: string, warn: boolean, ...content: (HTMLElement | string)[]) =>
       box.append(el("li", { class: warn ? `flotte-${name} flotte-warning` : `flotte-${name}`, "data-state": name }, ...content));
     const info = a.accountInfo;
+    const kind = accountKind(a);
+    if (kind === "admin") item("account-kind", false, this.t("flotte-ui-account-kind-admin"));
+    else if (kind === "module") item("account-kind", false, this.t("flotte-ui-account-kind-module", { origin: a.accountOrigin ?? "" }), ` (${a.accountOrigin})`);
+    if (info?.active === false || (a.account && a.accountActive === false)) {
+      item("account-disabled", true, this.t("flotte-ui-account-disabled"));
+    }
+    if (a.account && a.assigned === false) item("assignment-ended", true, this.t("flotte-ui-assignment-ended"));
+    if (a.account && a.sponsorChanged === true) item("sponsor-changed", true, this.t("flotte-ui-sponsor-changed"));
+    if (a.account && a.wakerStale === true) item("waker-stale", true, this.t("flotte-ui-waker-stale"));
+    if (a.account && (a.enroll === "delivered" || a.enroll === "enrolled" || a.enroll === "failed")) {
+      const err = a.enrollError ?? null;
+      const errText = !err ? "" : ENROLL_ERRORS.includes(err) ? this.t(`flotte-ui-enroll-error-${err}`) : `${this.t("flotte-ui-enroll-error-other")} (${err})`;
+      item("enroll", a.enroll === "failed" || !!err, this.t(`flotte-ui-enroll-${a.enroll}`), errText ? ` ${errText}` : "");
+    }
+    if (a.account && a.codeWaiting) item("code-waiting", false, this.t("flotte-ui-code-waiting"));
     if (info) {
-      if (info.active === false) item("account-disabled", true, this.t("flotte-ui-account-disabled"));
       if (info.tokenExpires) {
         item("token-expires", false, `${this.t("flotte-ui-token-expires")} ${info.tokenExpires}`);
         if (tokenEndsSoon(info.tokenExpires, now)) item("token-warning", true, this.t("flotte-ui-token-ends-soon"));
@@ -586,7 +858,13 @@ export class FlotteFleets extends FlottePage {
    * kernel makes accounts and codes only for a person with one. */
   private accountLines(a: AgentView): HTMLElement {
     const box = el("div", { class: "flotte-commands", "data-account-lines": a.id });
+    const kind = accountKind(a);
     const c = accountCommands(a.id, a.name, a.account);
+    // a code for an account this module did not make comes from elsewhere: no issueCode line
+    if (c && kind !== null && kind !== "flotte") {
+      delete c.code;
+      delete c.codeForce;
+    }
     if (!c) {
       box.append(el("p", { class: "flotte-no-command" }, this.t("flotte-ui-command-bad-id")));
       return box;

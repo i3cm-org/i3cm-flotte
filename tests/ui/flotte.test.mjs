@@ -5,7 +5,7 @@ import { fakeApi, installDom, settle } from "@i3cm/testing";
 
 installDom();
 const { runs, age } = await import("./screen.js");
-const { visible, signal, commands, accountCommands, tokenEndsSoon, FlotteMain } = await import("./flotte.js");
+const { visible, signal, commands, accountCommands, tokenEndsSoon, FlotteMain, seal, SealError, MAX_CODE_BYTES, MAX_SEALED, canDeliverAgain } = await import("./flotte.js");
 
 const ESC = "\u001b";
 const ACC = "00000000-0000-4000-8000-00000000acc1";
@@ -429,4 +429,295 @@ test("manage fleets: for an account the module made, the question says only that
   await settle();
   assert.deepEqual(asked, ["flotte-ui-remove-confirm flotte-ui-remove-confirm-deleted"]);
   assert.ok(!api.calls.some((c) => c.path.endsWith("/removeAgent")), "no call without a yes");
+});
+
+// ---------------------------------------------------------------------------------------------
+// Delivering a code, the state of the enrolment, and the answers of the module
+
+const subtle = globalThis.crypto.subtle;
+const CURVE = { name: "ECDH", namedCurve: "P-256" };
+const b64 = (bytes) => Buffer.from(bytes).toString("base64");
+const unb64 = (text) => new Uint8Array(Buffer.from(text, "base64"));
+
+/** A fleet's key pair as the drone holds it: the public key as Base64 of its raw form. */
+async function fleetKey() {
+  const pair = await subtle.generateKey(CURVE, true, ["deriveBits"]);
+  return { privateKey: pair.privateKey, sealKey: b64(new Uint8Array(await subtle.exportKey("raw", pair.publicKey))) };
+}
+
+/** Opens a sealed code the way the drone does. */
+async function openSealed(privateKey, sealed, agentId) {
+  const bytes = unb64(sealed);
+  const eph = await subtle.importKey("raw", bytes.slice(0, 65), CURVE, false, []);
+  const shared = await subtle.deriveBits({ name: "ECDH", public: eph }, privateKey, 256);
+  const hkdf = await subtle.importKey("raw", shared, "HKDF", false, ["deriveKey"]);
+  const key = await subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: new TextEncoder().encode("i3cm-flotte seal v1") },
+    hkdf, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+  const plain = await subtle.decrypt({ name: "AES-GCM", iv: bytes.slice(65, 77), additionalData: new TextEncoder().encode(agentId) }, key, bytes.slice(77));
+  return new TextDecoder().decode(plain);
+}
+
+const until = async (cond, what) => {
+  for (let i = 0; i < 400; i++) {
+    if (cond()) return;
+    await wait(5);
+  }
+  assert.fail(`timed out: ${what}`);
+};
+
+const fleetWith = (a, fleet = {}) => ({
+  fleets: [{ id: "00000000-0000-4000-8000-0000000000f1", name: "alpha", state: "running", maxAgents: 4, profiles: ["shell"], drone: "00000000-0000-4000-8000-0000000000d1", sealKey: "", droneVersion: "0.4.0", agents: [a], ...fleet }],
+  canAdmin: true, now: "2026-12-07T10:00:00.000Z",
+});
+
+const withSession = (state, extra = {}) => agent({ session: { ...agent({}).session, state }, ...extra });
+
+test("sealing: Base64 of one-time key, nonce, ciphertext and tag, opened with the fleet's key and the agent's id", async () => {
+  const k = await fleetKey();
+  const code = "redeem-code-0123456789";
+  const sealed = await seal(k.sealKey, A1, code);
+  assert.match(sealed, /^[A-Za-z0-9+/]+={0,2}$/, "standard Base64");
+  assert.equal(sealed.length % 4, 0, "padded");
+  const bytes = unb64(sealed);
+  assert.equal(bytes.length, 65 + 12 + code.length + 16);
+  assert.equal(bytes[0], 4, "uncompressed point");
+  assert.equal(await openSealed(k.privateKey, sealed, A1), code);
+  await assert.rejects(openSealed(k.privateKey, sealed, "00000000-0000-4000-8000-0000000000a2"), "bound to the agent's id");
+  assert.notEqual(await seal(k.sealKey, A1, code), sealed, "a new one-time key and nonce each time");
+  // the longest code that fits stays within 512 characters; one byte more is refused before sending
+  assert.ok((await seal(k.sealKey, A1, "x".repeat(MAX_CODE_BYTES))).length <= MAX_SEALED);
+  await assert.rejects(seal(k.sealKey, A1, "x".repeat(MAX_CODE_BYTES + 1)), (e) => e instanceof SealError && e.reason === "too_long");
+  await assert.rejects(seal(k.sealKey, A1, ""), (e) => e instanceof SealError && e.reason === "empty");
+  await assert.rejects(seal("not base64!", A1, code), (e) => e instanceof SealError && e.reason === "key");
+  await assert.rejects(seal(b64(new Uint8Array(33)), A1, code), (e) => e instanceof SealError && e.reason === "key");
+});
+
+test("manage fleets: Deliver only while the session is stopped or exited and the fleet runs with a key", async () => {
+  const k = await fleetKey();
+  for (const state of ["stopped", "exited", "running", "starting", "trust_prompt", "auth_prompt"]) {
+    const { p } = fleetsPage({ "POST /v1/modules/flotte/ops/overview": { body: fleetWith(withSession(state), { sealKey: k.sealKey }) } });
+    await settle(); await settle();
+    const offered = state === "stopped" || state === "exited";
+    assert.equal(!!find(p, "data-do", "deliver"), offered, `Deliver for ${state}`);
+    if (!offered) assert.ok(find(p, "data-deliver-why", "flotte-ui-deliver-stop-first"), `the reason for ${state}`);
+  }
+  for (const [fleet, extra] of [[{ sealKey: "" }, {}], [{ sealKey: k.sealKey, state: "stopped" }, {}], [{ sealKey: k.sealKey }, { account: null }]]) {
+    const { p } = fleetsPage({ "POST /v1/modules/flotte/ops/overview": { body: fleetWith(withSession("stopped", extra), fleet) } });
+    await settle(); await settle();
+    assert.equal(find(p, "data-do", "deliver"), null, JSON.stringify({ fleet, extra }));
+  }
+});
+
+test("manage fleets: a pasted code is sealed in the page, the field emptied, and only the sealed code sent", async () => {
+  const k = await fleetKey();
+  const code = "the-code-from-the-sponsor";
+  const { p, api } = fleetsPage({
+    "POST /v1/modules/flotte/ops/overview": { body: fleetWith(withSession("stopped"), { sealKey: k.sealKey }) },
+    "POST /v1/modules/flotte/ops/deliverCode": { body: { agent: A1, enroll: "delivered" } },
+  });
+  await settle(); await settle();
+  const input = find(p, "data-delivery", A1).querySelector("input");
+  input.value = `  ${code}\n`;
+  click(find(p, "data-do", "deliver"));
+  assert.equal(input.value, "", "emptied at once");
+  const sent = () => api.calls.find((c) => c.path === "/v1/modules/flotte/ops/deliverCode");
+  await until(sent, "deliverCode");
+  const call = sent();
+  assert.deepEqual(Object.keys(call.body).sort(), ["agent", "sealed"]);
+  assert.equal(call.body.agent, A1);
+  assert.ok(call.headers["Idempotency-Key"]);
+  assert.ok(call.body.sealed.length <= MAX_SEALED);
+  assert.equal(await openSealed(k.privateKey, call.body.sealed, A1), code, "trimmed and sealed for the fleet's key");
+  assert.ok(!api.calls.some((c) => JSON.stringify(c.body ?? {}).includes(code)), "the code never leaves in the clear");
+});
+
+test("manage fleets: a code that does not fit is refused before sending", async () => {
+  const k = await fleetKey();
+  const { p, api } = fleetsPage({ "POST /v1/modules/flotte/ops/overview": { body: fleetWith(withSession("exited"), { sealKey: k.sealKey }) } });
+  await settle(); await settle();
+  find(p, "data-delivery", A1).querySelector("input").value = "x".repeat(MAX_CODE_BYTES + 1);
+  click(find(p, "data-do", "deliver"));
+  await until(() => /flotte-ui-seal-error-too-long/.test(p.querySelector(".flotte-note").textContent), "the refusal");
+  assert.ok(!api.calls.some((c) => c.path.endsWith("/deliverCode")));
+});
+
+test("manage fleets: Deliver again with a kept code after host_down, without a code", async () => {
+  const k = await fleetKey();
+  const failed = (enrollError, codeWaiting) => withSession("stopped", { enroll: "failed", enrollError, codeWaiting });
+  for (const [a, again] of [
+    [failed("host_down", true), true], [failed("not_writable", true), true], [failed("rate_limited", true), true], [failed("rejected", true), true],
+    [failed("host_down", false), false], [failed("code_expired", false), false], [failed("drone_timeout", false), false], [failed("unknown", false), false],
+    [withSession("stopped", { enroll: "delivered", codeWaiting: true }), false],
+  ]) {
+    assert.equal(canDeliverAgain(a), again, `${a.enroll} ${a.enrollError} ${a.codeWaiting}`);
+    const { p } = fleetsPage({ "POST /v1/modules/flotte/ops/overview": { body: fleetWith(a, { sealKey: k.sealKey }) } });
+    await settle(); await settle();
+    assert.equal(!!find(p, "data-do", "deliver-again"), again, `${a.enrollError} ${a.codeWaiting}`);
+  }
+  const { p, api } = fleetsPage({
+    "POST /v1/modules/flotte/ops/overview": { body: fleetWith(failed("host_down", true), { sealKey: k.sealKey }) },
+    "POST /v1/modules/flotte/ops/deliverCode": { body: { agent: A1, enroll: "delivered" } },
+  });
+  await settle(); await settle();
+  const state = find(p, "data-state", "enroll");
+  assert.match(state.textContent, /flotte-ui-enroll-failed flotte-ui-enroll-error-host_down/);
+  assert.ok(find(p, "data-state", "code-waiting"));
+  click(find(p, "data-do", "deliver-again"));
+  await settle(); await settle();
+  const call = api.calls.find((c) => c.path === "/v1/modules/flotte/ops/deliverCode");
+  assert.deepEqual(call.body, { agent: A1 }, "without sealed");
+});
+
+test("manage fleets: the state of the account and the enrolment per agent", async () => {
+  const { p } = fleetsPage({
+    "POST /v1/modules/flotte/ops/overview": { body: fleetWith(agent({
+      accountOrigin: "module:flotte", assigned: false, accountActive: false, sponsorChanged: true, wakerStale: true,
+      enroll: "failed", enrollError: "stale_key", codeWaiting: false,
+    })) },
+  });
+  await settle(); await settle();
+  const state = (name) => find(p, "data-state", name);
+  for (const name of ["assignment-ended", "account-disabled", "sponsor-changed", "waker-stale", "enroll"]) {
+    assert.match(state(name).getAttribute("class"), /flotte-warning/, name);
+  }
+  assert.match(state("assignment-ended").textContent, /flotte-ui-assignment-ended/);
+  assert.match(state("enroll").textContent, /flotte-ui-enroll-error-stale_key/);
+  assert.equal(state("code-waiting"), null);
+  assert.equal(state("account-kind"), null, "no sentence for an account of this module");
+  assert.ok(find(p, "data-command", "code"), "issueCode stays for an account of this module");
+  // an unknown error is shown with its id
+  const { p: q } = fleetsPage({ "POST /v1/modules/flotte/ops/overview": { body: fleetWith(agent({ enroll: "failed", enrollError: "odd_case" })) } });
+  await settle(); await settle();
+  assert.match(find(q, "data-state", "enroll").textContent, /flotte-ui-enroll-error-other \(odd_case\)/);
+  // nothing for an assignment that holds and an account that is on
+  const { p: r } = fleetsPage({ "POST /v1/modules/flotte/ops/overview": { body: fleetWith(agent({ assigned: true, accountActive: true, sponsorChanged: false, wakerStale: false, enroll: "none" })) } });
+  await settle(); await settle();
+  for (const name of ["assignment-ended", "account-disabled", "sponsor-changed", "waker-stale", "enroll"]) assert.equal(find(r, "data-state", name), null, name);
+});
+
+test("manage fleets: an account of a tenant administrator or of another module gets its sentence and no issueCode line", async () => {
+  for (const [origin, key] of [[null, "flotte-ui-account-kind-admin"], ["", "flotte-ui-account-kind-admin"], ["tenant", "flotte-ui-account-kind-admin"], ["module:other", "flotte-ui-account-kind-module"]]) {
+    const { p } = fleetsPage({ "POST /v1/modules/flotte/ops/overview": { body: fleetWith(agent({ accountOrigin: origin, accountInfo: null })) } });
+    await settle(); await settle();
+    assert.match(find(p, "data-state", "account-kind").textContent, new RegExp(key), String(origin));
+    if (origin === "module:other") assert.match(find(p, "data-state", "account-kind").textContent, /module:other/);
+    assert.equal(find(p, "data-command", "code"), null, `no issueCode for ${origin}`);
+    assert.equal(find(p, "data-command", "code-force"), null);
+    assert.doesNotMatch(p.textContent, /issueCode --param/);
+  }
+});
+
+test("manage fleets: removing an agent whose account another module made says to remove it there too", async () => {
+  const asked = [];
+  globalThis.confirm = (text) => { asked.push(text); return true; };
+  const { p } = fleetsPage({
+    "POST /v1/modules/flotte/ops/overview": { body: fleetWith(agent({ accountOrigin: "module:other" })) },
+    "POST /v1/modules/flotte/ops/removeAgent": { body: { agent: A1, foreignAccount: { account: ACC, origin: "module:other", a2aAgent: null } } },
+  });
+  await settle(); await settle();
+  click(find(p, "data-do", "remove"));
+  await settle(); await settle(); await settle();
+  assert.deepEqual(asked, ["flotte-ui-remove-confirm flotte-ui-remove-confirm-unbound"], "an account of another module is only unbound");
+  const notice = find(p.querySelector(".flotte-note"), "data-notice", "foreign-account");
+  assert.ok(notice, "the notice");
+  assert.match(notice.textContent, /flotte-ui-foreign-account/);
+  assert.match(notice.textContent, new RegExp(ACC));
+  assert.doesNotMatch(p.textContent, /i3cm op a2a/, "no line for another module");
+  // without a foreign account, no notice
+  const { p: q } = fleetsPage({
+    "POST /v1/modules/flotte/ops/overview": { body: fleetWith(agent({})) },
+    "POST /v1/modules/flotte/ops/removeAgent": { body: { agent: A1, foreignAccount: null } },
+  });
+  await settle(); await settle();
+  click(find(q, "data-do", "remove"));
+  await settle(); await settle(); await settle();
+  assert.equal(find(q.querySelector(".flotte-note"), "data-notice", "foreign-account"), null);
+});
+
+test("manage fleets: binding a drone tells how many wakers point to another drone", async () => {
+  for (const [stale, shown] of [[[A1, "00000000-0000-4000-8000-0000000000a2"], true], [[], false]]) {
+    const { p } = fleetsPage({
+      "POST /v1/modules/flotte/ops/overview": { body: fleetWith(agent({})) },
+      "POST /v1/modules/flotte/ops/bindDrone": { body: { fleet: "00000000-0000-4000-8000-0000000000f1", staleWakers: stale } },
+    });
+    await settle(); await settle();
+    find(p, "aria-label", "flotte-ui-drone-account").value = "00000000-0000-4000-8000-0000000000d2";
+    click(find(p, "data-do", "bind"));
+    await settle(); await settle(); await settle();
+    const notice = find(p.querySelector(".flotte-note"), "data-notice", "stale-wakers");
+    assert.equal(!!notice, shown);
+    if (shown) assert.match(notice.textContent, /flotte-ui-stale-wakers 2/);
+  }
+});
+
+const BAD_ACCOUNT = ["account", "notLinker", "notSponsorRequest", "notSponsor", "profileGrants", "foreignRoom", "admin", "guardian", "reserved", "delegated"];
+
+test("manage fleets: the refusals of linkAccount are told per reason", async () => {
+  const fs = await import("node:fs");
+  const ftl = Object.fromEntries(["en", "de"].map((l) => [l, fs.readFileSync(`i3cm/i18n/${l}.ftl`, "utf8")]));
+  const cases = [
+    ...BAD_ACCOUNT.map((reason) => [{ error_id: "flotte.bad_account", description: "raw", params: { reason } }, `flotte-ui-error-flotte-bad_account-${reason}`]),
+    [{ error_id: "flotte.bad_account", description: "raw", params: { reason: "somethingNew" } }, "flotte-ui-error-flotte-bad_account \\(somethingNew\\)"],
+    [{ error_id: "flotte.bad_parameters", description: "raw", params: { reason: "memberTaken" } }, "flotte-ui-error-flotte-bad_parameters-memberTaken"],
+  ];
+  for (const [body, key] of cases) {
+    const { p } = fleetsPage({
+      "POST /v1/modules/flotte/ops/overview": { body: fleetWith(agent({ account: null })) },
+      "POST /v1/modules/flotte/ops/linkAccount": { status: 422, body },
+    });
+    await settle(); await settle();
+    find(p, "data-agent", A1).querySelector("input").value = ACC;
+    click(find(p, "data-do", "link"));
+    await settle(); await settle();
+    const note = p.querySelector(".flotte-note");
+    assert.match(note.textContent, new RegExp(key), key);
+    assert.equal(note.querySelector(".flotte-way-out"), null);
+  }
+  const keys = [
+    ...BAD_ACCOUNT.map((r) => `flotte-ui-error-flotte-bad_account-${r}`), "flotte-ui-error-flotte-bad_account",
+    "flotte-ui-error-flotte-bad_parameters", "flotte-ui-error-flotte-bad_parameters-memberTaken",
+    ...["session_busy", "no_account", "fleet_not_running", "enroll_pending", "no_code", "bad_starter", "foreign_account"].map((id) => `flotte-ui-error-flotte-${id}`),
+    ...["stale_key", "code_expired", "host_down", "wrong_account", "not_writable", "token_lost", "rate_limited", "rejected", "drone_timeout", "not_joined", "unknown"].map((id) => `flotte-ui-enroll-error-${id}`),
+    "flotte-ui-foreign-account", "flotte-ui-stale-wakers", "flotte-ui-account-kind-admin", "flotte-ui-account-kind-module",
+    "flotte-ui-seal-error-empty", "flotte-ui-seal-error-too-long", "flotte-ui-seal-error-key",
+  ];
+  for (const lang of ["en", "de"]) for (const key of keys) assert.match(ftl[lang], new RegExp(`^${key} = `, "m"), `${key} in ${lang}.ftl`);
+  // both languages carry the same keys
+  const keySet = (text) => [...text.matchAll(/^([A-Za-z0-9_-]+) = /gm)].map((m) => m[1]).sort();
+  assert.deepEqual(keySet(ftl.de), keySet(ftl.en));
+  assert.equal(new Set(keySet(ftl.en)).size, keySet(ftl.en).length, "no key twice");
+});
+
+test("errors of deliverCode and startSession are told in the page's words", async () => {
+  const k = await fleetKey();
+  for (const id of ["flotte.session_busy", "flotte.no_account", "flotte.fleet_not_running", "flotte.enroll_pending", "flotte.no_code"]) {
+    const { p } = fleetsPage({
+      "POST /v1/modules/flotte/ops/overview": { body: fleetWith(withSession("stopped", { enroll: "failed", enrollError: "host_down", codeWaiting: true }), { sealKey: k.sealKey }) },
+      "POST /v1/modules/flotte/ops/deliverCode": { status: 409, body: { error_id: id, description: "raw" } },
+    });
+    await settle(); await settle();
+    click(find(p, "data-do", "deliver-again"));
+    await settle(); await settle();
+    assert.match(p.querySelector(".flotte-note").textContent, new RegExp(`flotte-ui-error-${id.replace(".", "-")}`), id);
+  }
+  const { p } = page({
+    "POST /v1/modules/flotte/ops/overview": { body: overview(withSession("stopped")) },
+    "POST /v1/modules/flotte/ops/startSession": { status: 422, body: { error_id: "flotte.bad_starter", description: "raw", params: { reason: "moduleAgent" } } },
+  });
+  await settle(); await settle();
+  click(find(p, "data-agent", A1));
+  click(find(p, "data-do", "start"));
+  await settle(); await settle();
+  assert.match(p.querySelector(".flotte-note").textContent, /flotte-ui-error-flotte-bad_starter/);
+});
+
+test("manage fleets: no command line with an id that is not one", async () => {
+  for (const extra of [{ account: "x; rm -rf ~", accountOrigin: "tenant" }, { account: "$(id)", accountOrigin: "module:flotte" }, { id: "not-a-uuid", accountOrigin: "module:other" }]) {
+    const { p } = fleetsPage({ "POST /v1/modules/flotte/ops/overview": { body: fleetWith(agent(extra)) } });
+    await settle(); await settle();
+    assert.match(p.textContent, /flotte-ui-command-bad-id/, JSON.stringify(extra));
+    for (const name of ["create", "code", "code-force", "enroll", "enroll-file"]) assert.equal(find(p, "data-command", name), null, `${name} for ${JSON.stringify(extra)}`);
+    assert.doesNotMatch(p.textContent, /i3cm op|docker exec/);
+  }
 });
