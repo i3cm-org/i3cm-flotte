@@ -78,7 +78,7 @@ docker compose -f deploy/compose.yaml up -d          # after deploy/.env and dep
 
 ## The module `flotte` (in development)
 
-The module needs kernel 0.12.6; it is tested against a kernel mock and has not
+The module needs kernel 0.12.7 or later; it is tested against a kernel mock and has not
 yet run against a live kernel. Nothing of it is released yet.
 
 - **Pane host:** `i3cm-flotte-panehost` in `panehost/` runs one tmux server

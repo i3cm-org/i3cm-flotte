@@ -5,7 +5,7 @@ import { fakeApi, installDom, settle } from "@i3cm/testing";
 
 installDom();
 const { runs, age } = await import("./screen.js");
-const { visible, signal, commands, accountCommands, serverOf, tokenEndsSoon, FlotteMain } = await import("./flotte.js");
+const { visible, signal, commands, accountCommands, tokenEndsSoon, FlotteMain } = await import("./flotte.js");
 
 const ESC = "\u001b";
 const ACC = "00000000-0000-4000-8000-00000000acc1";
@@ -236,26 +236,21 @@ test("sessions shared outside the visible fleets come in a list of their own", a
   assert.match(p.querySelector("flotte-screen").textContent, /shared screen/);
 });
 
-test("account lines: create without an account, code and enrolment with one, never a token", () => {
+test("account lines: i3cm op with the caller's own token, code and enrolment with an account, never a token", () => {
   const none = accountCommands(A1, "builder", null);
   assert.deepEqual(Object.keys(none), ["create"]);
-  assert.match(none.create, /ops\/createAccount"$/);
-  assert.match(none.create, /curl -sS -K - /, "the token goes through standard input");
+  assert.equal(none.create, `i3cm op flotte createAccount --param agent=${A1}`);
   const some = accountCommands(A1, "builder", ACC);
-  assert.match(some.code, /ops\/issueCode"$/);
+  assert.equal(some.code, `i3cm op flotte issueCode --param agent=${A1}`);
+  assert.equal(some.codeForce, `i3cm op flotte issueCode --param agent=${A1} --param force=true`);
   assert.equal(some.enroll, `docker exec -it -u <agent-uid> <container> i3cm-flotte-enroll --agent builder --account ${ACC}`,
     "typed without echo, under the uid that owns the agent's home");
   assert.equal(some.enrollFile,
     `docker exec -i -u <agent-uid> <container> i3cm-flotte-enroll --agent builder --account ${ACC} < <code-file>`);
-  assert.match(some.code, /"\$I3CM_SERVER\/v1\/modules/);
-  assert.match(some.code, /Bearer %s"\\n'/, "printf gets the two characters of an escape, not a line break");
-  assert.doesNotMatch(some.code, /\n.*curl/, "one line");
-  const here = accountCommands(A1, "builder", ACC, "https://kernel.example:8443");
-  assert.match(here.code, /"https:\/\/kernel\.example:8443\/v1\/modules\/flotte\/ops\/issueCode"$/);
-  assert.equal(accountCommands(A1, "builder", ACC, "https://x/$(id)"), null);
-  assert.equal(serverOf("https://kernel.example"), "https://kernel.example");
-  assert.equal(serverOf("javascript:alert(1)"), "$I3CM_SERVER");
-  assert.equal(serverOf(undefined), "$I3CM_SERVER");
+  for (const line of [...Object.values(none), ...Object.values(some)]) {
+    assert.doesNotMatch(line, /curl|https?:|\/v1\/|Bearer|token/i, `no raw HTTP call and no token: ${line}`);
+    assert.doesNotMatch(line, /\n/, "one line");
+  }
   assert.equal(accountCommands("not-a-uuid", "builder", ACC), null, "ids as the enrolment tool takes them");
   assert.equal(accountCommands(A1, "x; rm -rf ~", ACC), null);
   assert.equal(accountCommands("$(id)", "builder", ACC), null);
@@ -296,7 +291,55 @@ test("manage fleets: state of account, token and registration per agent, never a
   assert.ok(find(p, "data-command", "enroll-file"));
   assert.match(p.textContent, /flotte-ui-command-enroll-exits/);
   assert.match(p.textContent, /flotte-ui-command-code-note/);
-  assert.match(p.textContent, /flotte-ui-command-server/, "without a usable origin the page asks for I3CM_SERVER");
+  assert.match(p.textContent, /flotte-ui-command-code-ends-token/, "a new code ends the current token");
+  const force = find(p, "data-command", "code-force");
+  assert.match(force.textContent, /flotte-ui-command-issue-code-force/);
+  assert.match(force.querySelector("code").textContent, /--param force=true$/);
+  assert.match(find(p, "data-command", "code").querySelector("code").textContent, /^i3cm op flotte issueCode /);
+  assert.doesNotMatch(p.textContent, /curl/, "no line with curl anywhere");
+  assert.doesNotMatch(p.textContent, /\/v1\/modules/, "no raw HTTP call");
+});
+
+test("manage fleets: without an account the page shows the line that makes it, with i3cm op", async () => {
+  const { p } = fleetsPage({
+    "POST /v1/modules/flotte/ops/overview": { body: { ...overview(agent({ account: null })), canAdmin: true } },
+  });
+  await settle(); await settle();
+  assert.equal(find(p, "data-command", "create").querySelector("code").textContent, `i3cm op flotte createAccount --param agent=${A1}`);
+  assert.equal(find(p, "data-command", "code"), null);
+  assert.doesNotMatch(p.textContent, /curl/);
+});
+
+test("manage fleets: removing asks first, and a refused deletion of the account shows the way out", async () => {
+  const asked = [];
+  globalThis.confirm = (text) => { asked.push(text); return true; };
+  const { p, api } = fleetsPage({
+    "POST /v1/modules/flotte/ops/overview": { body: { ...overview(agent({})), canAdmin: true } },
+    "POST /v1/modules/flotte/ops/removeAgent": { status: 404, body: { error_id: "rights.denied", description: "no right for this", hint: "" } },
+  });
+  await settle(); await settle();
+  click(find(p, "data-do", "remove"));
+  await settle(); await settle();
+  assert.deepEqual(asked, ["flotte-ui-remove-confirm flotte-ui-remove-confirm-deleted flotte-ui-remove-confirm-unbound"],
+    "without the account's state the page says both");
+  assert.ok(api.calls.some((c) => c.path === "/v1/modules/flotte/ops/removeAgent" && c.body.agent === A1));
+  const note = p.querySelector(".flotte-note").textContent;
+  assert.match(note, /no right for this/, "the kernel's own message");
+  assert.match(note, /flotte-ui-delete-account-failed/, "and the way out");
+  assert.doesNotMatch(note, /flotte-ui-error-rights-denied/, "not the text of the pane route");
+  // the texts say what the question and the way out promise
+  const fs = await import("node:fs");
+  for (const lang of ["en", "de"]) {
+    const ftl = fs.readFileSync(`i3cm/i18n/${lang}.ftl`, "utf8");
+    for (const key of ["flotte-ui-remove-confirm", "flotte-ui-remove-confirm-deleted", "flotte-ui-remove-confirm-unbound", "flotte-ui-delete-account-failed", "flotte-ui-command-code-ends-token", "flotte-ui-command-issue-code-force"]) {
+      assert.match(ftl, new RegExp(`^${key} = `, "m"), `${key} in ${lang}.ftl`);
+    }
+  }
+  const en = fs.readFileSync("i3cm/i18n/en.ftl", "utf8");
+  assert.match(en, /^flotte-ui-remove-confirm-deleted = .*deleted.*cannot be undone/m);
+  assert.match(en, /^flotte-ui-remove-confirm-unbound = .*only unbound/m);
+  assert.match(en, /^flotte-ui-command-code-note = .*answer gets lost, the old token has ended/m);
+  assert.doesNotMatch(en, /curl/);
 });
 
 test("manage fleets: a switched-off account, a registered pane, no warning far from the end", async () => {
@@ -348,4 +391,18 @@ test("every error id of the pane routes has its own text", async () => {
     assert.match(p.querySelector(".flotte-note").textContent, new RegExp(key), id);
     assert.match(en, new RegExp(`^${key} = `, "m"), `${key} in en.ftl`);
   }
+});
+
+test("manage fleets: for an account the module made, the question says only that it is deleted", async () => {
+  const asked = [];
+  globalThis.confirm = (text) => { asked.push(text); return false; };
+  const info = { active: true, tokens: 1, tokenExpires: "2027-03-01T00:00:00.000Z", redeemedAt: null, attemptsAfterUse: 0, lastUsed: null };
+  const { p, api } = fleetsPage({
+    "POST /v1/modules/flotte/ops/overview": { body: { ...overview(agent({ accountInfo: info })), canAdmin: true } },
+  });
+  await settle(); await settle();
+  click(find(p, "data-do", "remove"));
+  await settle();
+  assert.deepEqual(asked, ["flotte-ui-remove-confirm flotte-ui-remove-confirm-deleted"]);
+  assert.ok(!api.calls.some((c) => c.path.endsWith("/removeAgent")), "no call without a yes");
 });

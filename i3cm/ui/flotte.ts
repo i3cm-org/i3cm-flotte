@@ -11,7 +11,8 @@
 //   add and remove agents, link agent accounts. Per agent it shows the state of its account (switched
 //   off or not, token expiry with a warning 14 days ahead, when the code was redeemed, attempts with
 //   a used code) and whether the agent registered its pane, and the lines to copy that make the
-//   account, issue a code and redeem it where the fleet runs; the page itself holds no token.
+//   account and issue a code (`i3cm op`, with the caller's own token) and redeem it where the
+//   fleet runs; the page itself holds no token and shows no raw HTTP call.
 // Everything goes through the module's operations and the kernel's snapshot route; the server
 // checks every call. Texts from the pane are shown as text, never as markup.
 import { I3cmElement, ApiError, el, objectHref } from "@i3cm/ui";
@@ -91,35 +92,25 @@ export function commands(account: string): { input: string; wake: string; show: 
 /** Agent names as the module takes them; anything else gets no command line. */
 const AGENT_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
-/** An origin the page may write into a command line: scheme, host and port, nothing else. */
-const ORIGIN = /^https?:\/\/[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?$/;
-
-/** The kernel's address for the command lines: the page's own origin when it has the expected
- * form, otherwise the variable `I3CM_SERVER`, which the reader must then set. */
-export function serverOf(origin: string | undefined): string {
-  return origin && ORIGIN.test(origin) ? origin : "$I3CM_SERVER";
+/** A line that runs an operation of the module with the caller's own token (`i3cm op`), for an
+ * operation the kernel takes only with a token of the caller's own. */
+function opLine(op: string, agent: string, extra = ""): string {
+  return `i3cm op flotte ${op} --param agent=${agent}${extra}`;
 }
 
-/** A line that sends the caller's own token from its file to curl without putting it on a
- * command line, for an operation the kernel takes only with a token of the caller's own. */
-function opLine(op: string, agent: string, server: string): string {
-  return `printf 'header = "Authorization: Bearer %s"\\n' "$(cat ~/.config/i3cm/token)" | curl -sS -K - `
-    + `-H 'Content-Type: application/json' -d '{"agent":"${agent}"}' "${server}/v1/modules/flotte/ops/${op}"`;
-}
-
-/** The command lines for an agent's own account: make it, issue a code (its sponsor only), and
- * redeem the code where the fleet runs, typed without echo (`enroll`) or from a file
- * (`enrollFile`), under the uid that owns the agent's home. None for ids or names that are not
- * ones. */
-export function accountCommands(agent: string, name: string, account: string | null, server = "$I3CM_SERVER"):
-  { create?: string; code?: string; enroll?: string; enrollFile?: string } | null {
+/** The command lines for an agent's own account: make it, issue a code (its sponsor only; the
+ * form with `force=true` while the agent runs), and redeem the code where the fleet runs, typed
+ * without echo (`enroll`) or from a file (`enrollFile`), under the uid that owns the agent's
+ * home. None for ids or names that are not ones. */
+export function accountCommands(agent: string, name: string, account: string | null):
+  { create?: string; code?: string; codeForce?: string; enroll?: string; enrollFile?: string } | null {
   if (!ACCOUNT_ID.test(agent) || !AGENT_NAME.test(name)) return null;
-  if (server !== "$I3CM_SERVER" && !ORIGIN.test(server)) return null;
-  if (!account) return { create: opLine("createAccount", agent, server) };
+  if (!account) return { create: opLine("createAccount", agent) };
   if (!ACCOUNT_ID.test(account)) return null;
   const tool = `i3cm-flotte-enroll --agent ${name} --account ${account}`;
   return {
-    code: opLine("issueCode", agent, server),
+    code: opLine("issueCode", agent),
+    codeForce: opLine("issueCode", agent, " --param force=true"),
     enroll: `docker exec -it -u <agent-uid> <container> ${tool}`,
     enrollFile: `docker exec -i -u <agent-uid> <container> ${tool} < <code-file>`,
   };
@@ -247,24 +238,32 @@ abstract class FlottePage extends I3cmElement {
     return (await r.json()) as T;
   }
 
-  protected fail(e: unknown): void {
+  /** Shows an error. With `wayOut` (the key of a text that says what to do), the kernel's own
+   * message comes first, then that text: an operation that deletes an account (`removeAgent`,
+   * `linkAccount`) explains why the kernel refused and how to get past it. */
+  protected fail(e: unknown, wayOut?: string): void {
     let text = String(e);
+    // the module's own refusals (`flotte.…`) and the kernel's checks of the call say what to do
+    // themselves; the way out is for the kernel refusing to delete the account
+    if (e instanceof ApiError && /^(flotte|operation|idempotency)\./.test(e.error_id ?? "")) wayOut = undefined;
     if (e instanceof ApiError) {
-      text = e.error_id && PANE_ERRORS.includes(e.error_id)
+      text = !wayOut && e.error_id && PANE_ERRORS.includes(e.error_id)
         ? this.t(`flotte-ui-error-${e.error_id.replace(".", "-")}`)
         : [e.description, e.hint].filter((x) => !!x).join(" ");
     }
-    this.note.replaceChildren(el("strong", {}, this.t("flotte-ui-error")), ": ", text);
+    const parts: (HTMLElement | string)[] = [el("strong", {}, this.t("flotte-ui-error")), ": ", text];
+    if (wayOut) parts.push(" ", el("span", { class: "flotte-way-out" }, this.t(wayOut)));
+    this.note.replaceChildren(...parts);
   }
 
-  protected async act(name: string, params: Record<string, unknown>): Promise<void> {
+  protected async act(name: string, params: Record<string, unknown>, wayOut?: string): Promise<void> {
     try {
       await this.op(name, params);
       this.note.replaceChildren();
       this.changed();
       await this.reload();
     } catch (e) {
-      this.fail(e);
+      this.fail(e, wayOut);
     }
   }
 
@@ -532,13 +531,25 @@ export class FlotteFleets extends FlottePage {
       const acct = el("input", { type: "text", "aria-label": this.t("flotte-ui-agent-account") }) as HTMLInputElement;
       agents.append(el("li", { "data-agent": a.id }, link(a.id, a.name), ` · ${this.t("flotte-ui-slot")} ${a.slot} · ${a.profile} · ${this.state("Agent", a.state)} `,
         a.account ? link(a.account, a.account) : el("span", {}, acct,
-          el("button", { type: "button", "data-do": "link", onclick: () => void this.act("linkAccount", { agent: a.id, account: acct.value.trim() }) }, this.t("flotte-ui-link-account"))),
-        a.state === "active" ? el("button", { type: "button", "data-do": "remove", onclick: () => { if (confirm(this.t("flotte-ui-remove-confirm"))) void this.act("removeAgent", { agent: a.id }); } }, this.t("flotte-ui-remove")) : "",
+          el("button", { type: "button", "data-do": "link", onclick: () => void this.act("linkAccount", { agent: a.id, account: acct.value.trim() }, "flotte-ui-delete-account-failed") }, this.t("flotte-ui-link-account"))),
+        a.state === "active" ? el("button", { type: "button", "data-do": "remove", onclick: () => { if (confirm(this.removeQuestion(a))) void this.act("removeAgent", { agent: a.id }, "flotte-ui-delete-account-failed"); } }, this.t("flotte-ui-remove")) : "",
         a.state === "active" ? this.accountState(a, d.now) : "",
         a.state === "active" ? this.accountLines(a) : ""));
     }
     box.append(agents);
     return box;
+  }
+
+  /** The question before an agent is removed. The kernel tells the state of an account (in
+   * `accountInfo`) only for one the module made, and so is deleted with the agent, which cannot
+   * be undone; any other account is only unbound. When the page cannot tell, it says both. */
+  private removeQuestion(a: AgentView): string {
+    const parts = [this.t("flotte-ui-remove-confirm")];
+    if (a.account) {
+      if (a.accountInfo) parts.push(this.t("flotte-ui-remove-confirm-deleted"));
+      else parts.push(this.t("flotte-ui-remove-confirm-deleted"), this.t("flotte-ui-remove-confirm-unbound"));
+    }
+    return parts.join(" ");
   }
 
   /** The state of the agent's account and registration: switched off, the token's end (with a
@@ -573,8 +584,7 @@ export class FlotteFleets extends FlottePage {
    * kernel makes accounts and codes only for a person with one. */
   private accountLines(a: AgentView): HTMLElement {
     const box = el("div", { class: "flotte-commands", "data-account-lines": a.id });
-    const server = serverOf(globalThis.location?.origin);
-    const c = accountCommands(a.id, a.name, a.account, server);
+    const c = accountCommands(a.id, a.name, a.account);
     if (!c) {
       box.append(el("p", { class: "flotte-no-command" }, this.t("flotte-ui-command-bad-id")));
       return box;
@@ -586,12 +596,13 @@ export class FlotteFleets extends FlottePage {
           type: "button", "data-copy": name,
           onclick: () => void (globalThis.navigator?.clipboard?.writeText(text) ?? Promise.resolve()).catch(() => undefined),
         }, this.t("flotte-ui-copy")));
-    if (server === "$I3CM_SERVER") box.append(el("p", { class: "flotte-command-server" }, this.t("flotte-ui-command-server")));
     if (c.create) box.append(line("create", this.t("flotte-ui-command-create-account"), c.create));
     if (c.code) {
       box.append(line("code", this.t("flotte-ui-command-issue-code"), c.code),
+        el("p", { class: "flotte-code-ends-token" }, this.t("flotte-ui-command-code-ends-token")),
         el("p", { class: "flotte-code-note" }, this.t("flotte-ui-command-code-note")));
     }
+    if (c.codeForce) box.append(line("code-force", this.t("flotte-ui-command-issue-code-force"), c.codeForce));
     if (c.enroll) box.append(line("enroll", this.t("flotte-ui-command-enroll"), c.enroll));
     if (c.enrollFile) box.append(line("enroll-file", this.t("flotte-ui-command-enroll-file"), c.enrollFile));
     if (c.enroll) box.append(el("p", { class: "flotte-enroll-exits" }, this.t("flotte-ui-command-enroll-exits")));

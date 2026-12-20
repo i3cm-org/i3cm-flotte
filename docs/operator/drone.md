@@ -1,6 +1,6 @@
 # The fleet drone (manual start)
 
-> **In development, not released.** The drone needs kernel 0.12.6.
+> **In development, not released.** The drone needs kernel 0.12.7 or later.
 > The drone is tested in CI between the kernel mock
 > (`tests/mock-kernel/`) and a real pane host; against a real kernel it has not run yet.
 

@@ -1,13 +1,12 @@
 # The module `flotte`: types, operations, profiles
 
-> **In development, not released.** The module needs kernel 0.12.6 (WIT `i3cm:module@0.11.0`:
-> pane routes, `directOnly`, `humanOnly`, `secretResult`, agent accounts of a module). Its logic,
-> the drone's control part and the pages are tested against `tests/mock-kernel/`, a small
-> stand-in for the kernel's HTTP API, and have not yet run against a live kernel. The mock does
-> not answer `module.upgrade_pending` or `module.no_runtime`. The page `fleets` is opened by the
-> kernel's frame only from the release after 0.12.6 (pages by level; 0.12.6 opens only `main`);
-> until then the administrative operations are called through the API. Names and formats may
-> still change.
+> **In development, not released.** The module needs kernel 0.12.7 or later (WIT
+> `i3cm:module@0.11.0`: pane routes, `directOnly`, `humanOnly`, `secretResult`, agent accounts of
+> a module that its carrier can delete; the frame that opens pages by level; the command line
+> `i3cm op`). Its logic, the drone's control part and the pages are tested against
+> `tests/mock-kernel/`, a small stand-in for the kernel's HTTP API, and have not yet run against
+> a live kernel. The mock does not answer `module.upgrade_pending` or `module.no_runtime`. Names
+> and formats may still change.
 
 The module keeps fleets of agent sessions as kernel objects. A pane is read and typed into only
 through the kernel, with the kernel's rights and audit; the fleet's drone types only what it read
@@ -24,8 +23,15 @@ as a job from the kernel and claimed there.
 
 The module has one room, `flotte`. Below it the module's account creates one room per fleet, and
 below that one room per agent and the room `_accounts`, which holds the agent accounts the module
-makes for the fleet (the kernel never deletes an account, so they do not lie in an agent's room).
-Rights act at these rooms.
+makes for the fleet (an account is deleted with its agent, but the agent's room only after the
+wipe, so they do not lie in an agent's room). Rights act at these rooms.
+
+The module's own account (its carrier, profile `system`) holds `delete` on `base:AgentAccount` in
+the room `flotte`, which reaches every `_accounts`. The right reaches every agent account below
+`flotte`, also one a tenant administrator put there, so the module deletes an account at exactly
+one place in its code, and only after the kernel's `account-info` has confirmed that the module
+made it (`origin` `module:flotte`); a unit test checks that there is no other. No other profile of
+the module carries `delete`.
 
 | Type | Lies in | Content |
 |---|---|---|
@@ -59,9 +65,9 @@ through `call`, a hook or a schedule. Those marked *person* are also `humanOnly`
 | `retireFleet` | fleet administrator, person | `fleet` | refused while the fleet has agents (`flotte.fleet_not_empty`); ends the drone's profile |
 | `addAgent` | fleet administrator, person | `fleet`, `name`, `profile` | agent with the lowest free slot, its session and room |
 | `createAccount` | fleet administrator, person, with a token of their own | `agent` | makes the agent's account (`create-agent-account`) named `<fleet>/<agent>` in the fleet's room `_accounts`, the caller its sponsor; assigns it `flotte:agent` at the agent's room; refused if the agent has an account (`flotte.account_exists`) |
-| `issueCode` | the account's sponsor, person, with a token of their own | `agent`, `force` (optional) | a redemption code for the agent's account, 60 minutes, once (`issue-redeem-code`); answers `code` and `expires`. While the agent's session is not `stopped` or `exited` it refuses with `flotte.session_running` (`params.sessionState`) and makes no code, unless `force: true`; refused for a retired fleet (`flotte.fleet_retired`). Marked `secretResult`: the kernel never keeps the answer, and a repeat with the same `Idempotency-Key` answers `409 idempotency.secret_result` |
-| `linkAccount` | fleet administrator, person | `agent`, `account` | makes an active agent account the module did not make the agent's account: first assigns it `flotte:agent` at the agent's room and binds it; then an earlier account loses its assignment and its registration, and last it is switched off if the module made it. An account a person invited or another module made (the kernel refuses it the profile), a drone, a switched-off account, an account the module made, or one bound to another agent gives `flotte.bad_account`, and nothing changes. The operation is one order: if switching off the earlier account or ending its tokens fails, the kernel aborts all of it, the new binding included, and a repeated call does the whole change again (it never answers `unchanged` while the earlier account is still on). It registers nothing: the agent does that with its own token |
-| `removeAgent` | fleet administrator, person | `agent` | a `wipe` job; the slot is free once the drone has wiped the home. An account the module made is switched off and its tokens end; it stays in `_accounts` |
+| `issueCode` | the account's sponsor, person, with a token of their own | `agent`, `force` (optional) | a redemption code for the agent's account, 60 minutes, once (`issue-redeem-code`); first ends every token and the open code of the account (`revoke-tokens`), so **a new code ends the agent's current token at once**, not only when the code is redeemed; answers `code`, `expires` and `revoked` (the number of tokens ended). While the agent's session is not `stopped` or `exited` it refuses with `flotte.session_running` (`params.sessionState`), ends no token and makes no code, unless `force: true`: then a running agent loses its access to the kernel at once, until the new code is redeemed. Refused for a retired fleet (`flotte.fleet_retired`), an agent being removed (`flotte.agent_removed`) and an agent without an account (`flotte.no_account`). Every check of the module comes before the kernel is asked; when the kernel refuses the code (`agent.not_sponsor`, `agent.inactive`, `agent.token_required`), it aborts the whole operation and the tokens stay valid. Marked `secretResult`: the kernel never keeps the answer, and a repeat with the same `Idempotency-Key` answers `409 idempotency.secret_result` |
+| `linkAccount` | fleet administrator, person | `agent`, `account` | makes an active agent account the module did not make the agent's account: first assigns it `flotte:agent` at the agent's room and binds it; then an earlier account loses its assignment and its registration, and last, if the module made it, its tokens end and it is deleted. An account a person invited or another module made (the kernel refuses it the profile), a drone, a switched-off account, an account the module made, or one bound to another agent gives `flotte.bad_account`, and nothing changes. The operation is one order: if ending the earlier account's tokens or deleting it fails (the kernel refuses to delete an account that holds assignments or memberships outside the module's rooms, expected as `rights.denied`), the kernel aborts all of it, the new binding included: the earlier account stays active, bound and registered. A repeated call does the whole change again (it never answers `unchanged` while the earlier account is still there). It registers nothing: the agent does that with its own token |
+| `removeAgent` | fleet administrator, person | `agent` | a `wipe` job; the slot is free once the drone has wiped the home. An account the module made ends its tokens and is **deleted** (this cannot be undone; it no longer counts against its sponsor's 20). An account a tenant administrator made is only unbound and stays as it is. If the kernel refuses to delete the account (it holds assignments or memberships outside the module's rooms; expected `rights.denied`), the whole operation is aborted and the agent stays: the sponsor or a tenant administrator ends those assignments, or a tenant administrator deletes the account, then remove the agent again |
 | `startSession`, `stopSession` | operator of the fleet | `agent` | a `start` or `stop` job; the starter holds `paneOwner` at the agent's room for the run |
 | `showPane` | reader of the session; only through `GET /v1/agents/{account}/pane` | `agent`, `object` (from the kernel) | the last snapshot in `text` with its age; asks the drone for a new one when it is older than 10 s (within a daily budget, counted over the session's own jobs); without a pane profile no `text`, but `reason: "no_screen_right"` |
 | `sendKeys` | writer of the session, not the session's own agent account; only through `POST /v1/agents/{account}/pane/keys` | `agent`, `object` (from the kernel), `keys` (at most 1,024 characters, no control characters), `enter` | a `keys` job; the drone types it only within 30 s. The agent account holds `write` on its session only to register its pane: its own input is refused with `403 flotte.own_pane` |
@@ -129,9 +135,8 @@ after a day (inputs after 7 days).
 ## Pages
 
 The module declares its pages in `i3cm/module.ts` with the kernel's `PageDef` (`@i3cm/lib`); the
-kernel lists them with `GET /v1/ui/pages`, in the order declared. The frame of kernel 0.12.6 opens
-only the page `main` of a module; the page `fleets` (level `moduleadmin`) is opened from the
-release after 0.12.6. Until then the operations of that page are called through the API (below).
+kernel lists them with `GET /v1/ui/pages`, in the order declared. The frame of kernel 0.12.7
+opens the page `fleets` (level `moduleadmin`) under "Administration", at `#p=flotte/fleets`.
 Their bodies are `<template data-page="flotte" data-name="...">` in `i3cm/ui/flotte.html`.
 
 | Page | Level | Title (text) | `requires` |
@@ -190,7 +195,8 @@ it is the account meant for the agent (`Agent.account`).
 1. A fleet administrator makes the account with `createAccount` (or names an existing one with
    `linkAccount`). `createAccount` and `issueCode` need a token of the caller's own: the kernel
    refuses them from a browser session (`agent.token_required`), and a person sponsors at most 20
-   agent accounts of one module (`agent.module_limit`).
+   agent accounts of one module (`agent.module_limit`). Switched-off accounts count against the
+   20, deleted ones do not; `removeAgent` deletes the account the module made.
 2. The agent's first start makes its home in the pane host; without a token the pane is started
    but not registered.
 3. Whoever runs the fleet stops the agent; the sponsor then gets a code with `issueCode` (60
@@ -203,27 +209,36 @@ it is the account meant for the agent (`Agent.account`).
    it links the session to the agent's account with the agent's token. The drone gives the pane
    host only the ids of the session and the account (from `claimJob`).
 
-A token is renewed the same way, with a new code while the agent rests; a new code ends the open
-code. The kernel decides whether a new code ends the current token; until then treat both as
-valid and stop the agent first. No code and no token is ever written to an object, a version, a
-job, a log or a command line.
+A token is renewed the same way, with a new code while the agent rests. **A new code ends the
+agent's current token:** the kernel itself ends only the open code when it issues one, and each
+redemption adds a token, so `issueCode` ends every token and the open code first. At most one
+token per account is valid that way, and a lost or stolen token ends with the next code (or with
+`removeAgent`). Between the code and its redemption the account has no valid token; a code that
+is never redeemed leaves it so until another one is. The registration of the pane stays all the
+same. No code and no token is ever written to an object, a version, a job, a log or a command
+line.
 
-`createAccount` and `issueCode` from the command line, with the kernel's address in
-`I3CM_SERVER` and the caller's own token in `~/.config/i3cm/token`, which reaches `curl` through
-standard input and never stands on a command line (the page `fleets` shows the same lines, with
-its own origin for the address when it has the expected form):
+`createAccount` and `issueCode` from the command line run with the kernel's `i3cm op` and the
+caller's own stored token (the page `fleets` shows the same lines per agent):
 
 ```sh
-printf 'header = "Authorization: Bearer %s"\n' "$(cat ~/.config/i3cm/token)" | curl -sS -K - \
-  -H 'Content-Type: application/json' -d '{"agent":"<agent-id>"}' "$I3CM_SERVER/v1/modules/flotte/ops/issueCode"
+i3cm op flotte createAccount --param agent=<agent-id>
+i3cm op flotte issueCode --param agent=<agent-id>
+# in an emergency, while the agent runs: ends its token at once
+i3cm op flotte issueCode --param agent=<agent-id> --param force=true
 ```
 
-The answer of `issueCode` is the code: keep it out of files and the shell history.
+`i3cm op` writes the answer as JSON to standard output only, and on an error exits with 2 and the
+kernel's error id on standard error. The answer of `issueCode` is the code: keep it out of files
+and the shell history; `--idempotency-key` does not help here (`idempotency.secret_result`). If
+the answer gets lost, the old token has ended all the same: simply issue a new code. `sendKeys`
+and `showPane` are not run with `i3cm op` (`operation.pane_only`); use `i3cm sendkeys` and
+`i3cm showpane`.
 
 | Kernel error | When |
 |---|---|
 | `agent.token_required` (403) | `createAccount` or `issueCode` from a browser session |
 | `agent.not_sponsor` (404) | `issueCode` by someone other than the account's sponsor |
-| `agent.module_limit` (409) | a 21st agent account of the same sponsor |
+| `agent.module_limit` (409) | a 21st agent account of the same sponsor (switched-off accounts count, deleted ones do not) |
 | `agent.inactive` (409) | `issueCode` for a switched-off account |
 | `idempotency.secret_result` (409) | `issueCode` repeated with the same `Idempotency-Key` |

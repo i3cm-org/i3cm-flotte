@@ -168,7 +168,7 @@ hashes of the screen before and after.
 > **In development, not released.** This section describes the specified
 > design of the `flotte` module of i3cm. Nothing in it is part of 0.3.0, names
 > and details may change, and no release date is promised. Built so far for
-> kernel 0.12.6, and tested against a kernel mock, not yet against a live
+> kernel 0.12.7, and tested against a kernel mock, not yet against a live
 > kernel: the module's pane host (one tmux server per agent, every pane call bound to the
 > exact pane the caller saw, still without a uid per agent;
 > [developer/panehost-api.md](developer/panehost-api.md)); the module's types, operations
@@ -240,6 +240,15 @@ wake path ([decisions/0015](decisions/0015-waking-an-agent.md)).
   kernel finds a pane only through a link the agent account wrote itself, and
   the module lets no one else write it. The agent account never types into its
   own pane through the kernel.
+- **One token per agent account.** The account's sponsor issues a redemption
+  code with `i3cm op flotte issueCode`; the module first ends every token and
+  the open code of the account, so a new code ends the current token at once
+  and a lost or stolen token ends with the next code. Removing an agent deletes
+  the account the module made for it (its tokens end first); a deleted account
+  no longer counts against the sponsor's limit of 20 agent accounts of the
+  module, a switched-off one would. An account a tenant administrator made is
+  only unbound. When the kernel refuses to delete the account (it holds rights
+  outside the module's rooms), the whole removal is aborted.
 - **Open question:** keys other than Enter (Escape, Tab, arrows, Ctrl-C),
   which some trust questions need, are not available through `sendkeys` yet.
 

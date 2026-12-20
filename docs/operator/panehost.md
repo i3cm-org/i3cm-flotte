@@ -173,9 +173,11 @@ in the answer to the start (`registered`, and `reason`: `no_account`, `no_token`
 To give an agent its token:
 
 1. Start the agent once (its home is made at the first start), then stop it.
-2. Ask the agent's sponsor for a code (`issueCode`, valid 60 minutes, once). While the agent's
-   session runs, `issueCode` refuses with `flotte.session_running`; the sponsor can pass
-   `"force": true` in an emergency.
+2. Ask the agent's sponsor for a code (`i3cm op flotte issueCode --param agent=<agent-id>`,
+   valid 60 minutes, once). A new code ends the agent's current token at once. While the agent's
+   session runs, `issueCode` refuses with `flotte.session_running`; in an emergency the sponsor
+   adds `--param force=true`, and the running agent loses its access to the kernel until the new
+   code is redeemed.
 3. Enter it where the fleet runs, as the uid that owns the agent's home (in this stage the pane
    host's uid, 10020 in the test image), typed without echo:
 
@@ -223,7 +225,7 @@ Exit codes of `i3cm-flotte-enroll`:
 | 5 | the code belongs to another account; nothing is written | used |
 | 6 | no home for the agent: start and stop the agent once | not used |
 | 7 | the token file cannot be written (owner, mode, a `token` that is no regular file, space, probe); the message says why | not used |
-| 8 | the code was used, but the token could not be written: it is lost here | used: stop the agent and ask for a new code |
+| 8 | the code was used, but the token could not be written: it is lost here (the agent's earlier token ended when the code was issued) | used: stop the agent and ask for a new code |
 
 **Later.** When agents run with a uid each and get network of their own, the enrolment tool is to
 run as a one-off container (`docker compose run --rm`, the homes volume, the agent's uid, network
@@ -232,7 +234,7 @@ sit in the process space of the agents' programs. The registration helper stays 
 it runs as the agent, with the agent's own token, before the agent's program starts.
 
 The token lives 90 days. Renew it the same way: stop the agent, get a new code, enroll, start.
-A new code ends the open code. The kernel decides whether a new code ends the current token; until
-then treat both as valid and stop the agent first. If a token may have leaked (after exit code 5
-or 8, for example), removing the agent is the sure way to end it: that switches off an account
-the module made and ends its tokens.
+A new code ends the open code and every token of the account at once, before it is redeemed; until
+the new code is redeemed the agent has no token. If a token may have leaked (after exit code 5 or 8,
+for example), the next code ends it; removing the agent ends it too, and deletes an account the
+module made.
