@@ -769,7 +769,8 @@ export class FlotteFleets extends FlottePage {
       box.append(el("p", { class: "flotte-deliver-why", "data-deliver-why": why }, this.t(why)));
       return box;
     }
-    const code = this.field(this.t("flotte-ui-code"), { autocomplete: "off", spellcheck: "false" });
+    // no echo: the code is not shown while it is pasted
+    const code = this.field(this.t("flotte-ui-code"), { type: "password", autocomplete: "off", spellcheck: "false" });
     box.append(el("label", {}, this.t("flotte-ui-code"), " ", code),
       el("button", {
         type: "button", "data-do": "deliver",

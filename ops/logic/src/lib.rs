@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Operations of the flotte module: fleets of agent sessions, whose panes are read and typed into
 //! only through the kernel, with its rights and its audit. The kernel is reached through
 //! [`Host`]; the WebAssembly component (`../component`) implements it on the kernel's

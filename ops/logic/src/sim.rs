@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! A small stand-in for a tenant of the kernel, for the unit tests and for the kernel mock of the
 //! integration tests: objects in rooms with versions and texts, links, profiles assigned at
 //! rooms, the module's carrier, filter events, an audit trail, a clock that tests can move, and
@@ -1018,9 +1019,10 @@ impl World {
     }
 
     /// An assignment (`from`) of the module's profile to `target`, an agent account another module
-    /// made, in an order of `account` (kernel decision 0045): only the module's carrier, of a
-    /// profile that passes on no rights, in the module's own rooms, in an operation the account's
-    /// sponsor started with a request of their own (a token not made in a browser session).
+    /// made, in an order of `account`, after the kernel's rule for assigning a module profile to
+    /// such an account: only the module's carrier, of a profile that passes on no rights, in the
+    /// module's own rooms, in an operation the account's sponsor started with a request of their
+    /// own (a token not made in a browser session).
     /// Otherwise `grant.agent_reserved` (404) with the failed condition as `reason`.
     fn check_foreign_grant(
         &mut self,

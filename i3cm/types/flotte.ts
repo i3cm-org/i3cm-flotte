@@ -120,7 +120,7 @@ export class Job {
   /** The input, at most 1,024 characters (`keys` only). */
   payload?: string;
   enter?: boolean;
-  error?: Enum<"pane_changed" | "host_down" | "rejected" | "not_running" | "drone_timeout" | "stale_key" | "code_expired" | "wrong_account" | "not_writable" | "token_lost" | "rate_limited">;
+  error?: Enum<"pane_changed" | "host_down" | "rejected" | "not_running" | "drone_timeout" | "stale_key" | "code_expired" | "wrong_account" | "not_writable" | "token_lost" | "rate_limited" | "redeem_timeout">;
   session!: Ref<Session, "jobs">;
   /** Whoever asked for the job. Optional: the reference ends when that account is deleted, and
    * a job never stops the deletion of a person or an account. */

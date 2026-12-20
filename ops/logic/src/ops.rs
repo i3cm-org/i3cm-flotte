@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! The operations. Each takes the caller's handle (`caller`, the kernel's identity of the
 //! request) and, where it writes, the carrier's handle (`sys`). Every operation checks who asks
 //! with the kernel (`get`, `may`) before it writes as the carrier; nothing of the drone's reports
@@ -1853,9 +1854,15 @@ pub fn claim_job(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, 
             "via": redeem_via(&attr_str(&ctx.agent, AGENT, "accountOrigin")),
         });
     }
+    // the account an enrolment is for is the agent's; every other job keeps the session's copy
+    let account = match kind.as_str() {
+        "enroll" => first_ref(&ctx.agent, "account")
+            .unwrap_or_else(|| attr_str(&ctx.session, SESSION, "accountId")),
+        _ => attr_str(&ctx.session, SESSION, "accountId"),
+    };
     let mut out = json!({
         "job": job_id, "kind": kind, "state": "claimed", "session": ctx.session_id,
-        "account": first_ref(&ctx.agent, "account").unwrap_or_else(|| attr_str(&ctx.session, SESSION, "accountId")),
+        "account": account,
         "paneRef": attr_str(&job, JOB, "paneRef"),
         "payload": attr(&job, JOB, "payload").cloned().unwrap_or(Value::Null),
         "enter": attr(&job, JOB, "enter").and_then(Value::as_bool).unwrap_or(false),
@@ -2003,7 +2010,7 @@ pub fn report_job(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
         ops.push(update(
             &ctx.agent_id,
             AGENT,
-            enroll_outcome(done, err, joined),
+            enroll_outcome(done, err, joined, job_state(&job) == JobState::Unknown),
         ));
     }
     sys.order(&json!({ "ops": ops, "expectVersions": { job_id: version_of(&job) } }))?;
@@ -2035,14 +2042,20 @@ fn writes_agent(sys: &dyn Host, job: &Value, ctx: &Ctx) -> Result<bool, String> 
 /// The agent's enrolment after its job: enrolled (with `not_joined` when the gateway redeemed the
 /// code but the member did not join), or failed with the job's error; the sealed code goes unless
 /// it was surely not used.
-fn enroll_outcome(done: bool, err: Option<&str>, joined: Option<bool>) -> Value {
+fn enroll_outcome(done: bool, err: Option<&str>, joined: Option<bool>, late: bool) -> Value {
     if done {
         let e = (joined == Some(false)).then_some("not_joined");
         return json!({ "enroll": "enrolled", "enrollError": e, "sealedCode": null, "sealedAt": null });
     }
-    let e = err.unwrap_or("rejected");
+    // the enroller ran out of time: whether the code was used is not known, as for a job that
+    // ended unknown
+    let e = match err.unwrap_or("rejected") {
+        "redeem_timeout" => "outcome_unknown",
+        e => e,
+    };
     let mut v = json!({ "enroll": "failed", "enrollError": e });
-    if !rules::code_stays(e) {
+    // a late report comes after the schedule dropped the code: it stays dropped
+    if late || !rules::code_stays(e) {
         v["sealedCode"] = Value::Null;
         v["sealedAt"] = Value::Null;
     }
@@ -2443,7 +2456,12 @@ pub fn tick(h: &dyn Host, _p: &Value) -> Result<Value, String> {
         {
             m.insert("sealedCode".into(), Value::Null);
             m.insert("sealedAt".into(), Value::Null);
-            if attr_str(&a, AGENT, "enroll") == "delivered" {
+            // a job this run ended already named the reason (drone_timeout, outcome_unknown)
+            if attr_str(&a, AGENT, "enroll") == "delivered"
+                && !agents
+                    .get(&aid)
+                    .is_some_and(|x| x.contains_key("enrollError"))
+            {
                 m.insert("enroll".into(), json!("failed"));
                 m.insert("enrollError".into(), json!("code_expired"));
             }

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 import type { ProfileDef, OperationDef, CarrierDef } from "@i3cm/lib";
 
 /** Test module, never shipped: it makes agent accounts for the person who asks, so that the fleet

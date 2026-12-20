@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! The grammar of a screen snapshot, checked by the operations that store one and by the fleet
 //! drone before it reports one; and the cleaning the drone applies to what the pane host sends.
 //!

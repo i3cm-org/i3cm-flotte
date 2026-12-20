@@ -557,6 +557,7 @@ test("manage fleets: a pasted code is sealed in the page, the field emptied, and
   });
   await settle(); await settle();
   const input = find(p, "data-delivery", A1).querySelector("input");
+  assert.equal(input.getAttribute("type"), "password", "the code is not echoed");
   input.value = `  ${code}\n`;
   click(find(p, "data-do", "deliver"));
   assert.equal(input.value, "", "emptied at once");

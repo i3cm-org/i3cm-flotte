@@ -2,7 +2,8 @@
 //   node tests/package/check.mjs <kernel checkout>
 // 1. The package (packed here as the release packs it, unsigned) carries nothing of the test
 //    module under tests/modules/: no file and no catalog entry.
-// 2. The profile `flotte:agent` in i3cm/module.ts has exactly the rights listed below. The kernel
+// 2. The profile `flotte:agent`, as the package's catalog part (module.json) carries it, is exactly
+//    the one below: these rights, nothing included, not a guardian, no other field. The kernel
 //    assigns it to agent accounts other modules made, at their sponsor's request; widening it
 //    widens every such agent at once, so a change here needs a deliberate change of this list.
 import fs from "node:fs";
@@ -11,30 +12,24 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { pathToFileURL } from "node:url";
 
-const AGENT_RIGHTS = [{ sign: "+", art: ["read", "write"], types: ["flotte:Session"], room: "flotte" }];
+const AGENT_PROFILE = {
+  name: "flotte:agent",
+  assign: "account",
+  rights: [{ sign: "+", art: ["read", "write"], types: ["flotte:Session"], room: "flotte" }],
+  includes: [],
+  guardian: false,
+};
+// a stable form for the comparison: keys sorted, lists of words sorted
+const canon = (v) =>
+  Array.isArray(v) ? (v.every((x) => typeof x === "string") ? [...v].sort() : v.map(canon))
+  : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon(v[k])]))
+  : v;
 
 const kernel = path.resolve(process.argv[2] ?? ".i3cm-kernel");
 const repo = path.resolve(import.meta.dirname, "../..");
 let failed = false;
+let profileSeen = false;
 const fail = (m) => { console.error(`::error::${m}`); failed = true; };
-
-// 2. the rights of flotte:agent, read from module.ts
-const src = fs.readFileSync(path.join(repo, "i3cm/module.ts"), "utf8");
-const m = /\{\s*name:\s*"agent",[^\n]*rights:\s*\[([\s\S]*?)\]\s*\}/.exec(src);
-if (!m) fail("module.ts: profile agent not found");
-else {
-  const rights = [...m[1].matchAll(/\{([^{}]*)\}/g)].map(([, body]) => {
-    const str = (k) => (new RegExp(`${k}:\\s*"([^"]*)"`).exec(body) ?? [])[1];
-    const list = (k) => ((new RegExp(`${k}:\\s*\\[([^\\]]*)\\]`).exec(body) ?? [])[1] ?? "")
-      .split(",").map((s) => s.trim().replace(/^"|"$/g, "")).filter(Boolean).sort();
-    const r = { sign: str("sign"), art: list("art"), types: list("types"), room: str("room") };
-    for (const k of body.replace(/"[^"]*"/g, "").matchAll(/(\w+):/g)) if (!(k[1] in r)) r[k[1]] = "?";
-    return r;
-  });
-  const norm = (l) => JSON.stringify(l.map((r) => ({ ...r, art: [...r.art].sort(), types: [...r.types].sort() })));
-  if (norm(rights) !== norm(AGENT_RIGHTS)) fail(`profile agent: rights ${JSON.stringify(rights)}, expected ${JSON.stringify(AGENT_RIGHTS)}`);
-  else console.log("profile agent: rights as listed");
-}
 
 // 1. the package
 const { pack } = await import(pathToFileURL(path.join(kernel, "tools/typecat/pack.mjs")).href);
@@ -53,9 +48,19 @@ for (const f of files) {
     names.push(name);
     const body = tar.subarray(o + 512, o + 512 + size);
     if (body.includes("otheragents")) fail(`${f}: ${name} mentions the test module`);
+    if (name === "module.json") {
+      profileSeen = true;
+      const profiles = JSON.parse(body.toString("utf8")).modules?.[0]?.profiles ?? [];
+      const agent = profiles.filter((x) => x.name === AGENT_PROFILE.name);
+      if (agent.length !== 1) fail(`${f}: ${agent.length} profiles ${AGENT_PROFILE.name}`);
+      else if (JSON.stringify(canon(agent[0])) !== JSON.stringify(canon(AGENT_PROFILE)))
+        fail(`${f}: profile ${AGENT_PROFILE.name} is ${JSON.stringify(agent[0])}, expected ${JSON.stringify(AGENT_PROFILE)}`);
+      else console.log(`profile ${AGENT_PROFILE.name}: as listed`);
+    }
     o += 512 + Math.ceil(size / 512) * 512;
   }
   for (const n of names) if (/otheragents|^tests\//.test(n)) fail(`${f}: carries ${n}`);
   console.log(`${f}: ${names.length} files, none of the test module`);
 }
+if (!profileSeen) fail("no module.json in the package");
 if (failed) process.exit(1);

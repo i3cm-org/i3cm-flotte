@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Times as the kernel writes them (RFC 3339 in UTC) and as the rules count them (milliseconds
 //! since 1970), without a date library.
 

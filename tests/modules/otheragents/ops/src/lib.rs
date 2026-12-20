@@ -1,6 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Test module `otheragents`: agent accounts of a module other than flotte, for the person who
-//! asks. Built after the example module of the kernel repository (Apache-2.0), against
-//! `i3cm:module@0.11.0` (the copy in the fleet module's `ops/wit`).
+//! asks. Built against `i3cm:module@0.11.0` (the copy in the fleet module's `ops/wit`).
+//!
+//! Derived from `examples/example-module/ops/src/lib.rs` of the i3cm kernel repository
+//! (github.com/i3cm-org/i3cm-base, tag v0.12.8), licensed under the Apache License 2.0 (its
+//! `examples/example-module/LICENSE`; the template carries no copyright line and no NOTICE
+//! file). Changed: only the agent account actions, as operations of their own.
 
 wit_bindgen::generate!({ path: "../../../../ops/wit", world: "module" });
 

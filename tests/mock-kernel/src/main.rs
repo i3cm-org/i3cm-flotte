@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! A kernel mock for the integration tests of the fleet module.
 //!
 //! Answers in the kernel's forms. It is test code: it runs in CI and in test images only, never in

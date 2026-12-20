@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! The flotte module's code as a WebAssembly component (world `i3cm:module`): dispatches
 //! operations by name to `flotte-logic`, with the kernel's connection as host.
 

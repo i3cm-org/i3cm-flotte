@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Acceptance cases of the module against the simulated tenant ([`crate::sim`]). The kernel's own
 //! parts (rights at rooms, `directOnly`, `humanOnly`, the pane routes, the audit) are the
 //! simulation's; whether the real kernel behaves the same is checked against it.
@@ -4066,6 +4067,10 @@ fn enrolment_outcomes() {
             json!({ "outcome": "failed", "error": "rejected" }),
             ("failed", json!("rejected"), true),
         ),
+        (
+            json!({ "outcome": "failed", "error": "redeem_timeout" }),
+            ("failed", json!("outcome_unknown"), false),
+        ),
     ];
     for (outcome, (enroll, err, stays)) in rows {
         let f = F::new();
@@ -4328,6 +4333,20 @@ fn a_claimed_enrolment_that_is_never_reported() {
     assert_eq!(f.attr("enrollError"), json!("outcome_unknown"));
     assert_eq!(f.attr("sealedCode"), Value::Null);
     // a late report closes the job and writes the agent: it is the newest enrolment
+    // a late report keeps no code, even for an error after which a code would stay
+    ok(f.t.k.call(
+        &f.t.drone,
+        "reportJob",
+        json!({ "job": job, "outcome": "failed", "error": "host_down" }),
+        Via::Request,
+    ));
+    assert_eq!(f.attr("enrollError"), json!("host_down"));
+    assert_eq!(f.attr("sealedCode"), Value::Null);
+    // a late report that it was done writes the agent: it is the newest enrolment
+    let job = s(&ok(f.deliver(Some(SEALED))), "job");
+    f.claim(&job);
+    f.t.k.advance(crate::rules::CLAIM_TIMEOUT_MS + 1_000);
+    ok(f.t.k.schedule());
     ok(f.t.k.call(
         &f.t.drone,
         "reportJob",
@@ -4355,6 +4374,21 @@ fn a_claimed_enrolment_that_is_never_reported() {
     ok(f.t.k.schedule());
     assert_eq!(f.t.job_attr(&newer, "state"), json!("failed"));
     assert_eq!(f.attr("enrollError"), json!("drone_timeout"));
+    assert_eq!(f.attr("sealedCode"), Value::Null);
+}
+
+#[test]
+fn the_reason_of_the_job_wins_over_the_age_of_the_code() {
+    let f = F::new();
+    ok(f.link(&f.t.admin, json!({})));
+    f.with_seal_key();
+    let job = s(&ok(f.deliver(Some(SEALED))), "job");
+    f.claim(&job);
+    // no schedule ran for longer than a sealed code lives
+    f.t.k.advance(crate::rules::SEALED_TTL_MS + 1_000);
+    ok(f.t.k.schedule());
+    assert_eq!(f.attr("enroll"), json!("failed"));
+    assert_eq!(f.attr("enrollError"), json!("outcome_unknown"));
     assert_eq!(f.attr("sealedCode"), Value::Null);
 }
 

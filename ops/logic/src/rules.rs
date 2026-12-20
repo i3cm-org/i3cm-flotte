@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! The rules of the module without the kernel: names, input text, the life of a job, and the
 //! limits on how often the drone may write. Every function here is pure: times come in as
 //! milliseconds since 1970 (the kernel's clock).
@@ -108,6 +109,7 @@ pub const JOB_ERRORS: &[&str] = &[
     "not_writable",
     "token_lost",
     "rate_limited",
+    "redeem_timeout",
 ];
 
 // ---------------------------------------------------------------------------------------------
@@ -126,6 +128,7 @@ pub const ENROLL_ERRORS: &[&str] = &[
     "rate_limited",
     "rejected",
     "drone_timeout",
+    "redeem_timeout",
 ];
 /// The longest sealed code (Base64 characters).
 pub const MAX_SEALED: usize = 512;
