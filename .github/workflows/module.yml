@@ -27,8 +27,10 @@ permissions:
 
 jobs:
   ci:
-    # pinned to a commit of i3cm-org/.github, like the release job below
-    uses: i3cm-org/.github/.github/workflows/push.yml@b0868fb7cfd1a143b971e751e7f50104a619c8ca
+    # pinned to a commit of i3cm-org/.github. Not the release job's commit: this one adds
+    # `kernel-check` (the package loaded with the kernel's own start checks, in the kernel image),
+    # which the release job's commit does not know yet; the release job moves when it is merged.
+    uses: i3cm-org/.github/.github/workflows/push.yml@5271f38780d68a9811b2bbc6c9718c58254240c0
     with:
       kind: module
       public: true                       # public repository: never the self-hosted runners
@@ -37,21 +39,31 @@ jobs:
       typecat: true
       # v0.12.7, the minimum kernel
       kernel-ref: 4e234f9bddc0d2b6b7975790cfbe872b178411ca
+      # the package with the kernel's own start checks, in the image of kernel v0.12.8
+      kernel-check: true
+      kernel-check-versions: "0.12.8"
       test-command: cargo test --locked -p flotte-logic
       clippy-args: -p flotte-logic --all-targets -- -D warnings
 
   ui:
     # Component tests of the pages under node --test, with the kernel's UI library.
-    name: ui
+    name: ui (${{ matrix.kernel }})
     # public repository: GitHub-hosted runners only, never the self-hosted ones
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # v0.12.7, the minimum kernel, and v0.12.8
+        include:
+          - { kernel: v0.12.7, ref: 4e234f9bddc0d2b6b7975790cfbe872b178411ca }
+          - { kernel: v0.12.8, ref: a50a5a0cdf703160b26016616186de8ee46e6e95 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: i3cm-org/i3cm-base
-          ref: 4e234f9bddc0d2b6b7975790cfbe872b178411ca # v0.12.7
+          ref: ${{ matrix.ref }}
           path: .i3cm-kernel
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -62,19 +74,26 @@ jobs:
           node tests/ui/run.mjs .i3cm-kernel
 
   typecat:
-    # typecat against kernel v0.12.7, the minimum kernel. Errors listed in tests/typecat/expected-errors.txt
+    # typecat against kernel v0.12.7, the minimum kernel, and v0.12.8. Errors listed in tests/typecat/expected-errors.txt
     # (kernel parts the module is built ahead of) are allowed on branches; any other error, or a
     # warning not in tests/typecat/expected-warnings.txt, fails. A tag needs no error at all.
-    name: typecat
+    name: typecat (${{ matrix.kernel }})
     # public repository: GitHub-hosted runners only, never the self-hosted ones
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # v0.12.7, the minimum kernel, and v0.12.8
+        include:
+          - { kernel: v0.12.7, ref: 4e234f9bddc0d2b6b7975790cfbe872b178411ca }
+          - { kernel: v0.12.8, ref: a50a5a0cdf703160b26016616186de8ee46e6e95 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: i3cm-org/i3cm-base
-          ref: 4e234f9bddc0d2b6b7975790cfbe872b178411ca # v0.12.7
+          ref: ${{ matrix.ref }}
           path: .i3cm-kernel
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -85,9 +104,31 @@ jobs:
           node .i3cm-kernel/tools/typecat/typecat.mjs check .i3cm-kernel/types --module . --server none > "$RUNNER_TEMP/typecat.json" || true
           node tests/typecat/compare.mjs "$RUNNER_TEMP/typecat.json" ${{ github.ref_type == 'tag' && '--strict' || '' }}
 
+  package:
+    # The package as the release packs it carries nothing of the test modules under tests/, and the
+    # rights of the profile flotte:agent are exactly the listed ones (tests/package/check.mjs).
+    name: package
+    # public repository: GitHub-hosted runners only, never the self-hosted ones
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: i3cm-org/i3cm-base
+          ref: a50a5a0cdf703160b26016616186de8ee46e6e95 # v0.12.8
+          path: .i3cm-kernel
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Package contents and agent rights
+        run: |
+          (cd .i3cm-kernel/tools/typecat && npm ci --no-audit --no-fund)
+          node tests/package/check.mjs .i3cm-kernel
+
   release:
     # only for a version tag, and only once every check of the run has passed
-    needs: [ci, ui, typecat]
+    needs: [ci, ui, typecat, package]
     if: github.ref_type == 'tag' && github.event_name == 'push'
     uses: i3cm-org/.github/.github/workflows/release.yml@b0868fb7cfd1a143b971e751e7f50104a619c8ca
     permissions:

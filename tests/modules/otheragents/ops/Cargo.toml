@@ -1,0 +1,22 @@
+[package]
+name = "otheragents-ops"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Test module: agent accounts made by another module than flotte (never shipped)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.63"
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+
+# Its own workspace: built only for the tests on a real kernel.
+[workspace]
