@@ -1,11 +1,11 @@
 # Pane host protocol of the flotte module
 
-> **In development.** This is the pane host of the i3cm module `flotte`
-> (`i3cm-flotte-panehost`, version `0.4.0-dev`), built in `panehost/`. It is
-> not released yet, and the protocol may still change. It replaces the pane
-> host of `fleetd` 0.3.0 ([api.md](api.md#pane-host-api)), which stays as it
-> is. The fleet drone that will be its only client is planned, not built
-> ([architecture.md](../architecture.md#planned-flotte-as-an-i3cm-module)).
+> **Under development.** This is the pane host of the i3cm module `flotte`
+> (`i3cm-flotte-panehost`, version `0.4.1`), built in `panehost/` and released
+> with the module; the protocol may still change before 1.0. It replaces the
+> pane host of `fleetd` 0.3.0 ([api.md](api.md#pane-host-api)), which stays as
+> it is. Its only client is the fleet drone
+> ([drone.md](../operator/drone.md)).
 
 The pane host runs the sessions of one fleet. It starts **one tmux server per
 agent**, each with its own socket in the agent's home, its own configuration

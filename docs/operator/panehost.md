@@ -1,10 +1,10 @@
 # Running the pane host of the flotte module
 
-> **In development.** The pane host of the i3cm module `flotte`
-> (`i3cm-flotte-panehost`, version `0.4.0-dev`) is built but not released.
-> The fleet drone that will be its only client is planned, not built, so in
-> this stage the pane host runs alone and serves test sessions only. For
-> `fleetd` 0.3.0 see [README.md](README.md).
+> **Under development.** The pane host of the i3cm module `flotte`
+> (`i3cm-flotte-panehost`, version `0.4.1`) is released with the module. Its
+> only client is the fleet drone ([drone.md](drone.md)). In this stage all
+> sessions of a fleet run under one user id, so it serves test sessions only.
+> For `fleetd` 0.3.0 see [README.md](README.md).
 
 The pane host runs the sessions of one fleet: one tmux server per agent, each
 agent with a home directory and a slot, sessions only from fixed profiles. Its
