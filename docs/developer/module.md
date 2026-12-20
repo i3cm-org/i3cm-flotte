@@ -62,6 +62,7 @@ Account attributes of `flotte:Agent` (all optional; written by the module only):
 | `accountOrigin` | where the bound account comes from: `module:flotte` (made by `createAccount`), `module:<m>` (made by another module `<m>`), or `tenant` (made by a tenant administrator, whose accounts have an empty `origin` in the kernel). Written by `createAccount` and `linkAccount`. Empty only on agents bound before 0.4.2, until the schedule fills it once. The page chooses its command lines by it, and the drone the way a code is redeemed |
 | `a2aAgent`, `a2aMember` | ids of the agent and its member in the messaging module, as the account's sponsor named them to `linkAccount`; plain texts (UUIDs), never checked against that module. Only on accounts of another module |
 | `wakerDrone` | the drone account the sponsor named as the agent's waker (`linkAccount`, parameter `waker`); an id as given, not checked |
+| `wakerStale` | `true` while `wakerDrone` is set and is not the fleet's drone; written by the module's carrier (`bindDrone`, `linkAccount`, the schedule), which reads the fleet's drone, so everyone who sees the agent sees it |
 | `linkedBy` | the id of the account whose `linkAccount` made the current assignment of `flotte:agent`. A text, not a reference, so it never stops the deletion of an account |
 | `accountActive` | `false` once the bound account is switched off; set `true` by `createAccount` and `linkAccount`, then written by the schedule on a change |
 | `sponsorChanged` | `true` once the sponsor of an account of another module is no longer `linkedBy`; written by the schedule on a change, and only while the module can read the sponsor |
@@ -87,7 +88,7 @@ through `call`, a hook or a schedule. Those marked *person* are also `humanOnly`
 | Operation | Who | Parameters | Effect |
 |---|---|---|---|
 | `createFleet` | fleet administrator, person | `name`, `maxAgents` | fleet and its room |
-| `bindDrone` | fleet administrator, person | `fleet`, `drone` | binds a drone account, assigns it the profile `drone` at the fleet's room; a new binding ends the old one. The answer names `staleWakers`: the active agents of the fleet whose `wakerDrone` is set and is not this drone (nothing is written to them; their sponsors change the waker in the messaging module and tell `linkAccount`) |
+| `bindDrone` | fleet administrator, person | `fleet`, `drone` | binds a drone account, assigns it the profile `drone` at the fleet's room; a new binding ends the old one. The answer names `staleWakers`: the active agents of the fleet whose `wakerDrone` is set and is not this drone (only their mark `wakerStale` is written; their sponsors change the waker in the messaging module and tell `linkAccount`) |
 | `retireFleet` | fleet administrator, person | `fleet` | refused while the fleet has agents (`flotte.fleet_not_empty`); ends the drone's profile |
 | `addAgent` | fleet administrator, person | `fleet`, `name`, `profile` | agent with the lowest free slot, its session and room |
 | `createAccount` | fleet administrator, person, with a token of their own | `agent` | makes the agent's account (`create-agent-account`) named `<fleet>/<agent>` in the fleet's room `_accounts`, the caller its sponsor; assigns it `flotte:agent` at the agent's room; refused if the agent has an account (`flotte.account_exists`) |
@@ -102,7 +103,7 @@ through `call`, a hook or a schedule. Those marked *person* are also `humanOnly`
 | `registerDrone` | the bound drone | `fleet`, `profiles`, `droneVersion`, `sealKey` | the fleet runs; sessions that ran count as `exited`; `sealKey` (the drone's public key for sealed codes, Base64, at most 200 characters) becomes the fleet's |
 | `claimJob`, `reportJob` | the bound drone | `job`; `outcome`, `error`, `state`, `paneRef`, `screen`, `joined` (`enroll` only) | claims a job (the answer names the session and the agent's account, ids only), closes it with its outcome; for an input the drone reports the screen a second after typing. For a job `enroll` the answer of `claimJob` adds `sealed` (the sealed code) and `via` (`gateway` for an account of `module:a2a`, `kernel` for every other, taken from `accountOrigin`, never from the job); `reportJob` takes only the errors of an enrolment (below) and an optional `joined`, and writes the agent's enrolment only while the agent is active, still bound to the account the job was for, and the job is its newest job `enroll` |
 | `reportState` | the bound drone | `session`, `state`, `paneRef`, `mailSince` (missing: unchanged, `null`: cleared), `screen` | a session's state; at most 200 reports per session and UTC day, 30 s apart unless the change needs a person |
-| `overview` | data source | `fleet` (optional) | what the caller may see of fleets, agents and sessions, with the actions offered; per agent `account`, the id of the agent's account (from the session's copy when the caller cannot read the account); per session `registered` (`true`, `false`, or `null` when the caller cannot read the account; `false` once the account was deleted and the schedule has run); for a fleet administrator per agent `accountInfo` of an account the module made (`active`, `tokens`, `tokenExpires`, `redeemedAt`, `attemptsAfterUse`, `lastUsed`, never a code or a token), asked with the caller's own identity: the kernel answers it only to the account's sponsor (and its guardians), so a second fleet administrator does not see it, and nobody sees it for an account of another module or of a tenant administrator. Per agent also `accountOrigin`, `a2aAgent`, `assigned` (whether the module keeps an assignment of `flotte:agent` for the account), `accountActive`, `enroll`, `enrollError`, `codeWaiting` (a sealed code is kept), `sponsorChanged`, `wakerStale` (`wakerDrone` is set and is not the fleet's drone) and `linkedByMe` (the caller made the current assignment; the id of `linkedBy` itself is not shown); per fleet `sealKey`. The sponsor does not read the account itself (it lies in `_accounts`, which only the account, the carrier and a tenant administrator read), so the module takes its id from the session; without `fleet` also `shared`: sessions shared with the caller whose fleet it cannot see |
+| `overview` | data source | `fleet` (optional) | what the caller may see of fleets, agents and sessions, with the actions offered; per agent `account`, the id of the agent's account (from the session's copy when the caller cannot read the account); per session `registered` (`true`, `false`, or `null` when the caller cannot read the account; `false` once the account was deleted and the schedule has run); for a fleet administrator per agent `accountInfo` of an account the module made (`active`, `tokens`, `tokenExpires`, `redeemedAt`, `attemptsAfterUse`, `lastUsed`, never a code or a token), asked with the caller's own identity: the kernel answers it only to the account's sponsor (and its guardians), so a second fleet administrator does not see it, and nobody sees it for an account of another module or of a tenant administrator. Per agent also `accountOrigin`, `a2aAgent`, `assigned` (whether the module keeps an assignment of `flotte:agent` for the account), `accountActive`, `enroll`, `enrollError`, `codeWaiting` (a sealed code is kept), `sponsorChanged`, `wakerStale` (`wakerDrone` is set and is not the fleet's drone; the mark the carrier keeps on the agent, so it is the same for every caller, also one who cannot read the drone's account) and `linkedByMe` (the caller made the current assignment; the id of `linkedBy` itself is not shown); per fleet `sealKey`. The sponsor does not read the account itself (it lies in `_accounts`, which only the account, the carrier and a tenant administrator read), so the module takes its id from the session; without `fleet` also `shared`: sessions shared with the caller whose fleet it cannot see |
 | `jobs` | data source | `session`, `limit` | the last jobs of a session with their outcome |
 
 The kernel routes `GET /v1/agents/{account}/pane` and `POST /v1/agents/{account}/pane/keys`
@@ -175,6 +176,9 @@ only on a change:
 - For an account of another module with `linkedBy` set: `sponsorChanged`, when the account's
   sponsor is not `linkedBy` any more. Only while the module can read the account's sponsor;
   otherwise it writes nothing, without an error.
+- `wakerStale`, when `wakerDrone` is set and is not (or again is) the fleet's drone; `bindDrone`
+  and `linkAccount` write it at once, the schedule keeps it right should the fleet's drone change
+  otherwise.
 - An agent bound before 0.4.2 gets `accountOrigin` once, from the account (`tenant` for an empty
   `origin`). `linkedBy` is not filled in.
 
@@ -413,8 +417,10 @@ kernel, so it runs from the page "Manage fleets", which seals the code in the br
    enroll: "delivered"}`.
 4. **Redeeming.** The drone takes at most one job `enroll` per 15 s per fleet (a later one waits,
    open), opens the code with its private key and the agent's id, and calls the pane host's
-   `redeem-code` with the agent's slot, the account, the code and `via`. The pane host makes the
-   agent's home and slot if needed and runs the enrolment tool for the agent with the code on its
+   `redeem-code` with the agent's slot, the account, the code, `via` and a start window of 10 s.
+   The pane host refuses a request it takes later, or one made before the agent was last removed,
+   so a request left over while it was held never puts a token into a removed agent's home. It
+   makes the agent's home and slot if needed and runs the enrolment tool for the agent with the code on its
    standard input, for at most 30 s ([panehost-api.md](panehost-api.md#redeeming-a-code)). The
    code is in no log, job or answer; the drone wipes it after the call.
 5. **Reporting.** The drone reports the outcome; the agent's enrolment follows it:
@@ -424,7 +430,7 @@ kernel, so it runs from the page "Manage fleets", which seals the code in the br
 | exit 0 | `done` | `enrolled` (`not_joined` when the tool reports `joined=false`, or for an account of `module:a2a` when it reports nothing) | goes |
 | the drone cannot open the code | `failed`, `stale_key` | `failed`, `stale_key` | goes |
 | exit 3, code refused | `failed`, `code_expired` | `failed`, `code_expired` | goes |
-| exit 4, or the pane host down or failing (5xx) | `failed`, `host_down` | `failed`, `host_down` | kept |
+| exit 4, or the pane host down or failing (5xx), or it took the request after its start window (`stale`, the code was not used) | `failed`, `host_down` | `failed`, `host_down` | kept |
 | exit 5, the code belongs to another account | `failed`, `wrong_account` | `failed`, `wrong_account` | goes |
 | exit 7, the token file cannot be written (code not used) | `failed`, `not_writable` | `failed`, `not_writable` | kept |
 | exit 8, the code was used, the token lost | `failed`, `token_lost` | `failed`, `token_lost` | goes |

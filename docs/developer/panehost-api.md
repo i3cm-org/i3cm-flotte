@@ -75,6 +75,8 @@ Success is status 200. Errors are a JSON object:
 | 409 | `wake_failed` | The wake file cannot be created (for example, something else is in its place). |
 | 409 | `no_gateway` | `redeem-code` with `via` `gateway`: this version has no gateway setting. |
 | 409 | `no_kernel` | `redeem-code` without a kernel address (`--kernel` or `I3CM_FLOTTE_KERNEL`). |
+| 409 | `stale` | `redeem-code` taken after its `notAfter`: the caller no longer waits; nothing was made or redeemed. |
+| 409 | `removed` | `redeem-code` made (`issuedAt`) before the agent was last removed; nothing was made or redeemed. |
 | 413 | `too_large` | The body is larger than 64 KiB. |
 | 501 | `not_implemented` | Method or call not available. |
 | 502 | `tmux` | tmux reported an error or timed out, or the agent's tmux server did not end, or its home could not be removed. |
@@ -93,9 +95,9 @@ Success is status 200. Errors are a JSON object:
 | GET | `/v1/panes/{pane}/capture?escapes=1&agent=…&ref=…` | — | `{"content", "paneRef", "state", "dead"}` |
 | POST | `/v1/panes/{pane}/text` | `{"agent": "alpha", "text": "y", "paneRef": "…"}` | `{"ok": true}` |
 | POST | `/v1/panes/{pane}/key` | `{"agent": "alpha", "key": "Enter", "paneRef": "…"}` | `{"ok": true}` |
-| PUT | `/v1/agents/{agent}/redeem-code` | `{"slot": 0, "account": "…", "code": "…", "via": "kernel"}` | `{"exit": 0}`, and `joined` when the enrolment tool reports it — makes the home and slot if needed and redeems the code in the agent's home (below). |
+| PUT | `/v1/agents/{agent}/redeem-code` | `{"slot": 0, "account": "…", "code": "…", "via": "kernel", "issuedAt": 1767225600000, "notAfter": 1767225610000}` | `{"exit": 0}`, and `joined` when the enrolment tool reports it — makes the home and slot if needed and redeems the code in the agent's home (below). |
 | POST | `/v1/agents/{agent}/wake` | — | `{"ok": true}` — creates the wake file in the agent's home. |
-| DELETE | `/v1/agents/{agent}` | — | `{"ok": true}` — ends the agent's tmux server, deletes the home, frees the slot. Also removes a home left without a slot. If a step fails: 502, and the slot stays taken. |
+| DELETE | `/v1/agents/{agent}` | — | `{"ok": true}` — ends the agent's tmux server, deletes the home, frees the slot. Also removes a home left without a slot. If a step fails: 502, and the slot stays taken. Runs under the agent's lock, so never beside a redemption, and notes the time of the removal (also on 404), which later refuses a redemption made before it. |
 
 ### Starting a session
 
@@ -185,21 +187,32 @@ The fleet drone does not call `wake` in this version.
 ### Redeeming a code
 
 `PUT /v1/agents/{agent}/redeem-code` with exactly `slot`, `account` (an id),
-`code` (1 to 512 printable ASCII characters, no spaces) and `via` (`kernel` or
-`gateway`) redeems a code for the agent:
+`code` (1 to 512 printable ASCII characters, no spaces), `via` (`kernel` or
+`gateway`), `issuedAt` and `notAfter` redeems a code for the agent. `issuedAt`
+is when the caller made the request and `notAfter` until when it may start,
+both integers in milliseconds since the epoch, `notAfter` after `issuedAt` and
+at most 60 s later. Caller and pane host share the clock (they run on one
+machine, the socket is local).
 
 1. It checks every field (400 `invalid`). `via` `gateway` is refused with 409
    `no_gateway`: this version has no gateway setting, so an account that
    redeems at a gateway cannot be enrolled this way yet, and the code is not
    used. Without a kernel address the answer is 409 `no_kernel`.
-2. Under the agent's lock it makes the agent's home and slot as a start does
+2. Under the agent's lock, before anything is made, it refuses a request
+   whose `notAfter` has passed (409 `stale`: the caller has stopped waiting,
+   for example because the pane host was held) and one whose `issuedAt` is not
+   after the agent's last removal (409 `removed`). `DELETE /v1/agents/{agent}`
+   takes the same lock and notes the time first, so a redemption either ends
+   before the removal, which removes its token with the home, or is refused
+   after it.
+3. Under the same lock it makes the agent's home and slot as a start does
    (or checks them: `leftover`, `limit`, `slot_taken`, `slot_mismatch`), so the
    agent need not have started before.
-3. It runs `i3cm-flotte-enroll --agent <agent> --account <account>` against
+4. It runs `i3cm-flotte-enroll --agent <agent> --account <account>` against
    the configured kernel, as the agent (in this stage the pane host's uid), in
    the agent's home with the agent's environment. The code goes only to the
    tool's standard input, never into its arguments, environment or a file.
-4. It answers the tool's exit code (`exit`, 0 to 255; the codes are listed in
+5. It answers the tool's exit code (`exit`, 0 to 255; the codes are listed in
    [operator/panehost.md](../operator/panehost.md#agent-tokens-and-the-registration-of-a-pane)),
    or `124` when the tool did not end within 30 s and was killed. A line
    `joined=true` or `joined=false` on the tool's standard output becomes

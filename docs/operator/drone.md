@@ -105,8 +105,11 @@ drone's key, and the module leaves a job `enroll`. The drone:
 - in the worker, opens the code with its private key and the agent's id, and calls the pane
   host's `redeem-code` with the agent's slot, the account's id, the code and `via` from the
   claimed job (`kernel`, or `gateway` for an account of the messaging module, which the pane host
-  refuses in this version); the call may take 40 s, as the pane host gives its enrolment tool
-  30 s;
+  refuses in this version), the time the request was made and the end of its start window
+  (10 s later); the call may take 45 s, as the pane host gives its enrolment tool 30 s. The pane
+  host shares the drone's clock (they run on one machine): it refuses a request it takes after the
+  window (`stale`), or one made before the agent was last removed (`removed`), so a request left
+  over while the pane host was held is never carried out after the drone stopped waiting;
 - wipes the code after the call; it is in no log line (the log names the job, the agent and the
   enrolment tool's exit code);
 - reports the outcome:
@@ -117,8 +120,21 @@ drone's key, and the module leaves a job `enroll`. The drone:
     was sent: `redeem_timeout`. The outcome is open: the code may have been redeemed and the
     token lost, so the module drops the code and the sponsor issues a new one if needed;
   - a code it cannot open: `stale_key`;
-  - the request did not reach the pane host, or it answered 5xx: `host_down`;
-  - a refusal of the pane host (4xx): `rejected`.
+  - the request did not reach the pane host, it answered 5xx, or it took the request too late
+    (`stale`; the code was not used): `host_down`;
+  - any other refusal of the pane host (4xx): `rejected`.
+
+### Wiping a removed agent
+
+For a job `wipe` (from `removeAgent`) the drone has the pane host remove the agent's tmux server,
+home and slot; an agent the pane host does not know counts as wiped. When the pane host cannot do
+it now (not reachable, held, failing with 5xx, or the drone waits 15 s after a failure of the pane
+host), the job stays claimed and the drone tries again every few seconds, for up to 9 minutes
+after the claim, within the time the module still takes a late report; then it reports
+`host_down`. A wipe is repeated safely: the pane host removes an agent under the same lock as a
+redemption, so a token a redemption wrote just before is removed with the home, and a redemption
+made earlier is refused afterwards. The drone keeps such wipes only in memory: after a restart the
+job ages in the kernel (`unknown`).
 
 On SIGTERM a running redemption is abandoned: the drone does not wait, the job stays claimed and
 ages in the kernel, and the pane host's enrolment tool still runs to its end (at most 30 s).

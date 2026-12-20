@@ -193,6 +193,11 @@ for the fleet's drone; the drone opens it and calls the pane host's `redeem-code
   module drops the code and shows the enrolment as `outcome_unknown`; the sponsor issues a new code.
 - `via` `gateway` (accounts of the messaging module) is refused in this version (`no_gateway`)
   before the tool runs; the code is not used.
+- The drone's request names when it was made and gives a start window of 10 s. A request the pane
+  host takes later (`stale`, for example after it was stopped with SIGSTOP and continued), or one
+  made before the agent was last removed (`removed`), is refused before anything is made; the code
+  is not used. Removing an agent waits for a redemption of the same agent that is running and
+  then removes its token with the home.
 - The drone takes at most one such job per 15 s for a fleet; more wait their turn.
 - The pane host logs one line per call with the exit code (`redeem-code <agent>: exit <n>`),
   never the code or the token.
