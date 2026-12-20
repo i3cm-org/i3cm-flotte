@@ -95,7 +95,9 @@ export class Job {
   enter?: boolean;
   error?: Enum<"pane_changed" | "host_down" | "rejected" | "not_running" | "drone_timeout" | "stale_key" | "code_expired">;
   session!: Ref<Session, "jobs">;
-  requestedBy!: Ref<Account, "flotteRequested">;
+  /** Whoever asked for the job. Optional: the reference ends when that account is deleted, and
+   * a job never stops the deletion of a person or an account. */
+  requestedBy?: Ref<Account, "flotteRequested">;
 }
 
 /** Marker types: no object of them ever exists. `create` on one in a profile means "may call

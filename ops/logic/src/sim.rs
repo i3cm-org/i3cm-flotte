@@ -12,6 +12,14 @@
 //! carrier deletes such an account with `{"op": "delete"}` in the module's rooms (switched-off
 //! accounts count against the sponsor's limit, deleted ones do not).
 //!
+//! An assignment names its profile in its required attribute `profile`; its one reference is
+//! `holder` (a link to a profile object is refused as an unknown reference). Whoever creates or
+//! ends an assignment must hold every right of its profile at that room (`grant.beyond_own`); the
+//! carrier's own rights are those of its profile `flotte:system`, in the module's rooms. At the
+//! end of every order the required references must hold (`integrity.violated`), deletions of
+//! accounts by a tenant administrator included. A module's error reaches the caller with the
+//! status the module set only if it is 400, 404, 409 or 422; any other becomes 400.
+//!
 //! It knows only what the module uses, and decides rights the way the kernel's rules describe
 //! them: a right of a profile assigned at room R covers what lies in R or below; `write`
 //! includes `read`. What is not modelled (groups, blocks, `profileRooms`, parts) is not used by
@@ -63,6 +71,41 @@ pub fn profile_rights(name: &str) -> Vec<(&'static [&'static str], &'static [&'s
                 ],
             ),
             (C, &["flotte:DroneRight"]),
+        ],
+        // the module's own account, in the module's rooms (the reads of accounts and rooms act
+        // at the root)
+        "flotte:system" => vec![
+            (
+                &["read", "write", "create", "delete"],
+                &[
+                    "flotte:Fleet",
+                    "flotte:Agent",
+                    "flotte:Session",
+                    "flotte:Screen",
+                    "flotte:Job",
+                ],
+            ),
+            (&["read", "create", "delete"], &["base:Room"]),
+            (&["read", "grant", "delete"], &["base:Assignment"]),
+            (&["delete"], &["base:AgentAccount"]),
+            (
+                C,
+                &[
+                    "flotte:StartRight",
+                    "flotte:ShareRight",
+                    "flotte:DroneRight",
+                ],
+            ),
+            (
+                R,
+                &[
+                    "base:Account",
+                    "base:PersonAccount",
+                    "base:AgentAccount",
+                    "base:DroneAccount",
+                    "base:Room",
+                ],
+            ),
         ],
         // not of the module: what a tenant administrator may do with the module's objects
         "test:tenantAdmin" => vec![
@@ -124,6 +167,15 @@ pub const FILTERS: &[(&str, &str, &str)] = &[
         "flotte:Session",
         "state in ('trust_prompt', 'auth_prompt')",
     ),
+];
+
+/// The required references of the module's types (`!` in `i3cm/types/flotte.ts`), as (type,
+/// end): at the end of an order each object of the type has one. A test reads them from the file.
+pub const REQUIRED: &[(&str, &str)] = &[
+    ("flotte:Agent", "fleet"),
+    ("flotte:Session", "agent"),
+    ("flotte:Screen", "session"),
+    ("flotte:Job", "session"),
 ];
 
 /// Characters an input through the pane route may have at most.
@@ -235,6 +287,23 @@ pub fn err(id: &str, status: u16) -> String {
     json!({ "error_id": id, "description": id, "status": status }).to_string()
 }
 
+/// The status a module's own error (`flotte.*`) reaches the caller with: the kernel keeps 400,
+/// 404, 409 and 422 and answers any other as 400. Kernel errors keep theirs.
+pub fn module_status(e: &str) -> String {
+    let Ok(mut v) = serde_json::from_str::<Value>(e) else {
+        return e.to_string();
+    };
+    let own = v
+        .get("error_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id.starts_with("flotte."));
+    let status = v.get("status").and_then(Value::as_u64).unwrap_or(400);
+    if own && ![400, 404, 409, 422].contains(&status) {
+        v["status"] = json!(400);
+    }
+    v.to_string()
+}
+
 /// The opposite end of a reference, seen from its target.
 fn reverse(reference: &str) -> &'static str {
     match reference {
@@ -247,10 +316,26 @@ fn reverse(reference: &str) -> &'static str {
         "flotte:Screen.session" => "screen",
         "flotte:Job.session" => "jobs",
         "flotte:Job.requestedBy" => "flotteRequested",
-        "base:Assignment.profile" => "assignments",
         "base:Assignment.holder" => "assignments",
         other => panic!("unknown reference {other}"),
     }
+}
+
+/// Whether the catalog defines a reference (an assignment has none to a profile).
+fn known(reference: &str) -> bool {
+    matches!(
+        reference,
+        "flotte:Agent.fleet"
+            | "flotte:Fleet.drone"
+            | "flotte:Agent.account"
+            | "flotte:Session.agent"
+            | "flotte:Session.account"
+            | "flotte:Session.startedBy"
+            | "flotte:Screen.session"
+            | "flotte:Job.session"
+            | "flotte:Job.requestedBy"
+            | "base:Assignment.holder"
+    )
 }
 
 fn forward(reference: &str) -> &str {
@@ -302,9 +387,6 @@ impl World {
             json!({ "login": "flotte:system" }),
             &[&root],
         );
-        for p in PROFILES {
-            w.add("base:Profile", json!({ "name": p }), &[&root]);
-        }
         w
     }
 
@@ -375,14 +457,6 @@ impl World {
             && self.attr(account, "origin") == json!(crate::ORIGIN)
     }
 
-    pub fn profile(&self, name: &str) -> String {
-        self.objs
-            .iter()
-            .find(|(_, o)| o.types[0] == "base:Profile" && o.attrs["name"] == name)
-            .map(|(id, _)| id.clone())
-            .unwrap_or_else(|| panic!("no profile {name}"))
-    }
-
     pub fn is(&self, id: &str, t: &str) -> bool {
         self.objs
             .get(id)
@@ -425,10 +499,8 @@ impl World {
             {
                 continue;
             }
-            let Some(p) = self.targets(&a, "profile").first().cloned() else {
-                continue;
-            };
-            let name = self.objs[&p].attrs["name"]
+            let name = self
+                .attr(&a, "profile")
                 .as_str()
                 .unwrap_or_default()
                 .to_string();
@@ -646,6 +718,18 @@ impl World {
                             return Err(err("integrity.not_unique", 409));
                         }
                     }
+                    if t == "base:Assignment" {
+                        let Some(profile) = attrs.get("profile").and_then(Value::as_str) else {
+                            return Err(error(
+                                "value.required",
+                                400,
+                                "an assignment names its profile",
+                                "",
+                                json!({ "attribute": "profile" }),
+                            ));
+                        };
+                        self.check_grant(account, profile, &room)?;
+                    }
                     let mut a = attrs.as_object().cloned().unwrap_or_default();
                     a.retain(|_, v| !v.is_null());
                     let id = self.add(&t, Value::Object(a), &[&room]);
@@ -695,6 +779,15 @@ impl World {
                         return Err(err("object.not_found", 404));
                     }
                     let reference = s("reference");
+                    if !known(&reference) {
+                        return Err(error(
+                            "reference.unknown",
+                            400,
+                            "unknown reference",
+                            "",
+                            json!({ "reference": reference }),
+                        ));
+                    }
                     // the kernel refuses a profile to an account another module made
                     if reference == "base:Assignment.holder"
                         && self
@@ -728,6 +821,15 @@ impl World {
                     if self.is(&id, "base:AgentAccount") {
                         self.delete_account_checked(account, &id)?;
                         continue;
+                    }
+                    if self.is(&id, "base:Assignment") {
+                        let profile = self
+                            .attr(&id, "profile")
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string();
+                        let room = self.objs[&id].rooms.first().cloned().unwrap_or_default();
+                        self.check_grant(account, &profile, &room)?;
                     }
                     self.touch(&id);
                     self.objs.remove(&id);
@@ -783,6 +885,75 @@ impl World {
             .get(id)
             .and_then(|o| o.attrs.get(a).cloned())
             .unwrap_or(Value::Null)
+    }
+
+    /// Whether the module's carrier holds `art` on `t` at `room`: the rights of its profile
+    /// `flotte:system`, which act in the module's rooms.
+    fn carrier_may(&self, art: &str, t: &str, room: &str) -> bool {
+        self.in_module_tree(room)
+            && profile_rights("flotte:system").iter().any(|(arts, types)| {
+                (arts.contains(&art) || (art == "read" && arts.contains(&"write")))
+                    && types.contains(&t)
+            })
+    }
+
+    /// The limit of granting when `account` creates or ends an assignment of `profile` at `room`:
+    /// it holds every right of the profile there itself (`grant.beyond_own`). Only the carrier
+    /// writes assignments in the simulation's orders.
+    fn check_grant(&self, account: &str, profile: &str, room: &str) -> Result<(), String> {
+        if !PROFILES.contains(&profile) {
+            return Err(error(
+                "profile.unknown",
+                400,
+                "unknown profile",
+                "",
+                json!({ "profile": profile }),
+            ));
+        }
+        for (arts, types) in profile_rights(profile) {
+            for art in arts {
+                for t in types {
+                    let held = if account == self.carrier {
+                        self.carrier_may(art, t, room)
+                    } else {
+                        self.right(account, art, t, &[room.to_string()])
+                    };
+                    if !held {
+                        return Err(error(
+                            "grant.beyond_own",
+                            404,
+                            "the profile holds a right the actor does not hold there",
+                            "only rights one holds oneself can be handed on",
+                            json!({ "profile": profile, "art": art, "type": t, "room": room }),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The end state of an order: every required reference holds (`integrity.violated`).
+    pub fn end_state(&self) -> Result<(), String> {
+        let mut violations = Vec::new();
+        for (id, o) in &self.objs {
+            for (t, end) in REQUIRED {
+                if o.types[0] == *t && self.targets(id, end).is_empty() {
+                    violations.push(json!({ "error_id": "cardinality.violated", "object": id, "end": end, "reference": format!("{t}.{end}"), "count": 0, "min": 1 }));
+                }
+            }
+        }
+        if violations.is_empty() {
+            Ok(())
+        } else {
+            Err(error(
+                "integrity.violated",
+                409,
+                "the end state violates integrity rules",
+                "",
+                json!({ "violations": violations }),
+            ))
+        }
     }
 
     /// The module's `before` hook for one order operation of an account other than the carrier,
@@ -1151,7 +1322,7 @@ fn query(w: &World, me: &str, t: &str, filter: &Value) -> Result<Value, String> 
         let items: Vec<Value> = w
             .objs
             .iter()
-            .filter(|(id, o)| sub(o) && (w.reads(me, id) || o.types[0] == "base:Profile"))
+            .filter(|(id, o)| sub(o) && w.reads(me, id))
             .filter(|(_, o)| eq.iter().all(|(k, v)| o.attrs.get(k) == Some(v)))
             .map(|(id, o)| w.view(me, id).unwrap_or_else(|| json!({ "id": id, "parts": [{ "type": o.types[0], "attributes": o.attrs }] })))
             .collect();
@@ -1320,13 +1491,8 @@ impl Kernel {
             "flotte" => w.flotte.clone(),
             r => r.to_string(),
         };
-        let p = w.profile(profile);
-        let a = w.add(
-            "base:Assignment",
-            json!({ "profileRooms": false }),
-            &[&room],
-        );
-        w.link("base:Assignment.profile", &a, &p);
+        assert!(PROFILES.contains(&profile), "no profile {profile}");
+        let a = w.add("base:Assignment", json!({ "profile": profile }), &[&room]);
         w.link("base:Assignment.holder", &a, holder);
         a
     }
@@ -1346,11 +1512,18 @@ impl Kernel {
     }
 
     /// A tenant administrator deletes an account (`DELETE /v1/objects/{id}`), outside the module:
-    /// its assignments and the references to it end without the module's hook.
-    pub fn delete_as_admin(&self, account: &str) {
+    /// its assignments and the references to it end without the module's hook. A required
+    /// reference to it would stop the deletion (`integrity.violated`), and nothing changes.
+    pub fn delete_as_admin(&self, account: &str) -> Result<(), String> {
+        let saved = self.w.borrow().clone();
         let mut w = self.w.borrow_mut();
         w.delete_account(account);
+        if let Err(e) = w.end_state() {
+            *w = saved;
+            return Err(e);
+        }
         w.commit();
+        Ok(())
     }
 
     /// A tenant administrator ends an assignment, outside the module.
@@ -1395,7 +1568,9 @@ impl Kernel {
             &c,
             if def.impersonates { Some(&s) } else { None },
             params,
-        );
+        )
+        .map_err(|e| module_status(&e))
+        .and_then(|v| self.w.borrow().end_state().map(|_| v));
         match &r {
             Ok(_) => self.w.borrow_mut().commit(),
             Err(_) => *self.w.borrow_mut() = saved,
@@ -1509,6 +1684,7 @@ impl Kernel {
             }
         }
         let r = self.w.borrow_mut().apply(caller, &json!(list));
+        let r = r.and_then(|v| self.w.borrow().end_state().map(|_| v));
         match &r {
             Ok(_) => self.w.borrow_mut().commit(),
             Err(_) => *self.w.borrow_mut() = saved,

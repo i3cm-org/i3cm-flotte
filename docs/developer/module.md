@@ -33,13 +33,26 @@ one place in its code, and only after the kernel's `account-info` has confirmed 
 made it (`origin` `module:flotte`); a unit test checks that there is no other. No other profile of
 the module carries `delete`.
 
+The carrier assigns `operator` (to whoever creates a fleet), `drone`, `agent`, `paneViewer`,
+`paneWriter` and `paneOwner`. An assignment names its profile in its attribute `profile`
+(`<module>:<name>`); its one reference is `holder`. The kernel lets whoever creates or ends an
+assignment hand on only rights they hold themselves at that room (`grant.beyond_own`), so the
+profile `system` holds every right of these profiles, `create` on the markers `StartRight`,
+`ShareRight` and `DroneRight` included. No object of a marker type is ever made: `guard` refuses
+it, for the carrier too. The carrier never assigns `viewer` or `fleetAdmin`; a tenant
+administrator does.
+
+No reference of the module's types to an account or a person is required: when the kernel deletes
+an account, the references to it end with it (the module's hooks do not run for that), and no
+fleet, agent, session or job stops the deletion.
+
 | Type | Lies in | Content |
 |---|---|---|
 | `flotte:Fleet` | the fleet's room | `name` (unique), `state` (`requested`, `running`, `stopped`, `retired`), `maxAgents` (1 to 20: a person sponsors at most 20 agent accounts of one module), `profiles` (as the drone reports them), `sealKey`, `droneVersion`, `startedAt`, `droneAssignment` (the assignment of `flotte:drone` made for the bound drone), `accountsRoom` (the room `_accounts`), reference `drone` |
 | `flotte:Agent` | the fleet's room | `name` (unique in the room), `slot`, `profile`, `state` (`active`, `removing`), `accountAssignment` (the assignment of `flotte:agent` made for the agent's account), references `fleet` and `account` (the account meant for the agent) |
 | `flotte:Session` | the agent's room | `state` (`stopped`, `starting`, `running`, `trust_prompt`, `auth_prompt`, `exited`), `stateSince`, `paneRef`, `startedAt`, `mailSince`, the report counters `reportDay`, `reportCount`, `lastReportAt`, `holders` (the pane profiles assigned for this run, `<mode>:<account>:<assignment>`), `agentName` and `accountId` (copied for holders of a pane profile, who may read neither the agent nor its account), references `agent`, `account`, `startedBy` |
 | `flotte:Screen` | the agent's room | the last snapshot in the text `flotte:screen`, `at`, `paneRef`, reference `session`; earlier snapshots are versions |
-| `flotte:Job` | the agent's room | `kind` (`screen`, `start`, `stop`, `keys`, `enroll`, `wipe`), `state` (`open`, `claimed`, `done`, `failed`, `expired`, `unknown`), `requestedAt`, `claimedAt`, `closedAt`, `paneRef`, `payload` and `enter` for inputs, `error` (`pane_changed`, `host_down`, `rejected`, `not_running`, `drone_timeout`, `stale_key`, `code_expired`), references `session` and `requestedBy` |
+| `flotte:Job` | the agent's room | `kind` (`screen`, `start`, `stop`, `keys`, `enroll`, `wipe`), `state` (`open`, `claimed`, `done`, `failed`, `expired`, `unknown`), `requestedAt`, `claimedAt`, `closedAt`, `paneRef`, `payload` and `enter` for inputs, `error` (`pane_changed`, `host_down`, `rejected`, `not_running`, `drone_timeout`, `stale_key`, `code_expired`), references `session` and `requestedBy` (optional: it ends when that account is deleted) |
 | `flotte:AdminRight`, `flotte:StartRight`, `flotte:ShareRight`, `flotte:DroneRight` | — | markers: no object of them exists; `create` on one in a profile means "may call these operations here" |
 
 Every object of the module is written only by the module's own account inside an operation; a
@@ -65,17 +78,17 @@ through `call`, a hook or a schedule. Those marked *person* are also `humanOnly`
 | `retireFleet` | fleet administrator, person | `fleet` | refused while the fleet has agents (`flotte.fleet_not_empty`); ends the drone's profile |
 | `addAgent` | fleet administrator, person | `fleet`, `name`, `profile` | agent with the lowest free slot, its session and room |
 | `createAccount` | fleet administrator, person, with a token of their own | `agent` | makes the agent's account (`create-agent-account`) named `<fleet>/<agent>` in the fleet's room `_accounts`, the caller its sponsor; assigns it `flotte:agent` at the agent's room; refused if the agent has an account (`flotte.account_exists`) |
-| `issueCode` | the account's sponsor, person, with a token of their own | `agent`, `force` (optional) | a redemption code for the agent's account, 60 minutes, once (`issue-redeem-code`); first ends every token and the open code of the account (`revoke-tokens`), so **a new code ends the agent's current token at once**, not only when the code is redeemed; answers `code`, `expires` and `revoked` (the number of tokens ended). While the agent's session is not `stopped` or `exited` it refuses with `flotte.session_running` (`params.sessionState`), ends no token and makes no code, unless `force: true`: then a running agent loses its access to the kernel at once, until the new code is redeemed. Refused for a retired fleet (`flotte.fleet_retired`), an agent being removed (`flotte.agent_removed`), an agent without an account (`flotte.no_account`), an account the module did not make (`flotte.foreign_account`: a tenant administrator made it and gives its code) and a caller who is not the account's sponsor (`403 flotte.not_sponsor`, checked with `account-info` before any token ends). Every check of the module comes before a token ends; when the kernel still refuses the code (`agent.inactive`, `agent.token_required`), it aborts the whole operation and the tokens stay valid. Marked `secretResult`: the kernel never keeps the answer, and a repeat with the same `Idempotency-Key` answers `409 idempotency.secret_result`; a repeat without the key is a new call and ends the tokens again |
+| `issueCode` | the account's sponsor, person, with a token of their own | `agent`, `force` (optional) | a redemption code for the agent's account, 60 minutes, once (`issue-redeem-code`); first ends every token and the open code of the account (`revoke-tokens`), so **a new code ends the agent's current token at once**, not only when the code is redeemed; answers `code`, `expires` and `revoked` (the number of tokens ended). While the agent's session is not `stopped` or `exited` it refuses with `flotte.session_running` (`params.sessionState`), ends no token and makes no code, unless `force: true`: then a running agent loses its access to the kernel at once, until the new code is redeemed. Refused for a retired fleet (`flotte.fleet_retired`), an agent being removed (`flotte.agent_removed`), an agent without an account (`flotte.no_account`), an account the module did not make (`flotte.foreign_account`: a tenant administrator made it and gives its code) and a caller who is not the account's sponsor (`404 flotte.not_sponsor`, checked with `account-info` before any token ends). Every check of the module comes before a token ends; when the kernel still refuses the code (`agent.inactive`, `agent.token_required`), it aborts the whole operation and the tokens stay valid. Marked `secretResult`: the kernel never keeps the answer, and a repeat with the same `Idempotency-Key` answers `409 idempotency.secret_result`; a repeat without the key is a new call and ends the tokens again |
 | `linkAccount` | fleet administrator, person | `agent`, `account` | makes an active agent account the module did not make the agent's account: first assigns it `flotte:agent` at the agent's room and binds it; then an earlier account loses its assignment and its registration, and last, if the module made it, its tokens end and it is deleted. An account a person invited or another module made (the kernel refuses it the profile), a drone, a switched-off account, an account the module made, or one bound to another agent gives `flotte.bad_account`, and nothing changes. The operation is one order: if ending the earlier account's tokens or deleting it fails (the kernel refuses to delete an account that holds assignments or memberships outside the module's rooms; the module answers `409 flotte.account_not_deleted`, the kernel's error id in `params.kernelError`), the kernel aborts all of it, the new binding included: the earlier account stays active, bound and registered. A repeated call does the whole change again (it never answers `unchanged` while the earlier account is still there). It registers nothing: the agent does that with its own token |
 | `removeAgent` | fleet administrator, person | `agent` | a `wipe` job; the slot is free once the drone has wiped the home. An account the module made ends its tokens and is **deleted** (this cannot be undone; it no longer counts against its sponsor's 20). An account a tenant administrator made is only unbound and stays as it is. If the kernel refuses to delete the account (it holds assignments or memberships outside the module's rooms), the module answers `409 flotte.account_not_deleted` (the kernel's error id in `params.kernelError`) and the whole operation is aborted and the agent stays: the sponsor or a tenant administrator ends those assignments, or a tenant administrator deletes the account, then remove the agent again |
 | `startSession`, `stopSession` | operator of the fleet | `agent` | a `start` or `stop` job; the starter holds `paneOwner` at the agent's room for the run |
 | `showPane` | reader of the session; only through `GET /v1/agents/{account}/pane` | `agent`, `object` (from the kernel) | the last snapshot in `text` with its age; asks the drone for a new one when it is older than 10 s (within a daily budget, counted over the session's own jobs); without a pane profile no `text`, but `reason: "no_screen_right"` |
-| `sendKeys` | writer of the session, not the session's own agent account; only through `POST /v1/agents/{account}/pane/keys` | `agent`, `object` (from the kernel), `keys` (at most 1,024 characters, no control characters), `enter` | a `keys` job; the drone types it only within 30 s. The agent account holds `write` on its session only to register its pane: its own input is refused with `403 flotte.own_pane` |
+| `sendKeys` | writer of the session, not the session's own agent account; only through `POST /v1/agents/{account}/pane/keys` | `agent`, `object` (from the kernel), `keys` (at most 1,024 characters, no control characters), `enter` | a `keys` job; the drone types it only within 30 s. The agent account holds `write` on its session only to register its pane: its own input is refused with `422 flotte.own_pane` |
 | `sharePane`, `unsharePane` | holder of `paneOwner`, person | `agent`, `to` (a person), `mode` (`read`, `write`) | assigns or ends `paneViewer` or `paneWriter` |
 | `registerDrone` | the bound drone | `fleet`, `profiles`, `droneVersion` | the fleet runs; sessions that ran count as `exited` |
 | `claimJob`, `reportJob` | the bound drone | `job`; `outcome`, `error`, `state`, `paneRef`, `screen` | claims a job (the answer names the session and the agent's account, ids only), closes it with its outcome; for an input the drone reports the screen a second after typing |
 | `reportState` | the bound drone | `session`, `state`, `paneRef`, `mailSince` (missing: unchanged, `null`: cleared), `screen` | a session's state; at most 200 reports per session and UTC day, 30 s apart unless the change needs a person |
-| `overview` | data source | `fleet` (optional) | what the caller may see of fleets, agents and sessions, with the actions offered; per session `registered` (`true`, `false`, or `null` when the caller cannot read the account); for a fleet administrator per agent `accountInfo` of an account the module made (`active`, `tokens`, `tokenExpires`, `redeemedAt`, `attemptsAfterUse`, `lastUsed`, never a code or a token), asked with the caller's own identity: the kernel answers it only to the account's sponsor (and its guardians), so a second fleet administrator does not see it; without `fleet` also `shared`: sessions shared with the caller whose fleet it cannot see |
+| `overview` | data source | `fleet` (optional) | what the caller may see of fleets, agents and sessions, with the actions offered; per agent `account`, the id of the agent's account (from the session's copy when the caller cannot read the account); per session `registered` (`true`, `false`, or `null` when the caller cannot read the account; `false` once the account was deleted and the schedule has run); for a fleet administrator per agent `accountInfo` of an account the module made (`active`, `tokens`, `tokenExpires`, `redeemedAt`, `attemptsAfterUse`, `lastUsed`, never a code or a token), asked with the caller's own identity: the kernel answers it only to the account's sponsor (and its guardians), so a second fleet administrator does not see it. The sponsor does not read the account itself (it lies in `_accounts`, which only the account, the carrier and a tenant administrator read), so the module takes its id from the session; without `fleet` also `shared`: sessions shared with the caller whose fleet it cannot see |
 | `jobs` | data source | `session`, `limit` | the last jobs of a session with their outcome |
 
 The kernel routes `GET /v1/agents/{account}/pane` and `POST /v1/agents/{account}/pane/keys`
@@ -108,7 +121,7 @@ Errors of the pane routes (the kernel's):
 | `operation.pane_only` | 409 | `showPane` or `sendKeys` called past the pane routes | a build error |
 | `module.upgrade_pending` | 409 | the module does not take part in the tenant yet (a failed sync or upgrade) | the module is not ready yet |
 | `module.no_runtime` | 404 | the server runs without module code | the pane cannot be reached on this server |
-| `flotte.own_pane` | 403 | the session's own agent account types into its pane (the module's) | an agent does not type into its own pane |
+| `flotte.own_pane` | 422 | the session's own agent account types into its pane (the module's) | an agent does not type into its own pane |
 
 For input the kernel checks, in this order: a token of the caller's own, module code on the server, the length, the pane
 object (`pane.no_provider`, `pane.ambiguous`), `write`, and only then the `Idempotency-Key`.
@@ -130,7 +143,8 @@ vectors are in `tests/vectors/screen.json`.
 A schedule runs every minute: open inputs older than 30 s expire; other jobs still open after 5
 minutes fail with `drone_timeout`; claimed jobs become `unknown` after 2 minutes (a report is still
 taken up to 10 minutes after the claim); a start that never came is reset; closed jobs are deleted
-after a day (inputs after 7 days).
+after a day (inputs after 7 days); an active agent whose account was deleted outside the module
+loses the copy of the account's id on its session and the id of its assignment.
 
 ## Pages
 
@@ -157,10 +171,10 @@ Errors carry `error_id`, `description`, `hint`, `params`. The module's own:
 | `flotte.bad_name`, `flotte.bad_parameters`, `flotte.bad_text` | 400 | a parameter does not fit |
 | `flotte.bad_report` | 400 | a report does not fit the job, the session or the snapshot grammar (`params.reason`) |
 | `flotte.managed` | 422 | a direct write to the module's objects |
-| `flotte.own_pane` | 403 | the session's own agent account types into its pane |
+| `flotte.own_pane` | 422 | the session's own agent account types into its pane |
 | `flotte.bad_account`, `flotte.bad_drone`, `flotte.human_required`, `flotte.unknown_profile` | 422 | the account or profile named does not fit |
 | `flotte.name_taken`, `flotte.no_slot`, `flotte.fleet_not_empty` | 409 | name used, no free slot, agents left |
-| `flotte.not_sponsor` | 403 | `issueCode` by someone other than the account's sponsor; no token ends |
+| `flotte.not_sponsor` | 404 | `issueCode` by someone other than the account's sponsor; no token ends |
 | `flotte.account_exists`, `flotte.no_account` | 409 | the agent has an account already, or none yet |
 | `flotte.foreign_account` | 409 | `issueCode` for an account the module did not make; a tenant administrator gives its code |
 | `flotte.account_not_deleted` | 409 | `removeAgent` or `linkAccount`: the kernel refused to delete the account the module made (`params.kernelError`); nothing is changed |
@@ -170,6 +184,10 @@ Errors carry `error_id`, `description`, `hint`, `params`. The module's own:
 | `flotte.report_budget` | 409 | too many reports; `params.retryAfter` in seconds |
 
 What the caller may not see is answered like a missing object: `404 rights.denied`.
+
+The kernel passes on only the statuses 400, 404, 409 and 422 from module code; any other arrives
+as 400. The module therefore uses no other status for its own errors. The kernel's own errors
+that pass through the module keep theirs (`403 agent.token_required`, for example).
 
 ## Code layout
 

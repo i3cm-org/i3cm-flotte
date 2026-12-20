@@ -70,7 +70,10 @@ export const profiles: (ProfileDef & { assign?: Assign })[] = [
     { sign: "+", art: ["read", "write"], types: ["flotte:Session"], room: "flotte" },
   ] },
   /** The module's own account: builds rooms, writes the module's objects, assigns and ends the
-   * pane and drone profiles inside the operations, which check who asks. It deletes the agent
+   * pane and drone profiles inside the operations, which check who asks. The kernel lets it hand
+   * on only rights it holds itself, so it holds every right of the profiles it assigns
+   * (`operator`, `paneViewer`, `paneWriter`, `paneOwner`, `drone`, `agent`), the markers
+   * included; no object of a marker type is ever made (`guard`). It deletes the agent
    * accounts the module made (removeAgent, linkAccount), after asking the kernel with
    * `account-info` that an account is one of them: the right reaches every agent account below
    * the room `flotte`. */
@@ -79,7 +82,8 @@ export const profiles: (ProfileDef & { assign?: Assign })[] = [
     { sign: "+", art: ["read", "create", "delete"], types: ["base:Room"], room: "flotte" },
     { sign: "+", art: ["read", "grant", "delete"], types: ["base:Assignment"], room: "flotte" },
     { sign: "+", art: ["delete"], types: ["base:AgentAccount"], room: "flotte" },
-    { sign: "+", art: ["read"], types: ["base:Account", "base:PersonAccount", "base:AgentAccount", "base:DroneAccount", "base:Profile", "base:Room"], room: "root" },
+    { sign: "+", art: ["create"], types: ["flotte:StartRight", "flotte:ShareRight", "flotte:DroneRight"], room: "flotte" },
+    { sign: "+", art: ["read"], types: ["base:Account", "base:PersonAccount", "base:AgentAccount", "base:DroneAccount", "base:Room"], room: "root" },
   ] },
 ];
 

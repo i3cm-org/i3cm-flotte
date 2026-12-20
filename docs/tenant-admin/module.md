@@ -114,7 +114,9 @@ own rights.
   The page "Manage fleets" shows these lines per agent. `i3cm op` prints the answer as JSON on
   standard output only; on an error it exits with 2 and prints the kernel's error id.
 - **What the page shows per agent** (to a fleet administrator who is the account's sponsor; the
-  kernel answers the account's state only to its sponsor): whether the account is switched off,
+  kernel answers the account's state only to its sponsor). The account itself, in the room
+  `_accounts`, is read only by the account, the module and a tenant administrator, not by its
+  sponsor; the sponsor sees its state through the module: whether the account is switched off,
   when the token ends (with a warning 14 days ahead), when the code was redeemed, how often a used
   code was tried again (more than 0 means the code reached someone else: stop the agent, issue a
   new code, enroll again), and whether the agent has registered its pane.
@@ -148,6 +150,8 @@ own rights.
   of the caller (`rights.denied`) or any other refusal is shown as it is.
 - **An account deleted outside the module** (by a tenant administrator) leaves the agent without
   an account: `issueCode` answers `flotte.no_account`, the pane is not found, and
-  `createAccount` makes a new one. Accounts that an earlier build of the module switched off
+  `createAccount` makes a new one. Within a minute the module forgets the account's id, and the
+  page shows the agent without an account. Jobs an account or a person asked for never stop
+  their deletion: the reference to whoever asked ends with them (the audit keeps who it was). Accounts that an earlier build of the module switched off
   instead of deleting still count against their sponsor's 20; a tenant administrator deletes
   them.

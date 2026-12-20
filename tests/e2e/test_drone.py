@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import signal
 import socket
 import stat
 import subprocess
@@ -335,6 +336,12 @@ class DroneTests(World):
         self.ok(self.admin, "removeAgent", {"agent": r["agent"]})
         self.assertTrue(wait_for(lambda: not os.path.exists(home)), self.output(self.procs[-1]))
 
+    def test_sigterm_ends_the_drone_at_once(self):
+        """A container stop sends SIGTERM to the drone as PID 1: it ends with 0, without SIGKILL."""
+        p = self.running_drone()
+        p.send_signal(signal.SIGTERM)
+        self.assertEqual(p.wait(5), 0, self.output(p))
+
     def test_without_an_accepted_token_the_drone_ends_with_4(self):
         bad = os.path.join(self.tmp, "bad-token")
         fd = os.open(bad, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -473,7 +480,7 @@ class RegistrationTests(World):
             self.assertTrue(wait_for(lambda: "canary-input" in (self.pane(acct)[1].get("text") or "")))
             # the agent itself, with its own token, does not type into its own pane
             status, v = self.http.call("POST", f"/v1/agents/{acct}/pane/keys", {"keys": "x"}, token=token)
-            self.assertEqual((status, v["error_id"]), (403, "flotte.own_pane"), v)
+            self.assertEqual((status, v["error_id"]), (422, "flotte.own_pane"), v)
             self.ok(self.op, "stopSession", {"agent": r["agent"]})
             self.wait_state(self.op, r["session"], "stopped")
         finally:
@@ -541,7 +548,7 @@ class RegistrationTests(World):
         return len([l for l in v["audit"] if l.get("action") == "agent.revoke_tokens"])
 
     def test_a_new_code_ends_the_earlier_token_for_the_sponsor_only(self):
-        """issueCode over HTTP: someone who sees the agent but is not the sponsor gets 403 and ends
+        """issueCode over HTTP: someone who sees the agent but is not the sponsor gets 404 and ends
         nothing; the sponsor's new code ends the earlier token (401 afterwards) and says so in
         `revoked`; an account the module did not make gets its own error."""
         self.running_drone()
@@ -554,7 +561,7 @@ class RegistrationTests(World):
         self.ctl("assign", {"profile": "flotte:fleetAdmin", "holder": self.friend["id"], "room": "flotte"})
         for force in (False, True):
             status, v = self.call(self.friend, "issueCode", {"agent": r["agent"], "force": force})
-            self.assertEqual((status, v["error_id"]), (403, "flotte.not_sponsor"), v)
+            self.assertEqual((status, v["error_id"]), (404, "flotte.not_sponsor"), v)
             self.assertNotIn("code", v)
         self.assertTrue(self.valid(first), "the token stays valid")
         self.assertEqual(self.revocations(), before, "no revocation")

@@ -193,7 +193,7 @@ impl T {
 // Declarations
 
 /// The rights of the profiles the simulated kernel uses are exactly those `i3cm/module.ts`
-/// declares (the module's own account aside), read from the file, not copied.
+/// declares (the module's own account `system` included), read from the file, not copied.
 #[test]
 fn simulated_profiles_match_module_ts() {
     use std::collections::BTreeSet;
@@ -229,7 +229,7 @@ fn simulated_profiles_match_module_ts() {
         }
     }
     let mut checked = 0;
-    for (name, rights) in declared.iter().filter(|(n, _)| n != "flotte:system") {
+    for (name, rights) in &declared {
         let sim: BTreeSet<(String, String)> = crate::sim::profile_rights(name)
             .into_iter()
             .flat_map(|(arts, types)| {
@@ -240,7 +240,7 @@ fn simulated_profiles_match_module_ts() {
         assert_eq!(&sim, rights, "{name}");
         checked += 1;
     }
-    assert_eq!(checked, 8);
+    assert_eq!(checked, 9);
 }
 
 /// The operations as `i3cm/module.ts` declares them match the table the code dispatches on, and
@@ -2753,7 +2753,8 @@ fn a_reader_who_is_not_the_sponsor_ends_no_token() {
         assert_eq!(error_id(&e), "flotte.not_sponsor");
         assert_eq!(
             serde_json::from_str::<Value>(&e).unwrap()["status"],
-            json!(403)
+            json!(404),
+            "a status the kernel passes on"
         );
         assert_eq!(
             t.k.token_account(&token_a),
@@ -2995,7 +2996,7 @@ fn an_account_deleted_outside_the_module() {
     let t = T::new();
     let (agent, session, acc, token) = made_agent(&t);
     let v = t.version(&agent);
-    t.k.delete_as_admin(&acc);
+    t.k.delete_as_admin(&acc).unwrap();
     assert_eq!(t.k.token_account(&token), None);
     {
         let w = t.k.w.borrow();
@@ -3027,6 +3028,18 @@ fn an_account_deleted_outside_the_module() {
         .cloned()
         .unwrap();
     assert!(entry["accountInfo"].is_null(), "{entry}");
+    // the schedule forgets the old id: the overview no longer shows the account as the agent's
+    let r = ok(t.k.schedule());
+    assert_eq!(r["accountsGone"], json!(1));
+    {
+        let w = t.k.w.borrow();
+        assert!(w.attr(&session, "accountId").is_null(), "the copy goes");
+        assert!(w.attr(&agent, "accountAssignment").is_null());
+    }
+    assert_eq!(ok(t.k.schedule())["accountsGone"], json!(0), "once");
+    let entry = overview_entry(&t, &t.admin, &agent);
+    assert!(entry["account"].is_null(), "{entry}");
+    assert_eq!(entry["registered"], json!(false), "{entry}");
     let fresh = s(
         &ok(t.k.call(
             &t.admin,
@@ -3046,7 +3059,7 @@ fn an_account_deleted_outside_the_module() {
         assert!(w.objs.contains_key(asg.as_str().unwrap()));
     }
     // and once more without an account at all
-    t.k.delete_as_admin(&fresh);
+    t.k.delete_as_admin(&fresh).unwrap();
     ok(t.k.call(
         &t.admin,
         "removeAgent",
@@ -3312,4 +3325,229 @@ fn one_place_deletes_an_account() {
         info < revoke && revoke < delete,
         "account-info, revoke-tokens, delete"
     );
+}
+
+/// The agent's entry in the overview as `who` sees it.
+fn overview_entry(t: &T, who: &str, agent: &str) -> Value {
+    let view = ok(t.k.call(who, "overview", json!({}), Via::Request));
+    view["fleets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|f| f["agents"].as_array().cloned().unwrap_or_default())
+        .find(|a| a["id"] == json!(agent))
+        .unwrap_or_else(|| panic!("no entry for {agent} in {view}"))
+}
+
+/// The required references the simulated kernel checks at the end of an order are exactly the
+/// `!` references of `i3cm/types/flotte.ts`, read from the file; no reference to an account or a
+/// person is among them, so no job, session or agent stops deleting one.
+#[test]
+fn required_references_match_flotte_ts() {
+    let ts = include_str!("../../../i3cm/types/flotte.ts");
+    let mut class = String::new();
+    let mut found = Vec::new();
+    for line in ts.lines() {
+        if let Some(rest) = line.trim_start().strip_prefix("export class ") {
+            class = format!("flotte:{}", rest.split([' ', '{']).next().unwrap());
+        }
+        let l = line.trim();
+        if let Some((name, ty)) = l.split_once("!: Ref<") {
+            found.push((class.clone(), name.to_string()));
+            let target = ty.split([',', '>']).next().unwrap().trim();
+            assert!(
+                !target.contains("Account"),
+                "{class}.{name}: a required reference to an account would stop its deletion"
+            );
+        }
+    }
+    let want: Vec<(String, String)> = crate::sim::REQUIRED
+        .iter()
+        .map(|(t, e)| (t.to_string(), e.to_string()))
+        .collect();
+    assert_eq!(found, want);
+}
+
+/// An assignment names its profile in its attribute `profile`; the kernel defines no reference
+/// from an assignment to a profile, and an assignment without a profile is refused.
+#[test]
+fn assignments_name_their_profile() {
+    let t = T::new();
+    let sys = carrier(&t.k);
+    {
+        let w = t.k.w.borrow();
+        let (asg, profile, room) = w
+            .assignments(&t.admin)
+            .into_iter()
+            .find(|(_, p, _)| p == "flotte:operator")
+            .expect("createFleet assigns operator to its caller");
+        assert_eq!(room, t.fleet_room);
+        assert_eq!(w.attr(&asg, "profile"), json!(profile));
+        assert_eq!(w.targets(&asg, "holder"), vec![t.admin.clone()]);
+    }
+    let room = t.agent_room();
+    assert_eq!(
+        eid(sys.order(&json!([
+            { "op": "create", "ref": "a", "room": room, "types": { "base:Assignment": {} } },
+            { "op": "link", "reference": "base:Assignment.holder", "from": "a", "to": t.op },
+        ]))),
+        "value.required"
+    );
+    t.k.w.borrow_mut().commit();
+    assert_eq!(
+        eid(sys.order(&json!([
+            { "op": "create", "ref": "b", "room": room, "types": { "base:Assignment": { "profile": "flotte:paneViewer" } } },
+            { "op": "link", "reference": "base:Assignment.profile", "from": "b", "to": t.op },
+        ]))),
+        "reference.unknown"
+    );
+    t.k.w.borrow_mut().commit();
+}
+
+/// The carrier hands on only rights it holds itself (`grant.beyond_own`): every profile the
+/// module assigns is within its profile `system`, the markers included; `fleetAdmin` (with the
+/// marker `AdminRight`, which the carrier does not hold) is not, and the module never assigns it.
+#[test]
+fn the_carrier_hands_on_only_what_it_holds() {
+    let t = T::new();
+    let room = t.agent_room();
+    for profile in [
+        "flotte:operator",
+        "flotte:paneViewer",
+        "flotte:paneWriter",
+        "flotte:paneOwner",
+        "flotte:drone",
+        "flotte:agent",
+    ] {
+        let k = Kernel::new();
+        let sys = carrier(&k);
+        let flotte = k.w.borrow().flotte.clone();
+        let holder = k.person("p");
+        ok(sys.order(&json!([
+            { "op": "create", "ref": "a", "room": flotte, "types": { "base:Assignment": { "profile": profile } } },
+            { "op": "link", "reference": "base:Assignment.holder", "from": "a", "to": holder },
+        ])));
+    }
+    let sys = carrier(&t.k);
+    let e = sys
+        .order(&json!([
+            { "op": "create", "ref": "a", "room": room, "types": { "base:Assignment": { "profile": "flotte:fleetAdmin" } } },
+            { "op": "link", "reference": "base:Assignment.holder", "from": "a", "to": t.op },
+        ]))
+        .expect_err("beyond the carrier's own rights");
+    assert_eq!(error_id(&e), "grant.beyond_own");
+    let v: Value = serde_json::from_str(&e).unwrap();
+    assert_eq!(v["params"]["type"], json!("flotte:AdminRight"));
+    t.k.w.borrow_mut().commit();
+}
+
+/// The kernel passes on only 400, 404, 409 and 422 from module code: the module's refusals of an
+/// agent typing into its own pane and of a code for someone who is not the sponsor use statuses
+/// that arrive as set; any other status of the module's own errors arrives as 400.
+#[test]
+fn module_errors_keep_their_status() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let e = t.keys(&t.account, "ls").expect_err("own pane");
+    let v: Value = serde_json::from_str(&e).unwrap();
+    assert_eq!(
+        (v["error_id"].clone(), v["status"].clone()),
+        (json!("flotte.own_pane"), json!(422))
+    );
+    let (agent, _, _, _) = made_agent(&t);
+    let admin2 = t.k.person("admin-2");
+    t.k.assign("flotte:fleetAdmin", &admin2, "flotte");
+    let e =
+        t.k.call(
+            &admin2,
+            "issueCode",
+            json!({ "agent": agent }),
+            Via::Request,
+        )
+        .expect_err("not the sponsor");
+    let v: Value = serde_json::from_str(&e).unwrap();
+    assert_eq!(
+        (v["error_id"].clone(), v["status"].clone()),
+        (json!("flotte.not_sponsor"), json!(404))
+    );
+    let forbidden = crate::error("flotte.x", 403, "x", "", json!({}));
+    let v: Value = serde_json::from_str(&crate::sim::module_status(&forbidden)).unwrap();
+    assert_eq!(v["status"], json!(400));
+    let kernel = crate::sim::err("agent.token_required", 403);
+    let v: Value = serde_json::from_str(&crate::sim::module_status(&kernel)).unwrap();
+    assert_eq!(v["status"], json!(403), "kernel errors keep theirs");
+}
+
+/// An agent account of the module that started another agent's session (so it requested a job)
+/// is deleted with its agent; a person who requested jobs is deleted by a tenant administrator.
+/// Jobs keep no account from being deleted: the reference to whoever asked ends with it.
+#[test]
+fn an_account_that_requested_jobs_can_be_deleted() {
+    let t = T::new();
+    let (agent, _, acc, _) = made_agent(&t);
+    t.k.assign("flotte:operator", &acc, &t.fleet_room);
+    ok(t.k.call(
+        &acc,
+        "startSession",
+        json!({ "agent": t.agent }),
+        Via::Request,
+    ));
+    let job = {
+        let w = t.k.w.borrow();
+        w.of_type("flotte:Job")
+            .into_iter()
+            .find(|j| w.targets(j, "requestedBy") == vec![acc.clone()])
+            .expect("a job the agent's account asked for")
+    };
+    ok(t.k.call(
+        &t.admin,
+        "removeAgent",
+        json!({ "agent": agent }),
+        Via::Request,
+    ));
+    {
+        let w = t.k.w.borrow();
+        assert!(!w.objs.contains_key(&acc), "the account is deleted");
+        assert!(w.objs.contains_key(&job), "the job stays");
+        assert!(w.targets(&job, "requestedBy").is_empty());
+    }
+    // a person who started sessions, deleted outside the module
+    t.drone_does("start", REF1, None);
+    t.stop(&t.op);
+    t.k.delete_as_admin(&t.op).unwrap();
+    assert!(!t.k.w.borrow().objs.contains_key(&t.op));
+}
+
+/// The sponsor of an account the module made does not read the account (it lies in `_accounts`,
+/// which only the account itself, the carrier and a tenant administrator read): the overview
+/// still gives the sponsor its state, by the id on the session; nobody else gets it.
+#[test]
+fn the_sponsor_sees_the_state_of_the_account() {
+    let t = T::new();
+    let fa = t.k.person("fleet-admin");
+    t.k.assign("flotte:fleetAdmin", &fa, "flotte");
+    let r = ok(t.k.call(
+        &fa,
+        "addAgent",
+        json!({ "fleet": t.fleet, "name": "made", "profile": "shell" }),
+        Via::Request,
+    ));
+    let agent = s(&r, "agent");
+    let acc = s(
+        &ok(t.k.call(
+            &fa,
+            "createAccount",
+            json!({ "agent": agent }),
+            Via::Request,
+        )),
+        "account",
+    );
+    assert_eq!(eid(t.k.get(&fa, &acc)), "object.not_found", "not read");
+    let entry = overview_entry(&t, &fa, &agent);
+    assert_eq!(entry["account"], json!(acc));
+    assert_eq!(entry["accountInfo"]["tokens"], json!(0), "{entry}");
+    assert_eq!(entry["accountInfo"]["active"], json!(true));
+    let fb = t.k.person("other-admin");
+    t.k.assign("flotte:fleetAdmin", &fb, "flotte");
+    assert!(overview_entry(&t, &fb, &agent)["accountInfo"].is_null());
 }

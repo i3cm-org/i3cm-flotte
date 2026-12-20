@@ -345,10 +345,10 @@ fn control(s: &mut State, req: &Request, p: &[&str]) -> Response {
             s.k.unassign(&str_of("assignment"));
             ok(json!({}))
         }
-        ("POST", "delete-account") => {
-            s.k.delete_as_admin(&str_of("account"));
-            ok(json!({}))
-        }
+        ("POST", "delete-account") => match s.k.delete_as_admin(&str_of("account")) {
+            Ok(()) => ok(json!({})),
+            Err(e) => fail(&e),
+        },
         ("POST", "revoke") => {
             let token = str_of("token");
             s.tokens.remove(&token);

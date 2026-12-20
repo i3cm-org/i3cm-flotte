@@ -101,30 +101,19 @@ fn require(caller: &dyn Host, room: &str, marker: &str) -> Result<(), String> {
     }
 }
 
-/// The id of a profile object by its name.
-fn profile_id(sys: &dyn Host, name: &str) -> Result<String, String> {
-    let found = sys.query("base:Profile", &json!({ "equals": { "name": name } }))?;
-    found
-        .as_array()
-        .and_then(|a| a.first())
-        .map(id_of)
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| inconsistent("profile", name, &[]))
-}
-
-/// Order operations that assign `profile` to `holder` at `room`.
+/// Order operations that assign `profile` (`<module>:<name>`) to `holder` at `room`. The kernel
+/// keeps the profile's name in the assignment's attribute `profile` (required); the assignment's
+/// one reference is `holder`.
 fn assignment_ops(local: &str, profile: &str, holder: &str, room: &str) -> Vec<Value> {
     vec![
-        json!({ "op": "create", "ref": local, "room": room, "types": { "base:Assignment": { "profileRooms": false } } }),
-        json!({ "op": "link", "reference": "base:Assignment.profile", "from": local, "to": profile }),
+        json!({ "op": "create", "ref": local, "room": room, "types": { "base:Assignment": { "profile": profile } } }),
         json!({ "op": "link", "reference": "base:Assignment.holder", "from": local, "to": holder }),
     ]
 }
 
 /// Creates one assignment in its own order and answers its id.
 fn assign(sys: &dyn Host, profile: &str, holder: &str, room: &str) -> Result<String, String> {
-    let pid = profile_id(sys, profile)?;
-    let r = sys.order(&json!(assignment_ops("asg", &pid, holder, room)))?;
+    let r = sys.order(&json!(assignment_ops("asg", profile, holder, room)))?;
     r.get("asg")
         .and_then(Value::as_str)
         .map(String::from)
@@ -357,17 +346,11 @@ pub fn create_fleet(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
             json!({ "name": name }),
         ));
     }
-    let op_profile = profile_id(sys, OPERATOR)?;
     let mut ops = vec![
         json!({ "op": "create", "ref": "room", "room": room, "types": { "base:Room": { "name": name } } }),
         json!({ "op": "create", "ref": "fleet", "room": "room", "types": { FLEET: { "name": name, "state": "requested", "maxAgents": max, "profiles": [] } } }),
     ];
-    ops.extend(assignment_ops(
-        "operator",
-        &op_profile,
-        &caller.me(),
-        "room",
-    ));
+    ops.extend(assignment_ops("operator", OPERATOR, &caller.me(), "room"));
     // the agent accounts the module makes for the fleet lie in a room of their own: the kernel
     // never deletes an account, and the agent's room must stay deletable
     ops.push(json!({ "op": "create", "ref": "accounts", "room": "room", "types": { "base:Room": { "name": ACCOUNTS_ROOM } } }));
@@ -860,7 +843,7 @@ pub fn issue_code(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
     if info.get("sponsor").and_then(Value::as_str) != Some(me.as_str()) {
         return Err(error(
             "flotte.not_sponsor",
-            403,
+            404,
             "only the account's sponsor gets a code for it",
             "Ask the account's sponsor (whoever made it with createAccount) to issue the code.",
             json!({ "agent": agent_id, "account": account }),
@@ -1283,7 +1266,7 @@ pub fn send_keys(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, 
     if caller.me() == attr_str(&ctx.session, SESSION, "accountId") {
         return Err(error(
             "flotte.own_pane",
-            403,
+            422,
             "an agent account does not type into its own pane",
             "A person or another agent with a pane profile types into this pane.",
             json!({ "agent": attr_str(&ctx.session, SESSION, "accountId") }),
@@ -1672,9 +1655,16 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
                 "account": first_ref(&a, "account"),
             });
             // the state of an account the module made, for its sponsor (token expiry, use of
-            // the code); never a code or a token
+            // the code); never a code or a token. The sponsor does not read the account itself,
+            // so the reference stays hidden from them: its id comes from the copy on the session.
+            let account = first_ref(&a, "account").or_else(|| {
+                first_ref(&a, "session")
+                    .and_then(|sid| caller.get(&sid).ok())
+                    .map(|s| attr_str(&s, SESSION, "accountId"))
+                    .filter(|x| !x.is_empty())
+            });
             if can_admin
-                && let Some(acc) = first_ref(&a, "account")
+                && let Some(acc) = account
                 && let Ok(info) = caller.account_info(&acc)
             {
                 entry["accountInfo"] = json!({
@@ -1781,8 +1771,9 @@ pub fn guard(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, Stri
 }
 
 /// Minutely, as the module's carrier: ages jobs (expired, failed by timeout, unknown), resets a
-/// session whose start failed, deletes closed jobs after their time, and removes an agent whose
-/// home was wiped (objects, room, slot).
+/// session whose start failed, deletes closed jobs after their time, forgets the id of an agent's
+/// account that was deleted outside the module, and removes an agent whose home was wiped
+/// (objects, room, slot).
 pub fn tick(h: &dyn Host, _p: &Value) -> Result<Value, String> {
     let t = now(h)?;
     let mut ops = Vec::new();
@@ -1825,6 +1816,30 @@ pub fn tick(h: &dyn Host, _p: &Value) -> Result<Value, String> {
             }
         }
     }
+    let mut cleared = 0;
+    // an agent whose account was deleted outside the module (the kernel ended the references
+    // with it, without a hook): the copy of the account's id on the session and the id of the
+    // assignment on the agent go too, so that no page shows the account as the agent's
+    for a in query_all(h, AGENT, json!({ "references": true, "limit": 500 }))? {
+        if attr_str(&a, AGENT, "state") != "active" || first_ref(&a, "account").is_some() {
+            continue;
+        }
+        let Some(s) = first_ref(&a, "session").and_then(|sid| h.get(&sid).ok()) else {
+            continue;
+        };
+        if attr_str(&s, SESSION, "accountId").is_empty() {
+            continue;
+        }
+        cleared += 1;
+        ops.push(update(&id_of(&s), SESSION, json!({ "accountId": null })));
+        if !attr_str(&a, AGENT, "accountAssignment").is_empty() {
+            ops.push(update(
+                &id_of(&a),
+                AGENT,
+                json!({ "accountAssignment": null }),
+            ));
+        }
+    }
     let mut removed = 0;
     for session_id in wiped {
         let Ok(ctx) = ctx_of_session(h, &session_id) else {
@@ -1850,5 +1865,7 @@ pub fn tick(h: &dyn Host, _p: &Value) -> Result<Value, String> {
     if !ops.is_empty() {
         h.order(&json!(ops))?;
     }
-    Ok(json!({ "changed": changed, "deleted": deleted.len(), "removedAgents": removed }))
+    Ok(
+        json!({ "changed": changed, "deleted": deleted.len(), "removedAgents": removed, "accountsGone": cleared }),
+    )
 }
