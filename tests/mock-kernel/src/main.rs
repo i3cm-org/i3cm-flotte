@@ -16,7 +16,7 @@
 //! - `POST /v1/invitations/redeem {"secret"}` (no token, `X-I3cm-Request: 1`): a redemption
 //!   code of an agent account of the module, once, for a token of 90 days.
 //! - `GET /v1/filters/{ns:name}/events?after=&wait=`: filter events with long-poll; an old cursor
-//!   gets `410 events.gone`; without `after` only the head.
+//!   gets `410 events.gone`; without `after` the poll starts at the head and waits like with it.
 //! - `GET /v1/agents/{account}/pane` and `POST /v1/agents/{account}/pane/keys`: the pane routes.
 //!   They call `showPane` with `{agent, object}` and `sendKeys` with `{agent, object, keys,
 //!   enter}` (`agent` the account, `object` the session), with the rights check of the table
@@ -586,6 +586,8 @@ fn events(shared: &Shared, req: &Request, name: &str) -> Response {
         .unwrap_or(0)
         .min(MAX_WAIT_S);
     let until = Instant::now() + Duration::from_secs(wait);
+    // as the kernel: without `after` the poll starts at the head and waits for what comes next
+    let mut cursor = after;
     loop {
         let r = {
             let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -600,12 +602,18 @@ fn events(shared: &Shared, req: &Request, name: &str) -> Response {
                     "too many open event streams in this tenant",
                 );
             }
-            s.k.events(&who, name, after)
+            if cursor.is_none() {
+                match s.k.events(&who, name, None) {
+                    Ok((_, head)) => cursor = Some(head),
+                    Err(e) => return fail(&e),
+                }
+            }
+            s.k.events(&who, name, cursor)
         };
         match r {
             Err(e) => return fail(&e),
             Ok((list, next)) => {
-                if !list.is_empty() || after.is_none() || Instant::now() >= until {
+                if !list.is_empty() || Instant::now() >= until {
                     return ok(json!({ "events": list, "next": next }));
                 }
             }

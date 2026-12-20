@@ -63,13 +63,16 @@ token comes from a secret file.
 2. Calls `registerDrone` with the pane host's profiles and its version. Sessions that ran before
    count as `exited` until it reports them again. Errors other than a refused token, an unbound
    or a retired fleet are tried again.
-3. Waits for open jobs on the filter `flotte:jobs` (long poll, 30 s), reads them with
-   `POST /v1/objects/batch`, claims each job and carries it to the pane host: start, stop, input
-   (only within 30 s of the request), snapshot, wiping an agent's home. Inputs reach it only from
-   `i3cm sendkeys` with a token of the caller's own; the page shows the snapshot only. Then it reports the
-   outcome; after an input it reads the screen a second later and reports it with the job. When
-   its cursor is too old (`events.gone`), it reads all open jobs again. When the kernel has no
-   event stream to spare (`events.too_many`), it reads the open jobs every 5 s until it gets one.
+3. Takes the head of the event stream of the filter `flotte:jobs` without waiting, reads every
+   open job, then waits for new ones after that head (long poll, 30 s). So jobs ordered while the
+   drone was down or restarting are taken within seconds of its start, and none is missed between
+   reading and waiting. It reads jobs with `POST /v1/objects/batch`, claims each job and carries
+   it to the pane host: start, stop, input (only within 30 s of the request), snapshot, wiping an
+   agent's home. Inputs reach it only from `i3cm sendkeys` with a token of the caller's own; the
+   page shows the snapshot only. Then it reports the outcome; after an input it reads the screen a
+   second later and reports it with the job. When its cursor is too old (`events.gone`), it sets
+   up again the same way (head, then all open jobs). When the kernel has no event stream to spare
+   (`events.too_many`), it reads the open jobs every 5 s until it gets one.
 4. Reads the pane host's listing every 2 s and reports a session's state once it has held for 3 s,
    with a snapshot when the session waits for a person. The kernel limits reports per session; the
    drone keeps only the newest state while it waits.

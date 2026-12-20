@@ -315,6 +315,48 @@ class DroneTests(World):
         self.ok(self.op, "startSession", {"agent": r["agent"]})
         self.wait_state(self.op, session, "running", timeout=60)
 
+    def test_a_restarted_drone_takes_open_jobs_at_once(self):
+        """Jobs made while the drone was down are taken within seconds of its start, well before
+        one long poll (30 s) would end: typed input from a short pause still arrives."""
+        p = self.running_drone()
+        r = self.add_agent("eta", "shell")
+        session, acct = r["session"], self.agent_account["id"]
+        self.ok(self.op, "startSession", {"agent": r["agent"]})
+        self.wait_state(self.op, session, "running")
+
+        def job_state(job):
+            s, j = self.http.call("GET", f"/v1/objects/{job}", token=self.op["token"])
+            return j["parts"][0]["attributes"]["state"] if s == 200 else None
+
+        # input typed during a short pause of the drone
+        p.send_signal(signal.SIGTERM)
+        self.assertEqual(p.wait(5), 0, self.output(p))
+        status, v = self.http.call("POST", f"/v1/agents/{acct}/pane/keys",
+                                   {"keys": "typed-while-down", "enter": True}, token=self.op["token"])
+        self.assertEqual(status, 200, v)
+        job = v["job"]
+        time.sleep(0.5)
+        self.assertEqual(job_state(job), "open")
+        began = time.monotonic()
+        p = self.start_drone()
+        self.assertTrue(wait_for(lambda: job_state(job) == "done", timeout=10), self.output(p))
+        self.assertLess(time.monotonic() - began, 10)
+        self.assertTrue(wait_for(lambda: "typed-while-down" in (self.pane(acct)[1].get("text") or ""),
+                                 timeout=5), self.output(p))
+
+        # a stop and a start ordered while the drone is down run soon after its start
+        p.send_signal(signal.SIGTERM)
+        self.assertEqual(p.wait(5), 0, self.output(p))
+        self.ok(self.op, "stopSession", {"agent": r["agent"]})
+        self.start_drone()
+        self.wait_state(self.op, session, "stopped", timeout=10)
+        p = self.procs[-1]
+        p.send_signal(signal.SIGTERM)
+        self.assertEqual(p.wait(5), 0, self.output(p))
+        self.ok(self.op, "startSession", {"agent": r["agent"]})
+        self.start_drone()
+        self.wait_state(self.op, session, "running", timeout=10)
+
     def test_without_a_free_event_stream_the_drone_reads_open_jobs(self):
         self.ctl("streams-full", {"on": True})
         self.running_drone()

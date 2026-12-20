@@ -635,16 +635,20 @@ impl Drone {
         }
     }
 
-    /// One long poll on the jobs filter; returns the next cursor.
+    /// One step of the event loop; returns the cursor for the next step.
+    ///
+    /// Without a cursor (at start, after `events.gone`, or while there is no event stream) the
+    /// drone sets up again without a gap: it takes the head of the event stream without waiting,
+    /// reads every open job, and then waits for events after that head. A job that changed while
+    /// the open jobs were read comes again as an event; handling a job twice is harmless, as the
+    /// claim decides.
     pub fn poll(&self, after: Option<String>) -> Option<String> {
-        match self
-            .client
-            .wait_events(JOBS_FILTER, after.as_deref(), WAIT_S)
-        {
+        let Some(after) = after else {
+            return self.resync();
+        };
+        match self.client.wait_events(JOBS_FILTER, Some(&after), WAIT_S) {
             Ok(ev) => {
-                if std::mem::take(&mut *self.scanning.lock().unwrap_or_else(|p| p.into_inner())) {
-                    log("events again");
-                }
+                self.events_again();
                 let ids: Vec<String> = ev
                     .events
                     .iter()
@@ -661,18 +665,42 @@ impl Drone {
                         Err(err) => log(&format!("jobs: {err}")),
                     }
                 }
-                let first = after.is_none();
-                let next = ev.next.or(after);
-                if first {
-                    self.scan();
-                }
-                next
+                Some(ev.next.unwrap_or(after))
             }
-            Err(e) if e.error_id() == "events.gone" => {
+            Err(e) => self.events_failed(e, Some(after)),
+        }
+    }
+
+    /// Takes the head of the event stream at once, then reads every open job.
+    fn resync(&self) -> Option<String> {
+        match self.client.wait_events(JOBS_FILTER, None, 0) {
+            Ok(ev) => {
+                self.events_again();
+                self.scan();
+                if ev.next.is_none() {
+                    // no cursor to continue from: read the open jobs again a little later
+                    log("events: no cursor in the answer");
+                    std::thread::sleep(SCAN_EVERY);
+                }
+                ev.next
+            }
+            Err(e) => self.events_failed(e, None),
+        }
+    }
+
+    fn events_again(&self) {
+        if std::mem::take(&mut *self.scanning.lock().unwrap_or_else(|p| p.into_inner())) {
+            log("events again");
+        }
+    }
+
+    fn events_failed(&self, e: Error, after: Option<String>) -> Option<String> {
+        match e.error_id() {
+            "events.gone" => {
                 log("events gone: reading the open jobs again");
                 None
             }
-            Err(e) if e.error_id() == "events.too_many" => {
+            "events.too_many" => {
                 let mut scanning = self.scanning.lock().unwrap_or_else(|p| p.into_inner());
                 if !*scanning {
                     log("no event stream free: reading the open jobs every few seconds");
@@ -683,7 +711,7 @@ impl Drone {
                 std::thread::sleep(SCAN_EVERY);
                 None
             }
-            Err(e) => {
+            _ => {
                 if is_auth(&e) && !self.renew_or_stop(&e) {
                     return after;
                 }
