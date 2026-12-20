@@ -72,6 +72,8 @@ services:
     image: ${DRONE_IMAGE:?image reference, e.g. ghcr.io/i3cm-org/i3cm-flotte-drone@sha256:...}
     # Exit 3 (no fleet) and 4 (no token accepted) need a person; a few attempts are enough.
     restart: on-failure:5
+    # The drone ends on SIGTERM itself; an init as PID 1 passes the signal on and reaps.
+    init: true
     read_only: true
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]

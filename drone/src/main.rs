@@ -4,8 +4,9 @@
 //! - `I3CM_FLOTTE_SOCKET`: the pane host's socket (default `/run/i3cm-flotte/panehost.sock`)
 //! - `I3CM_FLOTTE_FLEET`: the fleet's id (default: the one fleet the drone account is bound to)
 //!
-//! Exit codes: 2 usage, 3 no fleet (or not bound, or retired), 4 no token accepted (also later,
-//! when the kernel keeps refusing it). Infrastructure errors at start are tried again.
+//! Exit codes: 0 after SIGTERM or SIGINT, 2 usage, 3 no fleet (or not bound, or retired), 4 no
+//! token accepted (also later, when the kernel keeps refusing it). Infrastructure errors at start
+//! are tried again.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,7 +23,60 @@ fn end(stop: Stop) -> ! {
     std::process::exit(stop.code())
 }
 
+/// SIGTERM and SIGINT end the drone at once with exit code 0. As PID 1 of a container a process
+/// gets no default action for these signals, so without this a stop would wait for SIGKILL. The
+/// signals are blocked in every thread and taken by one thread with `sigwait`; the drone keeps
+/// nothing that needs saving (a job it claimed and did not report ages in the kernel).
+#[cfg(target_os = "linux")]
+mod signals {
+    /// `sigset_t` of the C library (1,024 bits on Linux, glibc and musl alike).
+    #[repr(C)]
+    struct SigSet([u64; 16]);
+
+    unsafe extern "C" {
+        fn sigemptyset(set: *mut SigSet) -> i32;
+        fn sigaddset(set: *mut SigSet, sig: i32) -> i32;
+        fn pthread_sigmask(how: i32, set: *const SigSet, old: *mut SigSet) -> i32;
+        fn sigwait(set: *const SigSet, sig: *mut i32) -> i32;
+    }
+
+    const SIG_BLOCK: i32 = 0;
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+
+    /// Blocks the signals in this thread and every thread started later, and starts the thread
+    /// that waits for them. Call it first in `main`.
+    pub fn end_on_term() {
+        let mut set = SigSet([0; 16]);
+        // SAFETY: `set` is a valid, writable `sigset_t`; the calls only read or fill it.
+        let blocked = unsafe {
+            sigemptyset(&mut set) == 0
+                && sigaddset(&mut set, SIGTERM) == 0
+                && sigaddset(&mut set, SIGINT) == 0
+                && pthread_sigmask(SIG_BLOCK, &set, std::ptr::null_mut()) == 0
+        };
+        if !blocked {
+            return;
+        }
+        std::thread::spawn(move || {
+            let mut sig = 0;
+            // SAFETY: `set` is an initialised `sigset_t` owned by this thread; `sig` is writable.
+            if unsafe { sigwait(&set, &mut sig) } == 0 {
+                let name = if sig == SIGINT { "SIGINT" } else { "SIGTERM" };
+                i3cm_flotte_drone::log(&format!("{name}: ending"));
+                std::process::exit(0);
+            }
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod signals {
+    pub fn end_on_term() {}
+}
+
 fn main() {
+    signals::end_on_term();
     let mut server = None;
     let mut token_file = None;
     let mut args = std::env::args().skip(1);

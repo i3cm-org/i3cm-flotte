@@ -50,7 +50,10 @@ and the pane host as uid 10020; they share only group 10030, and the socket has 
 `no-new-privileges`; it mounts only the socket volume and reaches the kernel over the network.
 It is not in the pane host's internal network: the pane host reaches only the relay, and through
 it only the kernel.
-After exit 3 or 4 it is restarted a few times only: both need a person.
+After exit 3 or 4 it is restarted a few times only: both need a person. The service runs with
+`init: true`; the drone ends on SIGTERM itself as well, so a stop does not wait for SIGKILL.
+No password or token lies in the environment, where `docker inspect` would show it: the drone's
+token comes from a secret file.
 
 ## What it does
 
@@ -82,6 +85,7 @@ before they are reported.
 
 | Code | Meaning |
 |---|---|
+| 0 | ended by SIGTERM or SIGINT (a container stop): at once, nothing to save; a job it claimed and did not report ages in the kernel |
 | 2 | wrong arguments |
 | 3 | no fleet: the account is bound to none (or to several and `I3CM_FLOTTE_FLEET` is missing), the fleet is bound to another drone, or it is retired (also while running) |
 | 4 | no token accepted: missing or unreadable file, a file others can read, an account that is not a drone, or a token the kernel refuses (also while running, when reading the token file again brings no accepted token) |
