@@ -136,9 +136,12 @@ description. It says nothing about the caller, which is always the fleet's
 control program.
 
 When the caller has closed the connection before the answer (for example a
-drone that gave up on a pane host that was held), the pane host prints one line
-with `"event": "client gone"`, the method, path, status and error code it could
-not send, and no traceback.
+drone that gave up on a pane host that was held), the pane host prints no
+traceback. After the usual line of the call it prints one further line with
+`"event": "client gone"` and the method, path, status and error code of the
+answer it could not send, as far as they are known: a caller that left while
+its request was still being read has no status, and no method or path if the
+request line was not complete.
 
 ## Limits of this stage
 

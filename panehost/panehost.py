@@ -526,6 +526,10 @@ def _known_path(parts: list[str]) -> bool:
 CLIENT_GONE = (BrokenPipeError, ConnectionResetError, TimeoutError)
 
 
+class _ClientGone(Exception):
+    """The client closed the connection while its body was read."""
+
+
 class _Handler(BaseHTTPRequestHandler):
     host: PaneHost
     protocol_version = "HTTP/1.0"
@@ -595,7 +599,10 @@ class _Handler(BaseHTTPRequestHandler):
         if int(raw_len) > MAX_BODY:
             self._drain(min(int(raw_len), MAX_DRAIN))
             raise Rejected(413, "too_large", f"body larger than {MAX_BODY} bytes")
-        data = self.rfile.read(int(raw_len))
+        try:
+            data = self.rfile.read(int(raw_len))
+        except (BrokenPipeError, ConnectionResetError):
+            raise _ClientGone() from None
         if len(data) != int(raw_len):
             raise Rejected(400, "invalid", "body shorter than Content-Length")
         body = json.loads(data.decode("utf-8") or "{}")
@@ -636,7 +643,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._reply(400, {"error": "invalid", "description": str(exc)[:200]})
         except TmuxError as exc:
             self._reply(502, {"error": "tmux", "description": str(exc)[:200]})
-        except (BrokenPipeError, ConnectionResetError):
+        except _ClientGone:
             # The client closed while its body was read: no one to answer.
             self.close_connection = True
             self._trace({"event": "client gone"})

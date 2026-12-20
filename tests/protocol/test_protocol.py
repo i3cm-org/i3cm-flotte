@@ -133,6 +133,18 @@ class PaneHostProcess:
         self.log.seek(0)
         return self.log.read()
 
+    def trace(self) -> list[dict]:
+        """The JSON lines of the pane host's output."""
+        lines = []
+        for line in self.output().splitlines():
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(entry, dict):
+                lines.append(entry)
+        return lines
+
     def connect(self) -> socket.socket:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.settimeout(15)
@@ -673,6 +685,31 @@ class ConnectionAndBodyLimits(Base):
             self.assertEqual(status, 400, raw)
             self.assertIsInstance(out, dict)
 
+    def left_early(self, raw: bytes) -> list[dict]:
+        """Send ``raw``, close before the answer; the client-gone lines of the trace."""
+        s = self.ph.connect()
+        s.sendall(raw)
+        s.close()
+        gone = wait_for(lambda: [e for e in self.ph.trace() if e.get("event") == "client gone"])
+        self.assertTrue(gone, self.ph.output())
+        out = self.ph.output()
+        for marker in ("Traceback", "BrokenPipeError", "ConnectionResetError", "Exception occurred"):
+            self.assertNotIn(marker, out)
+        self.assertEqual(self.ph.call("GET", "/v1/health")[0], 200, "the pane host goes on answering")
+        return gone
+
+    def test_a_client_that_left_while_its_body_was_read(self):
+        gone = self.left_early(b"POST /v1/sessions HTTP/1.0\r\nContent-Type: application/json\r\n"
+                               b"Content-Length: 100\r\n\r\n{\"agent\": ")
+        self.assertEqual(len(gone), 1, gone)
+        self.assertEqual((gone[0]["method"], gone[0]["path"]), ("POST", "/v1/sessions"))
+        self.assertIsNone(self.ph.session("alpha"))
+
+    def test_a_client_that_left_while_its_request_line_was_read(self):
+        gone = self.left_early(b"POST /v1/sess")
+        self.assertEqual(len(gone), 1, gone)
+        self.assertNotIn("method", gone[0], "no request was read")
+
     def test_socket_mode(self):
         import stat
         self.assertEqual(stat.S_IMODE(os.stat(self.ph.socket).st_mode), 0o660)
@@ -1183,15 +1220,7 @@ class RedeemCode(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(self.ph.home("alpha"), ".config", "i3cm", "token")))
 
     def trace(self) -> list[dict]:
-        lines = []
-        for line in self.ph.output().splitlines():
-            try:
-                entry = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(entry, dict):
-                lines.append(entry)
-        return lines
+        return self.ph.trace()
 
     def test_a_client_that_left_gets_one_line_and_no_traceback(self):
         self.kernel.redeem = (200, {"account": ACCOUNT_ID, "token": CANARY, "expires": "2027-03-01T00:00:00Z"})
