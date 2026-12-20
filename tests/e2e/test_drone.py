@@ -29,6 +29,7 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MOCK = shlex.split(os.environ.get("MOCK_KERNEL", "flotte-mock-kernel"))
 PANEHOST = shlex.split(os.environ.get("PANEHOST", "i3cm-flotte-panehost"))
@@ -102,7 +103,8 @@ class World(unittest.TestCase):
         with open(profiles, "w", encoding="utf-8") as fh:
             json.dump(PROFILES, fh)
         self.panehost = self.start(PANEHOST + ["--socket", self.socket, "--homes", homes, "--profiles", profiles,
-                                               "--kernel", self.http.base, "--tenant", "test"], "panehost.log")
+                                               "--kernel", self.panehost_kernel(), "--tenant", "test"],
+                                   "panehost.log")
         self.assertTrue(wait_for(lambda: os.path.exists(self.socket)), "the pane host did not come up")
         # people and accounts
         self.admin = self.account("person", "admin")
@@ -127,6 +129,10 @@ class World(unittest.TestCase):
                 p.kill()
 
     # -- helpers -------------------------------------------------------------------------------
+
+    def panehost_kernel(self) -> str:
+        """The kernel address the pane host's helpers use."""
+        return self.http.base
 
     def start(self, args, log_name, env=None):
         log = open(os.path.join(self.tmp, log_name), "w+", encoding="utf-8")
@@ -837,6 +843,101 @@ class EnrolmentTests(World):
         jobs = self.enroll_jobs()
         self.assertFalse([j for j in jobs if j.get("state") == "open"], jobs)
         self.assertIn(("failed", "rejected"), [(j.get("state"), j.get("error")) for j in jobs], jobs)
+
+
+class HoldingProxy:
+    """Passes requests on to the kernel mock; holds redemptions of codes until released."""
+
+    HOLD_MAX = 9.0  # below the enroller's own deadline for the kernel
+
+    def __init__(self, upstream: str):
+        self.held = threading.Event()      # a redemption is being held
+        self.release = threading.Event()   # let held redemptions go on
+        self.holding = False
+        proxy = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def forward(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                data = self.rfile.read(length) if length else None
+                if self.command == "POST" and self.path == "/v1/invitations/redeem":
+                    proxy.holding = True
+                    proxy.held.set()
+                    proxy.release.wait(proxy.HOLD_MAX)
+                    proxy.holding = False
+                req = urllib.request.Request(upstream + self.path, data=data, method=self.command)
+                for k, v in self.headers.items():
+                    if k.lower() not in ("host", "connection", "content-length"):
+                        req.add_header(k, v)
+                try:
+                    with urllib.request.urlopen(req, timeout=70) as r:
+                        status, body, ctype = r.status, r.read(), r.headers.get("Content-Type")
+                except urllib.error.HTTPError as e:
+                    status, body, ctype = e.code, e.read(), e.headers.get("Content-Type")
+                self.send_response(status)
+                self.send_header("Content-Type", ctype or "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = forward
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.release.set()
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@unittest.skipUnless(HAVE_CRYPTO, "python3-cryptography not installed")
+class SlowRedemptionTests(World):
+    """Redeeming a code takes the pane host long; the drone keeps carrying out other jobs."""
+
+    seal_key = EnrolmentTests.seal_key
+    new_agent = EnrolmentTests.new_agent
+    wait_enroll = EnrolmentTests.wait_enroll
+    enroll_jobs = EnrolmentTests.enroll_jobs
+
+    def panehost_kernel(self) -> str:
+        self.proxy = HoldingProxy(self.http.base)
+        self.addCleanup(self.proxy.close)
+        return self.proxy.base
+
+    def test_keys_are_typed_while_a_code_is_redeemed(self):
+        self.drone_proc = self.running_drone()
+        r = self.add_agent("sigma", "shell")
+        self.ok(self.op, "startSession", {"agent": r["agent"]})
+        self.wait_state(self.op, r["session"], "running")
+        r2, _, code = self.new_agent("tau")
+        acct = self.agent_account["id"]
+        try:
+            self.ok(self.admin, "deliverCode", {"agent": r2["agent"],
+                                                "sealed": seal(self.seal_key(), r2["agent"], code)})
+            # the enroller's redemption is held: the drone's call to the pane host waits for it
+            self.assertTrue(self.proxy.held.wait(15), self.output(self.drone_proc))
+            status, v = self.http.call("POST", f"/v1/agents/{acct}/pane/keys",
+                                       {"keys": "while-redeeming", "enter": True}, token=self.op["token"])
+            self.assertEqual(status, 200, v)
+            job = v["job"]
+
+            def typed():
+                s, j = self.http.call("GET", f"/v1/objects/{job}", token=self.op["token"])
+                return s == 200 and j["parts"][0]["attributes"]["state"] == "done"
+            self.assertTrue(wait_for(typed, timeout=6, step=0.1),
+                            f"keys waited for the redemption\ndrone: {self.output(self.drone_proc)}")
+            self.assertTrue(self.proxy.holding, "the redemption was still running")
+            self.assertEqual([j.get("state") for j in self.enroll_jobs()], ["claimed"])
+        finally:
+            self.proxy.release.set()
+        self.wait_enroll(r2["agent"], "enrolled")
+
 
 if __name__ == "__main__":
     unittest.main()

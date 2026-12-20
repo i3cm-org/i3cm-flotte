@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! `i3cm-flotte-drone --server <URL> --token-file <file>`
 //!
 //! Further settings come from the environment (manual start):
@@ -26,7 +27,8 @@ fn end(stop: Stop) -> ! {
 /// SIGTERM and SIGINT end the drone at once with exit code 0. As PID 1 of a container a process
 /// gets no default action for these signals, so without this a stop would wait for SIGKILL. The
 /// signals are blocked in every thread and taken by one thread with `sigwait`; the drone keeps
-/// nothing that needs saving (a job it claimed and did not report ages in the kernel).
+/// nothing that needs saving (a job it claimed and did not report ages in the kernel; a code being
+/// redeemed is abandoned, and the pane host's enroller runs to its end without the drone).
 #[cfg(target_os = "linux")]
 mod signals {
     /// `sigset_t` of the C library (1,024 bits on Linux, glibc and musl alike).
@@ -122,6 +124,9 @@ fn main() {
             std::thread::sleep(LIST_EVERY);
         }
     });
+    // the enrolment worker: redeeming a code takes long, the event loop does not wait for it
+    let worker = drone.clone();
+    std::thread::spawn(move || worker.run_enrolments());
     // enrolment jobs that came before their turn are taken when it comes
     let pacer = drone.clone();
     std::thread::spawn(move || {

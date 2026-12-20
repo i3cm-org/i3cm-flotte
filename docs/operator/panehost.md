@@ -189,7 +189,8 @@ for the fleet's drone; the drone opens it and calls the pane host's `redeem-code
   `I3CM_FLOTTE_KERNEL`; without it the call is refused with `no_kernel`), as the agent, with the
   code on the tool's standard input only. The checks and exit codes are those of the tool below.
 - The tool gets **30 s**. If it has not ended by then, the pane host kills it and answers exit
-  **124**, which the module shows as `rejected`; the code is kept and can be delivered again.
+  **124**. The code may have been used before the tool was killed, so the outcome is open: the
+  module drops the code and shows the enrolment as `outcome_unknown`; the sponsor issues a new code.
 - `via` `gateway` (accounts of the messaging module) is refused in this version (`no_gateway`)
   before the tool runs; the code is not used.
 - The drone takes at most one such job per 15 s for a fleet; more wait their turn.

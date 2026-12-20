@@ -52,7 +52,7 @@ fleet, agent, session or job stops the deletion.
 | `flotte:Agent` | the fleet's room | `name` (unique in the room), `slot`, `profile`, `state` (`active`, `removing`), `accountAssignment` (the assignment of `flotte:agent` made for the agent's account), the account attributes below, references `fleet` and `account` (the account meant for the agent) |
 | `flotte:Session` | the agent's room | `state` (`stopped`, `starting`, `running`, `trust_prompt`, `auth_prompt`, `exited`), `stateSince`, `paneRef`, `startedAt`, `mailSince`, the report counters `reportDay`, `reportCount`, `lastReportAt`, `holders` (the pane profiles assigned for this run, `<mode>:<account>:<assignment>`), `agentName` and `accountId` (copied for holders of a pane profile, who may read neither the agent nor its account), references `agent`, `account`, `startedBy` |
 | `flotte:Screen` | the agent's room | the last snapshot in the text `flotte:screen`, `at`, `paneRef`, reference `session`; earlier snapshots are versions |
-| `flotte:Job` | the agent's room | `kind` (`screen`, `start`, `stop`, `keys`, `enroll`, `wipe`), `state` (`open`, `claimed`, `done`, `failed`, `expired`, `unknown`), `requestedAt`, `claimedAt`, `closedAt`, `paneRef`, `payload` (the input of `keys`; for `enroll` the id of the account the code is for, never the code) and `enter` for inputs, `error` (`pane_changed`, `host_down`, `rejected`, `not_running`, `drone_timeout`, `stale_key`, `code_expired`, `wrong_account`, `not_writable`, `token_lost`, `rate_limited`), references `session` and `requestedBy` (optional: it ends when that account is deleted) |
+| `flotte:Job` | the agent's room | `kind` (`screen`, `start`, `stop`, `keys`, `enroll`, `wipe`), `state` (`open`, `claimed`, `done`, `failed`, `expired`, `unknown`), `requestedAt`, `claimedAt`, `closedAt`, `paneRef`, `payload` (the input of `keys`; for `enroll` the id of the account the code is for, never the code) and `enter` for inputs, `error` (`pane_changed`, `host_down`, `rejected`, `not_running`, `drone_timeout`, `stale_key`, `code_expired`, `wrong_account`, `not_writable`, `token_lost`, `rate_limited`, `redeem_timeout`), references `session` and `requestedBy` (optional: it ends when that account is deleted) |
 | `flotte:AdminRight`, `flotte:StartRight`, `flotte:ShareRight`, `flotte:DroneRight` | — | markers: no object of them exists; `create` on one in a profile means "may call these operations here" |
 
 Account attributes of `flotte:Agent` (all optional; written by the module only):
@@ -368,7 +368,10 @@ administrator carry no such ids.
 The checks come in this order, each before anything is written: the parameters; agent, fleet and
 the caller's right; the account (`reason: "account"`); `memberTaken`; `notA2aAccount`; then the
 kernel's check of the new assignment. Whether an assignment of `flotte:agent` for the account
-stands at the agent's room is read from the kernel, not from the id the agent keeps.
+stands at the agent's room is read from the kernel, not from the id the agent keeps. The kernel's
+query cannot filter by room, so `linkAccount` and `removeAgent` read every assignment of
+`flotte:agent` the module's carrier sees and keep those at the room; with many agents this costs
+a few pages of the query.
 
 | Case | What happens | Answer |
 |---|---|---|
@@ -426,19 +429,21 @@ kernel, so it runs from the page "Manage fleets", which seals the code in the br
 | exit 7, the token file cannot be written (code not used) | `failed`, `not_writable` | `failed`, `not_writable` | kept |
 | exit 8, the code was used, the token lost | `failed`, `token_lost` | `failed`, `token_lost` | goes |
 | exit 9, too many attempts (code not used; from redeeming at a gateway, which this version refuses) | `failed`, `rate_limited` | `failed`, `rate_limited` | kept |
-| exit 2, 6, 124 (killed after 30 s) or any other, or a refusal of the pane host (4xx, also `via` `gateway`) | `failed`, `rejected` | `failed`, `rejected` | kept |
+| exit 2, 6 or any other, or a refusal of the pane host (4xx, also `via` `gateway`) | `failed`, `rejected` | `failed`, `rejected` | kept |
+| exit 124 (the tool was killed after 30 s), or the drone's call to the pane host timed out: whether the code was used is not known | `failed`, `redeem_timeout` | `failed`, `outcome_unknown` | goes |
 | the job stayed open (schedule) | `failed`, `drone_timeout` | `failed`, `drone_timeout` | goes |
 | the job was claimed and never reported (schedule) | `unknown` | `failed`, `outcome_unknown` | goes |
 | `removeAgent`, or `linkAccount` with another account, closes an open job | `failed`, `rejected` | the agent is removed, or starts again at `none` | goes |
 
 A kept code is delivered again with `deliverCode {agent}` (the page's "Deliver again"); after any
-other failure the sponsor issues a new code. A report on a job the schedule set `unknown` is still
+other failure the sponsor issues a new code. A late report (below) never keeps a code: the schedule
+has dropped it already, whatever the report says. A report on a job the schedule set `unknown` is still
 taken up to 10 minutes after the claim; it writes the agent only if that job is the agent's newest
 job `enroll` for the same account, and otherwise closes only the job.
 
 ## Testing with an agent account of another module
 
-Accounts of other modules have no real user before the messaging module a2a 0.2.1. To try
+Accounts of other modules have no real user before a future release of the messaging module a2a. To try
 `linkAccount` and `deliverCode` with such an account on a test kernel, `tests/modules/otheragents`
 is a small test module that makes agent accounts with the origin `module:otheragents`. It is
 **never part of the module's package**; the CI job `package` checks that.

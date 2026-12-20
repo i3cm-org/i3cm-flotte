@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! The control part of a fleet drone.
 //!
 //! It registers with the fleet module, waits for open jobs on the filter `flotte:jobs` (long
@@ -7,7 +8,14 @@
 //!
 //! Codes for the agents arrive sealed to the drone's key (made fresh at each start, see [`seal`]);
 //! the drone opens one only for the one call that hands it to the pane host. It takes at most one
-//! enrolment job per [`ENROLL_EVERY`]; a job that comes earlier stays open and is taken later.
+//! enrolment job per [`ENROLL_EVERY`], and none while the previous one is still being redeemed; a
+//! job that comes earlier stays open and is taken later.
+//!
+//! Redeeming a code can take the pane host up to [`panehost::REDEEM_DEADLINE`]. So the event loop
+//! only claims an enrolment job and hands it to one enrolment worker ([`Drone::run_enrolments`]),
+//! which opens the code, has the pane host redeem it and reports the outcome; meanwhile the loop
+//! keeps taking the other jobs. When the drone ends while a redemption runs, the redemption is
+//! abandoned: the drone does not wait for it, the job stays claimed and ages in the kernel.
 
 pub mod panehost;
 pub mod seal;
@@ -15,6 +23,7 @@ pub mod seal;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use flotte_logic::rules::{self, Debounce};
@@ -138,6 +147,61 @@ impl Pacer {
     }
 }
 
+/// The turn for enrolment jobs: at most one per [`Pacer`] period, and none while the previous
+/// one is still being redeemed.
+#[derive(Debug, Clone)]
+struct EnrollTurn {
+    pace: Pacer,
+    busy: bool,
+}
+
+impl EnrollTurn {
+    fn new(every: Duration) -> EnrollTurn {
+        EnrollTurn {
+            pace: Pacer::new(every),
+            busy: false,
+        }
+    }
+
+    fn ready(&self, now: Instant) -> bool {
+        !self.busy && self.pace.ready(now)
+    }
+
+    /// Takes the turn at `now` if it is free; answers the previous pace for
+    /// [`EnrollTurn::give_back`]. The turn stays busy until [`EnrollTurn::done`].
+    fn take(&mut self, now: Instant) -> Result<Option<Instant>, ()> {
+        if self.busy {
+            return Err(());
+        }
+        let previous = self.pace.take(now)?;
+        self.busy = true;
+        Ok(previous)
+    }
+
+    /// Undoes a [`EnrollTurn::take`] whose job was not taken after all.
+    fn give_back(&mut self, previous: Option<Instant>) {
+        self.pace.give_back(previous);
+        self.busy = false;
+    }
+
+    /// The job of the turn is reported: the next may come once the pace allows.
+    fn done(&mut self) {
+        self.busy = false;
+    }
+}
+
+/// A claimed enrolment job on its way to the enrolment worker. It holds the code only sealed.
+#[derive(Debug)]
+struct Enrolment {
+    job: String,
+    agent_id: String,
+    name: String,
+    slot: i64,
+    account: String,
+    via: String,
+    sealed: String,
+}
+
 /// The outcome of an enrolment job for the enroller's exit code.
 pub fn enroll_outcome(r: Redeemed) -> Value {
     let error = match r.exit {
@@ -154,17 +218,23 @@ pub fn enroll_outcome(r: Redeemed) -> Value {
         7 => "not_writable",
         8 => "token_lost",
         9 => "rate_limited",
-        // 2 wrong call, 6 no home, 124 killed after its time, anything else
+        // killed by the pane host after its time: the code may have been redeemed and the token
+        // lost, the outcome is open
+        124 => "redeem_timeout",
+        // 2 wrong call, 6 no home, anything else
         _ => "rejected",
     };
     json!({ "outcome": "failed", "error": error })
 }
 
-/// The outcome of an enrolment job the pane host did not carry out: down or failing itself
-/// (5xx) gives `host_down`, a refusal `rejected`.
+/// The outcome of an enrolment job without an exit code of the enroller: the request did not
+/// reach the pane host, or the pane host failed itself (5xx), gives `host_down`; a request sent
+/// whole without a readable answer in time `redeem_timeout` (the pane host may have redeemed the
+/// code); a refusal `rejected`.
 pub fn enroll_host_failure(e: &HostError) -> Value {
     let error = match e {
         HostError::Down(_) => "host_down",
+        HostError::NoAnswer(_) => "redeem_timeout",
         HostError::Refused { status, .. } if *status >= 500 => "host_down",
         HostError::Refused { .. } => "rejected",
     };
@@ -193,10 +263,14 @@ pub struct Drone {
     scanning: Mutex<bool>,
     /// the key codes are sealed to; made at start, never stored
     seal: SealKey,
-    /// one enrolment job per [`ENROLL_EVERY`]
-    enroll_pace: Mutex<Pacer>,
+    /// one enrolment job per [`ENROLL_EVERY`], none while one is redeemed
+    enroll_turn: Mutex<EnrollTurn>,
     /// open enrolment jobs that came before their turn
     deferred: Mutex<BTreeSet<String>>,
+    /// claimed enrolment jobs to the enrolment worker
+    enrolments: Mutex<Sender<Enrolment>>,
+    /// taken by the enrolment worker when it starts
+    enrolments_in: Mutex<Option<Receiver<Enrolment>>>,
 }
 
 /// Lists the ids of a type's objects, page by page.
@@ -326,6 +400,7 @@ impl Drone {
                 }
             }
         };
+        let (enrolments, enrolments_in) = channel();
         Ok(Drone {
             client,
             host: PaneHost::new(&cfg.socket),
@@ -336,8 +411,10 @@ impl Drone {
             stop: Mutex::new(None),
             scanning: Mutex::new(false),
             seal: SealKey::generate(),
-            enroll_pace: Mutex::new(Pacer::new(ENROLL_EVERY)),
+            enroll_turn: Mutex::new(EnrollTurn::new(ENROLL_EVERY)),
             deferred: Mutex::new(BTreeSet::new()),
+            enrolments: Mutex::new(enrolments),
+            enrolments_in: Mutex::new(Some(enrolments_in)),
         })
     }
 
@@ -539,7 +616,7 @@ impl Drone {
 
     fn host_failure(e: &HostError) -> Value {
         match e {
-            HostError::Down(_) => Self::failed("host_down"),
+            HostError::Down(_) | HostError::NoAnswer(_) => Self::failed("host_down"),
             e if e.is("pane_changed") || e.is("pane_dead") => Self::failed("pane_changed"),
             e if e.is("not_found") => Self::failed("not_running"),
             _ => Self::failed("rejected"),
@@ -676,12 +753,12 @@ impl Drone {
         }
     }
 
-    /// An enrolment job: claimed only in its turn (else kept for later), the code opened, handed
-    /// to the pane host, the enroller's exit code reported. The code is in no trace.
+    /// An enrolment job: claimed only in its turn (else kept for later) and handed to the
+    /// enrolment worker. Without a worker (it ended) the job is carried out here.
     fn enroll(&self, id: &str, agent: &Agent) {
         let previous = {
-            let mut pace = self.enroll_pace.lock().unwrap_or_else(|p| p.into_inner());
-            match pace.take(Instant::now()) {
+            let mut turn = self.enroll_turn.lock().unwrap_or_else(|p| p.into_inner());
+            match turn.take(Instant::now()) {
                 Ok(p) => p,
                 Err(()) => {
                     self.deferred
@@ -698,7 +775,7 @@ impl Drone {
             .unwrap_or_else(|p| p.into_inner())
             .remove(id);
         let Some(c) = claimed else {
-            self.enroll_pace
+            self.enroll_turn
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .give_back(previous);
@@ -706,29 +783,78 @@ impl Drone {
         };
         let text = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let of_agent = |k: &str| c.get("agent").and_then(|a| a.get(k));
-        let agent_id = of_agent("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&agent.id)
-            .to_string();
-        let name = of_agent("name")
-            .and_then(Value::as_str)
-            .filter(|n| rules::name_ok(n))
-            .unwrap_or(&agent.name)
-            .to_string();
-        let slot = of_agent("slot")
-            .and_then(Value::as_i64)
-            .unwrap_or(agent.slot);
-        let outcome = match self.seal.open(&text("sealed"), &agent_id) {
+        let task = Enrolment {
+            job: id.to_string(),
+            agent_id: of_agent("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&agent.id)
+                .to_string(),
+            name: of_agent("name")
+                .and_then(Value::as_str)
+                .filter(|n| rules::name_ok(n))
+                .unwrap_or(&agent.name)
+                .to_string(),
+            slot: of_agent("slot")
+                .and_then(Value::as_i64)
+                .unwrap_or(agent.slot),
+            account: text("account"),
+            via: text("via"),
+            sealed: text("sealed"),
+        };
+        let sent = self
+            .enrolments
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .send(task);
+        if let Err(back) = sent {
+            log(&format!(
+                "enroll {id}: no enrolment worker; carrying it out here"
+            ));
+            self.carry_enrolment(back.0);
+        }
+    }
+
+    /// The enrolment worker: carries out the claimed enrolment jobs one after the other, until
+    /// the drone ends (a redemption still running then is abandoned). Run it on a thread of its
+    /// own; a second call returns at once.
+    pub fn run_enrolments(&self) {
+        let Some(jobs) = self
+            .enrolments_in
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        else {
+            return;
+        };
+        for task in jobs {
+            self.carry_enrolment(task);
+        }
+    }
+
+    /// Opens the code, has the pane host redeem it and reports the enroller's exit code; then
+    /// the turn is free again (also if this panics). The code lives only in a buffer that is
+    /// wiped when dropped, and is in no trace.
+    fn carry_enrolment(&self, task: Enrolment) {
+        struct Free<'a>(&'a Mutex<EnrollTurn>);
+        impl Drop for Free<'_> {
+            fn drop(&mut self) {
+                self.0.lock().unwrap_or_else(|p| p.into_inner()).done();
+            }
+        }
+        let _free = Free(&self.enroll_turn);
+        let (id, name) = (&task.job, &task.name);
+        let outcome = match self.seal.open(&task.sealed, &task.agent_id) {
             Err(e) => {
                 log(&format!("enroll {id}: the code cannot be opened ({e:?})"));
                 Self::failed("stale_key")
             }
             Ok(code) => {
-                match self
+                let r = self
                     .host
-                    .redeem(&name, slot, &text("account"), &code, &text("via"))
-                {
+                    .redeem(name, task.slot, &task.account, &code, &task.via);
+                drop(code);
+                match r {
                     Ok(r) => {
                         log(&format!("enroll {id}: {name}: enroller exit {}", r.exit));
                         enroll_outcome(r)
@@ -755,7 +881,7 @@ impl Drone {
             .collect();
         if ids.is_empty()
             || !self
-                .enroll_pace
+                .enroll_turn
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .ready(Instant::now())
@@ -1059,7 +1185,7 @@ mod tests {
             (9, "rate_limited"),
             (2, "rejected"),
             (6, "rejected"),
-            (124, "rejected"),
+            (124, "redeem_timeout"),
             (1, "rejected"),
         ] {
             assert_eq!(
@@ -1081,9 +1207,37 @@ mod tests {
             enroll_host_failure(&HostError::Down("deadline".into()))["error"],
             "host_down"
         );
+        assert_eq!(
+            enroll_host_failure(&HostError::NoAnswer("deadline".into()))["error"],
+            "redeem_timeout"
+        );
         assert_eq!(enroll_host_failure(&refused(503))["error"], "host_down");
         assert_eq!(enroll_host_failure(&refused(500))["error"], "host_down");
         assert_eq!(enroll_host_failure(&refused(409))["error"], "rejected");
         assert_eq!(enroll_host_failure(&refused(400))["error"], "rejected");
+    }
+
+    #[test]
+    fn no_enrolment_while_one_is_redeemed() {
+        let t0 = Instant::now();
+        let mut t = EnrollTurn::new(ENROLL_EVERY);
+        assert!(t.ready(t0));
+        assert_eq!(t.take(t0), Ok(None));
+        // the redemption runs longer than the pace: the next job waits for it
+        let later = t0 + ENROLL_EVERY + Duration::from_secs(10);
+        assert!(!t.ready(later));
+        assert!(t.take(later).is_err());
+        t.done();
+        assert!(t.ready(later));
+        assert_eq!(t.take(later), Ok(Some(t0)));
+        // a turn whose claim failed is given back whole: pace and worker are free again
+        t.give_back(Some(t0));
+        assert!(t.ready(later));
+        // done early does not shorten the pace
+        let mut t = EnrollTurn::new(ENROLL_EVERY);
+        assert!(t.take(t0).is_ok());
+        t.done();
+        assert!(!t.ready(t0 + Duration::from_secs(14)));
+        assert!(t.ready(t0 + ENROLL_EVERY));
     }
 }

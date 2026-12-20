@@ -1,8 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Client of the pane host: HTTP/1.0 with JSON over a Unix socket, one request per connection.
 //!
 //! The pane host's answers are not trusted: every call has a deadline, every answer a size limit,
 //! only well-formed records are taken, error texts are cut and cleaned, at most a few calls run at
 //! once, and after a failure of the host itself the client waits before it tries again.
+//!
+//! A call that fails before its request was sent whole ([`HostError::Down`]) was not carried out.
+//! A call whose request was sent whole but which got no readable answer in time
+//! ([`HostError::NoAnswer`]) may have been carried out: the client cannot tell.
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -34,8 +39,12 @@ pub const COOL_DOWN: Duration = Duration::from_secs(15);
 /// Why a call did not succeed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostError {
-    /// The host is not reachable, too slow, or answered nonsense (or the client cools down).
+    /// The request did not reach the host whole: it is not reachable, did not take the request,
+    /// or the client cools down. The host did not act on it.
     Down(String),
+    /// The request was sent whole, but no readable answer came within the deadline (the host was
+    /// too slow, closed the connection, or answered nonsense). The host may have acted on it.
+    NoAnswer(String),
     /// The host refused: its status, its `error` and a cleaned description.
     Refused {
         status: u16,
@@ -54,6 +63,7 @@ impl std::fmt::Display for HostError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             HostError::Down(m) => write!(f, "pane host down: {m}"),
+            HostError::NoAnswer(m) => write!(f, "pane host gave no answer: {m}"),
             HostError::Refused {
                 status,
                 error,
@@ -156,30 +166,31 @@ fn parse_answer(raw: &[u8]) -> Result<(u16, Value), HostError> {
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| HostError::Down("answer without header end".into()))?;
+        .ok_or_else(|| HostError::NoAnswer("answer without header end".into()))?;
     let head = std::str::from_utf8(&raw[..split])
-        .map_err(|_| HostError::Down("header not UTF-8".into()))?;
+        .map_err(|_| HostError::NoAnswer("header not UTF-8".into()))?;
     let status = head
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| HostError::Down("no status".into()))?;
+        .ok_or_else(|| HostError::NoAnswer("no status".into()))?;
     let body = &raw[split + 4..];
     let v = if body.is_empty() {
         Value::Null
     } else {
-        serde_json::from_slice(body).map_err(|_| HostError::Down("body is no JSON".into()))?
+        serde_json::from_slice(body).map_err(|_| HostError::NoAnswer("body is no JSON".into()))?
     };
     Ok((status, v))
 }
 
-/// Reads the answer of a redemption: an exit code from 0 to 255, `joined` only as a boolean.
+/// Reads the answer of a redemption: an exit code from 0 to 255, `joined` only as a boolean. An
+/// answer without an exit code says nothing about the redemption: [`HostError::NoAnswer`].
 fn redeemed(v: &Value) -> Result<Redeemed, HostError> {
     let exit = v
         .get("exit")
         .and_then(Value::as_i64)
         .filter(|e| (0..=255).contains(e))
-        .ok_or_else(|| HostError::Down("redeem: no exit code".into()))?;
+        .ok_or_else(|| HostError::NoAnswer("redeem: no exit code".into()))?;
     Ok(Redeemed {
         exit,
         joined: v.get("joined").and_then(Value::as_bool),
@@ -247,22 +258,23 @@ impl PaneHost {
         req.push_str(&payload);
         s.write_all(req.as_bytes())
             .map_err(|e| HostError::Down(format!("write: {}", e.kind())))?;
+        // From here on the host may have taken the request: every failure is `NoAnswer`.
         let started = Instant::now();
         let mut raw = Vec::new();
         let mut buf = [0u8; 8192];
         loop {
             if started.elapsed() > deadline {
-                return Err(HostError::Down("deadline".into()));
+                return Err(HostError::NoAnswer("deadline".into()));
             }
             match s.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
                     raw.extend_from_slice(&buf[..n]);
                     if raw.len() > limit + 4096 {
-                        return Err(HostError::Down("answer too large".into()));
+                        return Err(HostError::NoAnswer("answer too large".into()));
                     }
                 }
-                Err(e) => return Err(HostError::Down(format!("read: {}", e.kind()))),
+                Err(e) => return Err(HostError::NoAnswer(format!("read: {}", e.kind()))),
             }
         }
         parse_answer(&raw)
@@ -392,7 +404,8 @@ impl PaneHost {
 
     /// Lets the pane host redeem the agent's code (home and slot as for a start, then the
     /// enroller). The code goes only into the request body; it is wiped afterwards and never
-    /// logged.
+    /// logged. [`HostError::NoAnswer`] means the code may have been redeemed: the outcome is
+    /// open. The call blocks for up to [`REDEEM_DEADLINE`].
     pub fn redeem(
         &self,
         agent: &str,
@@ -541,5 +554,77 @@ mod tests {
         assert_eq!(tidy("bad\u{1b}[31m thing\n"), "bad[31m thing");
         assert_eq!(tidy(&"x".repeat(500)).len(), 200);
         assert_eq!(quote("a b/%"), "a%20b%2F%25");
+    }
+
+    /// A pane host on a socket of its own that answers one connection with `answer` (after
+    /// reading the request); `None` closes the connection without an answer, after `hold`.
+    fn one_answer(answer: Option<&'static [u8]>, hold: Duration) -> PaneHost {
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "drone-panehost-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("ph.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                match c.read(&mut buf) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                }
+            }
+            std::thread::sleep(hold);
+            if let Some(a) = answer {
+                let _ = c.write_all(a);
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        });
+        PaneHost::new(path)
+    }
+
+    #[test]
+    fn a_request_not_sent_is_down_one_sent_without_answer_is_open() {
+        let none = std::env::temp_dir().join("drone-panehost-test-no-such-socket");
+        let r = PaneHost::new(none).call("GET", "/v1/profiles", None, MAX_ANSWER);
+        assert!(matches!(r, Err(HostError::Down(_))), "{r:?}");
+
+        let quick = Duration::from_millis(300);
+        let host = one_answer(None, Duration::from_secs(2));
+        let r = host.call_within("GET", "/v1/profiles", None, MAX_ANSWER, quick);
+        assert!(matches!(r, Err(HostError::NoAnswer(_))), "too slow: {r:?}");
+        // after a failure of the host the client cools down without sending
+        let r = host.call("GET", "/v1/profiles", None, MAX_ANSWER);
+        assert!(matches!(r, Err(HostError::Down(_))), "cooling: {r:?}");
+
+        let host = one_answer(None, Duration::ZERO);
+        let r = host.call("GET", "/v1/profiles", None, MAX_ANSWER);
+        assert!(matches!(r, Err(HostError::NoAnswer(_))), "closed: {r:?}");
+
+        let host = one_answer(Some(b"HTTP/1.0 200 OK\r\n\r\nnot json"), Duration::ZERO);
+        let r = host.call("GET", "/v1/profiles", None, MAX_ANSWER);
+        assert!(matches!(r, Err(HostError::NoAnswer(_))), "nonsense: {r:?}");
+
+        let host = one_answer(
+            Some(b"HTTP/1.0 503 Busy\r\n\r\n{\"error\":\"busy\"}"),
+            Duration::ZERO,
+        );
+        let r = host.call("GET", "/v1/profiles", None, MAX_ANSWER);
+        assert!(
+            matches!(&r, Err(HostError::Refused { status: 503, error, .. }) if error == "busy"),
+            "{r:?}"
+        );
+
+        // a redemption answered without an exit code leaves its outcome open
+        let host = one_answer(Some(b"HTTP/1.0 200 OK\r\n\r\n{}"), Duration::ZERO);
+        let r = host.redeem("alpha", 0, "x", "c0de", "kernel");
+        assert!(matches!(r, Err(HostError::NoAnswer(_))), "{r:?}");
     }
 }

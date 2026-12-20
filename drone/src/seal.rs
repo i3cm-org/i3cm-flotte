@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! The drone's sealing key: codes for its agents arrive sealed to it.
 //!
 //! A fresh P-256 key pair is made at each start; the private key lives only in memory, so a code

@@ -97,18 +97,31 @@ A fleet administrator can deliver an agent's redemption code on the page "Manage
 ([../developer/module.md](../developer/module.md#delivering-a-code)): the page seals it for the
 drone's key, and the module leaves a job `enroll`. The drone:
 
-- takes at most one job `enroll` per 15 s for its fleet; a job that comes earlier stays open and
-  is taken in its turn (the module times an open one out after 10 minutes);
-- opens the code with its private key and the agent's id, and calls the pane host's `redeem-code`
-  with the agent's slot, the account's id, the code and `via` from the claimed job (`kernel`, or
-  `gateway` for an account of the messaging module, which the pane host refuses in this version);
-  the call may take 40 s, as the pane host gives its enrolment tool 30 s;
+- takes at most one job `enroll` per 15 s for its fleet, and none while the previous redemption
+  is still running; a job that comes earlier stays open and is taken in its turn (the module
+  times an open one out after 10 minutes);
+- hands the claimed job to one worker thread, so the drone keeps taking other jobs (`keys`,
+  `screen`, `start`, `stop`) while a code is being redeemed;
+- in the worker, opens the code with its private key and the agent's id, and calls the pane
+  host's `redeem-code` with the agent's slot, the account's id, the code and `via` from the
+  claimed job (`kernel`, or `gateway` for an account of the messaging module, which the pane host
+  refuses in this version); the call may take 40 s, as the pane host gives its enrolment tool
+  30 s;
 - wipes the code after the call; it is in no log line (the log names the job, the agent and the
   enrolment tool's exit code);
-- reports the outcome: exit 0 done; 3 `code_expired`, 4 `host_down`, 5 `wrong_account`, 7
-  `not_writable`, 8 `token_lost`, 9 `rate_limited`, any other exit (2, 6, 124 when the tool was
-  killed after 30 s) `rejected`; a code it cannot open `stale_key`; the pane host down or failing
-  (5xx) `host_down`, a refusal of the pane host (4xx) `rejected`.
+- reports the outcome:
+  - exit 0: done;
+  - exit 3 `code_expired`, 4 `host_down`, 5 `wrong_account`, 7 `not_writable`, 8 `token_lost`,
+    9 `rate_limited`, any other exit (2, 6) `rejected`;
+  - exit 124 (the tool was killed after 30 s), or no answer from the pane host after the request
+    was sent: `redeem_timeout`. The outcome is open: the code may have been redeemed and the
+    token lost, so the module drops the code and the sponsor issues a new one if needed;
+  - a code it cannot open: `stale_key`;
+  - the request did not reach the pane host, or it answered 5xx: `host_down`;
+  - a refusal of the pane host (4xx): `rejected`.
+
+On SIGTERM a running redemption is abandoned: the drone does not wait, the job stays claimed and
+ages in the kernel, and the pane host's enrolment tool still runs to its end (at most 30 s).
 
 ## Exit codes
 

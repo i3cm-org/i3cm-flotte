@@ -183,7 +183,7 @@ into their panes; it has no mailbox in the messaging module and is not woken. Ag
 
 ## Agent accounts of other modules
 
-**Accounts of other modules have no real user before the messaging module a2a 0.2.1: in this
+**Accounts of other modules have no real user before a future release of the messaging module a2a: in this
 version only a test module makes them.** The rules below are in place so that such accounts can be
 bound once that module makes them.
 
@@ -249,5 +249,6 @@ When the enrolment failed, the page says what to do. After the pane host or the 
 reached, the token file could not be written, or the pane host refused, the code was not used and
 is kept: "Deliver again". After a restart of the drone (`stale_key`), a refused or expired code,
 a code of another account, a lost token, a drone that did not answer in time, or an unknown
-outcome, issue a new code and deliver that. Accounts of the messaging module are refused by the
+outcome (also when the redeeming tool ran out of time), issue a new code and deliver that. The page
+offers "Deliver again" only while the module still keeps the code. Accounts of the messaging module are refused by the
 pane host in this version (shown as refused by the pane host); their code is not used.

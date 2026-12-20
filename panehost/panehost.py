@@ -20,7 +20,8 @@ input only (never in its arguments, environment or a file). ``via`` names the
 way the account redeems: ``kernel`` runs the enroller against the configured
 kernel; ``gateway`` is refused, as this version has no gateway setting. The
 answer is the enroller's exit code, or 124 when it did not end within 30 s
-and was killed; it never holds the code or the token.
+and was killed (then the outcome is open: the code may have been redeemed at
+the kernel and the token lost); it never holds the code or the token.
 
 Every call that touches a pane names the agent and the ``paneRef`` the caller
 last saw: ``<server-pid>:<session-id>:<created>:<pane-id>``. If the agent's
@@ -61,7 +62,7 @@ REGISTER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "register.py
 REGISTER_TIMEOUT = 10.0
 ENROLL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "enroll.py")
 ENROLL_TIMEOUT = 30.0
-ENROLL_KILLED = 124            # the exit answered when the enroller did not end within its time
+ENROLL_KILLED = 124            # the enroller did not end within its time: the outcome is open, not a refusal
 CODE_RE = re.compile(r"[!-~]{1,512}")
 VIAS = ("kernel", "gateway")
 JOINED_RE = re.compile(r"joined=(true|false)")
