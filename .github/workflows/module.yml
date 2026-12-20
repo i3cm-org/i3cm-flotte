@@ -5,15 +5,14 @@
 # the module (unsigned); the job release signs the package on a GitHub-hosted runner and attaches
 # it to the tag's release (only for a commit on the default branch).
 #
-# The module needs kernel 0.12.7 (WIT i3cm:module@0.11.0: pane routes, `directOnly`, `humanOnly`,
-# `secretResult`, agent accounts of a module that its carrier deletes, the frame that opens pages
-# by level, `i3cm op`); its tests run against a kernel mock, and its checks have also run against
-# a real kernel 0.12.7. The shared workflow runs typecat against v0.12.7 (`typecat: true`,
-# `kernel-ref`): it fails on any error. It does not compare warnings, so the job `typecat` below
-# stays, against the same release: it allows only the errors listed in
+# The module needs kernel 0.12.8 and the module tasks 0.7.0-alpha.11 or newer (the part type
+# tasks:Task with `role`). typecat runs against v0.12.8 with the tasks package (`module-deps`,
+# pinned by its sha256). The shared workflow fails on any error but does not compare warnings, so
+# the job `typecat` below stays: it allows only the errors listed in
 # tests/typecat/expected-errors.txt (none) and only the warnings listed in
-# tests/typecat/expected-warnings.txt; on a tag it must pass without errors. Drop the job once the shared workflow takes a list of expected warnings. The job `ui`
-# runs against v0.12.7 too.
+# tests/typecat/expected-warnings.txt; on a tag it must pass without errors. The job `catalog`
+# checks that the module's writes of tasks:Task name exactly the attributes and ends of the
+# pinned tasks catalog.
 name: module
 
 on:
@@ -28,18 +27,18 @@ permissions:
 jobs:
   ci:
     # pinned to a commit of i3cm-org/.github, like the release job below
-    uses: i3cm-org/.github/.github/workflows/push.yml@b0868fb7cfd1a143b971e751e7f50104a619c8ca
+    uses: i3cm-org/.github/.github/workflows/push.yml@b52aea1ae3a13e04781df6f322322d20a4ed99de
     with:
       kind: module
       public: true                       # public repository: never the self-hosted runners
       tag-runner: github
       rust-toolchain: stable
       typecat: true
-      # v0.12.7, the minimum kernel
-      kernel-ref: 4e234f9bddc0d2b6b7975790cfbe872b178411ca
-      # The package with the kernel's own start checks (kernel-check, in the kernel image v0.12.8)
-      # needs a newer shared workflow and a kernel image that can be pulled without credentials;
-      # it joins once both are there. Until then: typecat against v0.12.8 below.
+      # v0.12.8, the minimum kernel
+      kernel-ref: a50a5a0cdf703160b26016616186de8ee46e6e95
+      # the required module tasks, the same package as in the jobs typecat and catalog below
+      module-deps: |
+        https://github.com/i3cm-org/i3cm-tasks/releases/download/v0.7.0-alpha.11/tasks-0.7.0-alpha.11.tar.gz 1dbbc0d0c70160b684bdf82280664aa1dcfd272a7f1182db43db2c8b2c94126a
       test-command: cargo test --locked -p flotte-logic
       clippy-args: -p flotte-logic --all-targets -- -D warnings
 
@@ -52,9 +51,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # v0.12.7, the minimum kernel, and v0.12.8
+        # v0.12.8, the minimum kernel
         include:
-          - { kernel: v0.12.7, ref: 4e234f9bddc0d2b6b7975790cfbe872b178411ca }
           - { kernel: v0.12.8, ref: a50a5a0cdf703160b26016616186de8ee46e6e95 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -72,7 +70,7 @@ jobs:
           node tests/ui/run.mjs .i3cm-kernel
 
   typecat:
-    # typecat against kernel v0.12.7, the minimum kernel, and v0.12.8. Errors listed in tests/typecat/expected-errors.txt
+    # typecat against kernel v0.12.8, the minimum kernel, with the tasks package. Errors listed in tests/typecat/expected-errors.txt
     # (kernel parts the module is built ahead of) are allowed on branches; any other error, or a
     # warning not in tests/typecat/expected-warnings.txt, fails. A tag needs no error at all.
     name: typecat (${{ matrix.kernel }})
@@ -82,9 +80,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # v0.12.7, the minimum kernel, and v0.12.8
+        # v0.12.8, the minimum kernel
         include:
-          - { kernel: v0.12.7, ref: 4e234f9bddc0d2b6b7975790cfbe872b178411ca }
           - { kernel: v0.12.8, ref: a50a5a0cdf703160b26016616186de8ee46e6e95 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -97,10 +94,44 @@ jobs:
         with:
           node-version: 22
       - name: typecat check against expected errors and warnings
+        env:
+          TASKS_URL: https://github.com/i3cm-org/i3cm-tasks/releases/download/v0.7.0-alpha.11/tasks-0.7.0-alpha.11.tar.gz
+          TASKS_SHA256: 1dbbc0d0c70160b684bdf82280664aa1dcfd272a7f1182db43db2c8b2c94126a
         run: |
           (cd .i3cm-kernel/tools/typecat && npm ci --no-audit --no-fund)
-          node .i3cm-kernel/tools/typecat/typecat.mjs check .i3cm-kernel/types --module . --server none > "$RUNNER_TEMP/typecat.json" || true
+          f="$RUNNER_TEMP/$(basename "$TASKS_URL")"
+          curl -fsSL --proto '=https' -o "$f" "$TASKS_URL"
+          echo "$TASKS_SHA256  $f" | sha256sum -c -
+          node .i3cm-kernel/tools/typecat/typecat.mjs check .i3cm-kernel/types --module "$f" --module . --server none > "$RUNNER_TEMP/typecat.json" || true
           node tests/typecat/compare.mjs "$RUNNER_TEMP/typecat.json" ${{ github.ref_type == 'tag' && '--strict' || '' }}
+
+  catalog:
+    # The module's writes of tasks:Task follow the pinned tasks catalog (tests/catalog/check.mjs).
+    name: catalog
+    # public repository: GitHub-hosted runners only, never the self-hosted ones
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: i3cm-org/i3cm-base
+          ref: a50a5a0cdf703160b26016616186de8ee46e6e95 # v0.12.8
+          path: .i3cm-kernel
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Catalog with tasks, and the module's task writes against it
+        env:
+          TASKS_URL: https://github.com/i3cm-org/i3cm-tasks/releases/download/v0.7.0-alpha.11/tasks-0.7.0-alpha.11.tar.gz
+          TASKS_SHA256: 1dbbc0d0c70160b684bdf82280664aa1dcfd272a7f1182db43db2c8b2c94126a
+        run: |
+          (cd .i3cm-kernel/tools/typecat && npm ci --no-audit --no-fund)
+          f="$RUNNER_TEMP/$(basename "$TASKS_URL")"
+          curl -fsSL --proto '=https' -o "$f" "$TASKS_URL"
+          echo "$TASKS_SHA256  $f" | sha256sum -c -
+          node .i3cm-kernel/tools/typecat/typecat.mjs .i3cm-kernel/types --module "$f" --module . --out "$RUNNER_TEMP/catalog.json"
+          node tests/catalog/check.mjs "$RUNNER_TEMP/catalog.json"
 
   package:
     # The package as the release packs it carries nothing of the test modules under tests/, and the
@@ -126,9 +157,9 @@ jobs:
 
   release:
     # only for a version tag, and only once every check of the run has passed
-    needs: [ci, ui, typecat, package]
+    needs: [ci, ui, typecat, catalog, package]
     if: github.ref_type == 'tag' && github.event_name == 'push'
-    uses: i3cm-org/.github/.github/workflows/release.yml@b0868fb7cfd1a143b971e751e7f50104a619c8ca
+    uses: i3cm-org/.github/.github/workflows/release.yml@b52aea1ae3a13e04781df6f322322d20a4ed99de
     permissions:
       contents: write
       packages: write                    # the shared release workflow requests it for its image job
