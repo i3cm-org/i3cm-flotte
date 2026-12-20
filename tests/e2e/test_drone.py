@@ -7,10 +7,12 @@ Each test starts the kernel mock (``MOCK_KERNEL``, default ``flotte-mock-kernel`
 people of the tenant through the mock's HTTP API only. The agent registers its pane with its own
 token (``POST /v1/orders``), as the pane host's helper does before the program starts; the
 enrolment tool (``ENROLL``, default ``i3cm-flotte-enroll``) leaves that token in the agent's home.
+Codes delivered sealed for the drone's key are sealed here with ``python3-cryptography``.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shlex
@@ -25,6 +27,7 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MOCK = shlex.split(os.environ.get("MOCK_KERNEL", "flotte-mock-kernel"))
 PANEHOST = shlex.split(os.environ.get("PANEHOST", "i3cm-flotte-panehost"))
@@ -679,6 +682,241 @@ class RegistrationTests(World):
         status, v = self.http.call("GET", f"/v1/objects/{self.agent_account['id']}", token=self.admin["token"])
         self.assertEqual(status, 200, v)
         self.assertTrue(self.valid(self.agent_account["token"]))
+
+
+try:
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    HAVE_CRYPTO = True
+except ImportError:  # pragma: no cover - the test image carries it
+    HAVE_CRYPTO = False
+
+
+def seal(seal_key_b64: str, agent_id: str, code: str) -> str:
+    """Seals a code for the drone's key as the page does: an ephemeral P-256 key, ECDH, HKDF-SHA-256
+    (empty salt, info "i3cm-flotte seal v1"), AES-256-GCM with the agent's id as additional data."""
+    public = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), base64.b64decode(seal_key_b64))
+    ephemeral = ec.generate_private_key(ec.SECP256R1())
+    shared = ephemeral.exchange(ec.ECDH(), public)
+    key = HKDF(algorithm=hashes.SHA256(), length=32, salt=b"", info=b"i3cm-flotte seal v1").derive(shared)
+    nonce = os.urandom(12)
+    sealed = AESGCM(key).encrypt(nonce, code.encode("utf-8"), agent_id.encode("utf-8"))
+    point = ephemeral.public_key().public_bytes(serialization.Encoding.X962,
+                                                serialization.PublicFormat.UncompressedPoint)
+    return base64.b64encode(point + nonce + sealed).decode("ascii")
+
+
+class HoldingKernel:
+    """A forwarder in front of the kernel mock that can hold redemptions for a while (at most 8 s,
+    below the enroller's own time limit), so a test can act while an enrolment job is claimed."""
+
+    def __init__(self, target: str):
+        self.target = target
+        self.hold = False
+        self.waiting = threading.Event()
+        self.release = threading.Event()
+        proxy = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _forward(self):
+                size = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(size) if size else None
+                if self.path == "/v1/invitations/redeem" and proxy.hold:
+                    proxy.waiting.set()
+                    proxy.release.wait(8)
+                req = urllib.request.Request(proxy.target + self.path, data=body, method=self.command)
+                for k in ("Content-Type", "Authorization", "X-I3cm-Request", "Idempotency-Key"):
+                    if self.headers.get(k):
+                        req.add_header(k, self.headers[k])
+                try:
+                    with urllib.request.urlopen(req, timeout=30) as r:
+                        status, data = r.status, r.read()
+                except urllib.error.HTTPError as e:
+                    status, data = e.code, e.read()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = do_PUT = do_DELETE = _forward
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.release.set()
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@unittest.skipUnless(HAVE_CRYPTO, "python3-cryptography not installed")
+class EnrolmentTests(World):
+    """A code sealed for the drone's key: delivered through the module, opened by the drone,
+    redeemed by the pane host's enroller in the agent's home."""
+
+    files_with = RegistrationTests.files_with
+
+    def seal_key(self) -> str:
+        status, v = self.http.call("GET", f"/v1/objects/{self.fleet}", token=self.admin["token"])
+        self.assertEqual(status, 200, v)
+        key = v["parts"][0]["attributes"].get("sealKey")
+        self.assertTrue(key, "the drone registered a sealing key")
+        raw = base64.b64decode(key)
+        self.assertEqual((len(raw), raw[0]), (65, 4), "an uncompressed P-256 point")
+        return key
+
+    def agent_attrs(self, agent_id) -> dict:
+        status, v = self.http.call("GET", f"/v1/objects/{agent_id}", token=self.admin["token"])
+        self.assertEqual(status, 200, v)
+        attrs = {}
+        for part in v["parts"]:
+            attrs.update(part.get("attributes") or {})
+        return attrs
+
+    def new_agent(self, name):
+        r = self.ok(self.admin, "addAgent", {"fleet": self.fleet, "name": name, "profile": "shell"})
+        acct = self.ok(self.admin, "createAccount", {"agent": r["agent"]})["account"]
+        code = self.ok(self.admin, "issueCode", {"agent": r["agent"]})["code"]
+        return r, acct, code
+
+    def wait_enroll(self, agent_id, want, timeout=40.0):
+        if not wait_for(lambda: (self.entry(agent_id) or {}).get("enroll") == want, timeout):
+            self.fail(f"enroll never became {want}: {self.entry(agent_id)}\n"
+                      f"drone: {self.output(self.drone_proc)}\npane host: {self.output(self.panehost)}")
+        return self.entry(agent_id)
+
+    def enroll_jobs(self) -> list[dict]:
+        status, v = self.http.call("GET", "/v1/types/flotte:Job/objects?limit=500", token=self.drone["token"])
+        self.assertEqual(status, 200, v)
+        ids = [o["id"] for o in v]
+        if not ids:
+            return []
+        status, v = self.http.call("POST", "/v1/objects/batch", {"ids": ids}, token=self.drone["token"])
+        self.assertEqual(status, 200, v)
+        jobs = [o["parts"][0]["attributes"] for o in v["objects"]]
+        return [j for j in jobs if j.get("kind") == "enroll"]
+
+    def token_file(self, name) -> str:
+        return os.path.join(self.homes, name, ".config", "i3cm", "token")
+
+    def test_a_sealed_code_is_redeemed_in_the_agents_home(self):
+        self.drone_proc = self.running_drone()
+        r, acct, code = self.new_agent("nu")
+        self.assertFalse(os.path.exists(os.path.join(self.homes, "nu")), "no home before the code")
+        argv = Cmdlines()
+        try:
+            self.ok(self.admin, "deliverCode", {"agent": r["agent"], "sealed": seal(self.seal_key(), r["agent"], code)})
+            entry = self.wait_enroll(r["agent"], "enrolled")
+        finally:
+            seen = argv.stop()
+        self.assertFalse(entry.get("enrollError"), entry)
+        self.assertFalse(entry.get("codeWaiting"), entry)
+        attrs = self.agent_attrs(r["agent"])
+        self.assertEqual((attrs.get("enroll"), attrs.get("sealedCode") or ""), ("enrolled", ""), attrs)
+        # the token in the agent's home, 0600, valid for the agent's account
+        path = self.token_file("nu")
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        with open(path, encoding="ascii") as fh:
+            token = fh.read()
+        status, v = self.http.call("GET", "/v1/ui/pages", token=token)
+        self.assertEqual(status, 200, v)
+        # the code was used: it is refused now
+        status, v = self.http.call("POST", "/v1/invitations/redeem", {"secret": code},
+                                   headers={"X-I3cm-Request": "1"})
+        self.assertEqual(status, 401, v)
+        # home and slot as a start makes them: the agent starts
+        self.ok(self.op, "startSession", {"agent": r["agent"]})
+        self.wait_state(self.op, r["session"], "running")
+        # neither code nor token anywhere else
+        status, dump = self.http.call("GET", "/mock/dump")
+        self.assertEqual(status, 200)
+        places = {"objects, versions and audit": json.dumps(dump), "process arguments": seen}
+        places.update({f"log {i}": self.output(p) for i, p in enumerate(self.procs)})
+        for where, text in places.items():
+            self.assertNotIn(code, text, f"the code in {where}")
+            self.assertNotIn(token, text, f"the token in {where}")
+        self.assertEqual(self.files_with(code), [])
+        self.assertEqual(self.files_with(token), [os.path.join("homes", "nu", ".config", "i3cm", "token")])
+
+    def test_a_code_sealed_for_another_agent_is_a_stale_key(self):
+        self.drone_proc = self.running_drone()
+        r, acct, code = self.new_agent("xi")
+        other = "0190a0b0-0000-7000-8000-0000000000ff"
+        self.ok(self.admin, "deliverCode", {"agent": r["agent"], "sealed": seal(self.seal_key(), other, code)})
+        entry = self.wait_enroll(r["agent"], "failed")
+        self.assertEqual(entry.get("enrollError"), "stale_key", entry)
+        self.assertEqual(self.agent_attrs(r["agent"]).get("sealedCode") or "", "")
+        # the pane host was not asked: no home, and the code is still good
+        self.assertFalse(os.path.exists(os.path.join(self.homes, "xi")))
+        self.assertNotIn("redeem-code", self.output(self.panehost))
+        status, v = self.http.call("POST", "/v1/invitations/redeem", {"secret": code},
+                                   headers={"X-I3cm-Request": "1"})
+        self.assertEqual(status, 200, v)
+
+    def test_a_code_sealed_before_a_restart_is_a_stale_key(self):
+        p = self.running_drone()
+        key = self.seal_key()
+        r, acct, code = self.new_agent("omicron")
+        p.send_signal(signal.SIGTERM)
+        self.assertEqual(p.wait(5), 0, self.output(p))
+        self.ok(self.admin, "deliverCode", {"agent": r["agent"], "sealed": seal(key, r["agent"], code)})
+        self.drone_proc = self.start_drone()
+        entry = self.wait_enroll(r["agent"], "failed")
+        self.assertEqual(entry.get("enrollError"), "stale_key", entry)
+        self.assertNotEqual(self.seal_key(), key, "a new key at each start")
+
+    def test_remove_while_an_enrolment_runs_and_while_it_waits(self):
+        # the pane host's enroller reaches the kernel through a forwarder that can hold it
+        holding = HoldingKernel(self.http.base)
+        self.addCleanup(holding.close)
+        self.panehost.terminate()
+        self.panehost.wait(5)
+        self.panehost = self.start(PANEHOST + ["--socket", self.socket, "--homes", self.homes,
+                                               "--profiles", os.path.join(self.tmp, "profiles.json"),
+                                               "--kernel", holding.url, "--tenant", "test"], "panehost2.log")
+        self.assertTrue(wait_for(lambda: self.http_socket_up()), "the pane host did not come up again")
+        self.drone_proc = self.running_drone()
+        r, acct, code = self.new_agent("pi")
+        holding.hold = True
+        self.ok(self.admin, "deliverCode", {"agent": r["agent"], "sealed": seal(self.seal_key(), r["agent"], code)})
+        self.assertTrue(holding.waiting.wait(30), self.output(self.drone_proc))
+        # the job is claimed and the enroller runs: the agent cannot be removed now
+        status, v = self.call(self.admin, "removeAgent", {"agent": r["agent"]})
+        self.assertEqual((status, v.get("error_id")), (409, "flotte.enroll_pending"), v)
+        holding.release.set()
+        self.wait_enroll(r["agent"], "enrolled")
+        self.assertTrue(os.path.isfile(self.token_file("pi")))
+
+        # a job still open (the drone is down) is closed by the removal
+        self.drone_proc.send_signal(signal.SIGTERM)
+        self.assertEqual(self.drone_proc.wait(5), 0, self.output(self.drone_proc))
+        r2, _, code2 = self.new_agent("rho")
+        self.ok(self.admin, "deliverCode", {"agent": r2["agent"], "sealed": seal(self.seal_key(), r2["agent"], code2)})
+        before = len([j for j in self.enroll_jobs() if j.get("state") == "open"])
+        self.assertEqual(before, 1)
+        self.ok(self.admin, "removeAgent", {"agent": r2["agent"]})
+        jobs = self.enroll_jobs()
+        self.assertFalse([j for j in jobs if j.get("state") == "open"], jobs)
+        self.assertIn(("failed", "rejected"), [(j.get("state"), j.get("error")) for j in jobs], jobs)
+
+    def http_socket_up(self) -> bool:
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(2)
+        try:
+            s.connect(self.socket)
+            s.sendall(b"GET /v1/health HTTP/1.0\r\n\r\n")
+            return s.recv(16).startswith(b"HTTP/1.0 200")
+        except OSError:
+            return False
+        finally:
+            s.close()
 
 
 if __name__ == "__main__":

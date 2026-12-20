@@ -1,6 +1,6 @@
 [package]
 name = "i3cm-flotte-drone"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -13,6 +13,14 @@ description = "Control part of a fleet drone: carries jobs of the fleet module t
 flotte-logic = { path = "../ops/logic" }
 i3cm-core-client = { git = "https://github.com/i3cm-org/i3cm-base.git", rev = "2fe922f54de3d4a3a858715732aa16babc340f7d" }
 serde_json = "1"
+# opening sealed codes: P-256 ECDH, HKDF-SHA-256, AES-256-GCM (RustCrypto)
+aes-gcm = "0.10"
+base64 = "0.22"
+hkdf = "0.12"
+p256 = { version = "0.13", features = ["ecdh"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+sha2 = "0.10"
+zeroize = "1"
 
 [profile.release]
 opt-level = "s"

@@ -5,7 +5,8 @@ They start the pane host as a separate program and speak to it only over its
 Unix socket. They never import the pane host's code, so they hold for any
 implementation of the protocol. The program is taken from the environment
 variable PANEHOST (default ``i3cm-flotte-panehost``), the enrolment tool from
-ENROLL (default ``i3cm-flotte-enroll``); tmux must be installed. A small fake
+ENROLL (default ``i3cm-flotte-enroll``), the watcher from WAIT (default
+``i3cm-flotte-wait``); tmux must be installed. A small fake
 kernel on 127.0.0.1 answers the agents' registration and the redemption of codes.
 
 Every test runs its own pane host with its own socket, homes and profiles in a
@@ -31,6 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PANEHOST = shlex.split(os.environ.get("PANEHOST", "i3cm-flotte-panehost"))
 ENROLL = shlex.split(os.environ.get("ENROLL", "i3cm-flotte-enroll"))
+WAIT = shlex.split(os.environ.get("WAIT", "i3cm-flotte-wait"))
 # a marker in place of a real token: it must appear nowhere but in the token file and the
 # Authorization header the fake kernel receives
 CANARY = "canary-token-7f3a9c1e"
@@ -304,10 +306,12 @@ class ProtocolBasics(Base):
         self.assertEqual(self.ph.call("POST", "/v1/agents/alpha/wake")[0], 409)
         self.assertFalse(os.path.lexists(target))
 
-    def test_redeem_code_not_yet_available(self):
-        self.ph.start("alpha", 0, "idle")
-        status, out = self.ph.call("PUT", "/v1/agents/alpha/redeem-code", {"code": "x"})
-        self.assertEqual((status, out["error"]), (501, "not_implemented"))
+    def test_redeem_code_without_a_kernel_address(self):
+        status, out = self.ph.call("PUT", "/v1/agents/alpha/redeem-code",
+                                   {"slot": 0, "account": ACCOUNT_ID, "code": "inv_code-1", "via": "kernel"})
+        self.assertEqual((status, out["error"]), (409, "no_kernel"))
+        self.assertFalse(os.path.exists(self.ph.home("alpha")))
+        self.assertEqual(self.ph.call("GET", "/v1/agents/alpha/redeem-code")[0], 405)
 
 
 class SlotRegistry(Base):
@@ -1013,6 +1017,208 @@ class Enrolment(unittest.TestCase):
         self.assertNotIn("secret-looking-code-9", proc.stdout + proc.stderr)
         proc = self.enroll("--acc", ACCOUNT_ID)
         self.assertEqual(proc.returncode, 2, "no abbreviated options")
+
+
+CODE = "inv_canary-code-4e81b2"
+
+
+def _processes() -> list[tuple[str, str, bytes]]:
+    """Command line and environment of every process that can be read."""
+    out = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                cmdline = fh.read().replace(b"\0", b" ").decode("utf-8", "replace")
+        except OSError:
+            continue
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as fh:
+                environ = fh.read()
+        except OSError:
+            environ = b""
+        out.append((pid, cmdline, environ))
+    return out
+
+
+@unittest.skipUnless(TMUX, "tmux not installed")
+class RedeemCode(unittest.TestCase):
+    """PUT /v1/agents/{agent}/redeem-code: home and slot, then the enroller with the code on stdin."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ph")
+        self.kernel = FakeKernel()
+        self.ph = PaneHostProcess(self.tmp, extra=["--kernel", self.kernel.url])
+
+    def tearDown(self):
+        self.ph.stop()
+        self.kernel.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def redeem(self, agent="alpha", **fields) -> tuple[int, dict]:
+        body = {"slot": 0, "account": ACCOUNT_ID, "code": CODE, "via": "kernel", **fields}
+        body = {k: v for k, v in body.items() if v is not None}
+        status, out = self.ph.call("PUT", f"/v1/agents/{agent}/redeem-code", body)
+        self.assertNotIn(CODE, json.dumps(out), "the code is never in an answer")
+        return status, out
+
+    def redemptions(self) -> list:
+        return [r for r in self.kernel.requests if r[1] == "/v1/invitations/redeem"]
+
+    def files_with(self, marker: str) -> list[str]:
+        found = []
+        for root, _, files in os.walk(self.tmp):
+            for name in files:
+                path = os.path.join(root, name)
+                try:
+                    if stat.S_ISREG(os.lstat(path).st_mode):
+                        with open(path, "rb") as fh:
+                            if marker.encode() in fh.read():
+                                found.append(os.path.relpath(path, self.tmp))
+                except OSError:
+                    pass
+        return found
+
+    def test_redeems_into_a_new_home_and_slot(self):
+        self.kernel.redeem = (200, {"account": ACCOUNT_ID, "token": CANARY, "expires": "2027-03-01T00:00:00Z"})
+        seen: list[tuple[str, str, bytes]] = []
+        # while the enroller waits for the kernel's answer, every process is looked at
+        self.kernel.on_redeem = lambda: seen.extend(_processes())
+        self.assertFalse(os.path.exists(self.ph.home("alpha")))
+        status, out = self.redeem()
+        self.assertEqual((status, out), (200, {"exit": 0}), self.ph.output())
+        # home and slot as a start makes them
+        s = self.ph.session("alpha")
+        self.assertEqual((s["slot"], s["state"], s["paneRef"]), (0, "stopped", None))
+        token = os.path.join(self.ph.home("alpha"), ".config", "i3cm", "token")
+        self.assertEqual(stat.S_IMODE(os.stat(token).st_mode), 0o600)
+        with open(token, encoding="ascii") as fh:
+            self.assertEqual(fh.read(), CANARY)
+        # the code reached the kernel through the enroller's standard input only
+        self.assertEqual(len(self.redemptions()), 1)
+        self.assertEqual(self.redemptions()[0][3], {"secret": CODE})
+        enrollers = [c for _, c, _ in seen if "--account" in c and ACCOUNT_ID in c]
+        self.assertTrue(enrollers, "the enroller was running while the kernel answered")
+        for cmdline in enrollers:
+            self.assertIn("--agent alpha", cmdline)
+            self.assertNotIn("--gateway", cmdline, "via kernel: no gateway")
+        for _, cmdline, environ in seen:
+            self.assertNotIn(CODE, cmdline, "the code in a command line")
+            self.assertNotIn(CODE.encode(), environ, "the code in an environment")
+        self.assertNotIn(CODE, self.ph.output())
+        self.assertNotIn(CANARY, self.ph.output())
+        self.assertEqual(self.files_with(CODE), [], "the code in a file")
+        self.assertEqual(self.files_with(CANARY), [os.path.join("homes", "alpha", ".config", "i3cm", "token")])
+        # the agent starts in the slot it has
+        status, out = self.ph.call("POST", "/v1/sessions", {"agent": "alpha", "slot": 0, "profile": "idle"})
+        self.assertEqual(status, 200, out)
+
+    def test_slots_are_kept(self):
+        self.kernel.redeem = (401, {"error_id": "invitation.used"})
+        self.assertEqual(self.redeem(), (200, {"exit": 3}))
+        # an existing home of the same agent is fine
+        self.assertEqual(self.redeem(), (200, {"exit": 3}))
+        status, out = self.redeem("beta")
+        self.assertEqual((status, out["error"]), (409, "slot_taken"))
+        self.assertFalse(os.path.exists(self.ph.home("beta")))
+        status, out = self.redeem(slot=1)
+        self.assertEqual((status, out["error"]), (409, "slot_mismatch"))
+        status, out = self.ph.call("POST", "/v1/sessions", {"agent": "beta", "slot": 0, "profile": "idle"})
+        self.assertEqual((status, out["error"]), (409, "slot_taken"))
+        self.assertEqual(len(self.redemptions()), 2)
+
+    def test_via_is_required_and_gateway_is_refused(self):
+        for via in (None, "", "Kernel", "other", 1):
+            status, out = self.redeem(via=via)
+            self.assertEqual((status, out["error"]), (400, "invalid"), via)
+        status, out = self.redeem(via="gateway")
+        self.assertEqual((status, out["error"]), (409, "no_gateway"))
+        self.assertIn("gateway", out["description"])
+        self.assertEqual(self.redemptions(), [], "the enroller did not run")
+        self.assertFalse(os.path.exists(self.ph.home("alpha")))
+
+    def test_refused_input(self):
+        for fields in ({"code": ""}, {"code": "with space"}, {"code": "line\nbreak"}, {"code": "x" * 513},
+                       {"code": 5}, {"code": None}, {"account": "not-an-id"}, {"account": None},
+                       {"slot": -1}, {"slot": True}, {"slot": "0"}, {"slot": None}, {"extra": 1}):
+            status, out = self.redeem(**fields)
+            self.assertEqual((status, out["error"]), (400, "invalid"), fields)
+        status, out = self.redeem("Bad_Name")
+        self.assertEqual(status, 400)
+        status, out = self.redeem(slot=10)
+        self.assertEqual((status, out["error"]), (409, "limit"))
+        self.assertEqual(self.redemptions(), [])
+        self.assertEqual(os.listdir(self.ph.homes), [".panehost"])
+        self.assertNotIn(CODE, self.ph.output())
+
+    def test_exit_codes_are_passed_on(self):
+        self.kernel.redeem = (200, {"account": OTHER_ID, "token": CANARY, "expires": "2027-03-01T00:00:00Z"})
+        self.assertEqual(self.redeem(), (200, {"exit": 5}))
+        self.assertFalse(os.path.exists(os.path.join(self.ph.home("alpha"), ".config", "i3cm", "token")))
+        self.kernel.close()
+        self.assertEqual(self.redeem(), (200, {"exit": 4}))
+        self.assertNotIn(CANARY, self.ph.output())
+
+
+@unittest.skipUnless(TMUX, "tmux not installed")
+class Watcher(unittest.TestCase):
+    """i3cm-flotte-wait takes the wake file the pane host leaves in the agent's home."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="wt")
+        self.home = os.path.join(self.tmp, "home")
+        os.makedirs(os.path.join(self.home, ".i3cm-flotte"), 0o700)
+        self.wake = os.path.join(self.home, ".i3cm-flotte", "wake")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def env(self, home=None) -> dict:
+        return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": home or self.home}
+
+    def wait(self, *args, home=None):
+        return subprocess.run([*WAIT, *args], capture_output=True, text=True, timeout=20, env=self.env(home))
+
+    def test_wake_file_present(self):
+        open(self.wake, "w").close()
+        proc = self.wait("--timeout", "5")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(os.path.exists(self.wake), "the wake file is taken")
+
+    def test_timeout(self):
+        began = time.monotonic()
+        proc = self.wait("--timeout", "1")
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertGreaterEqual(time.monotonic() - began, 1)
+
+    def test_wake_while_waiting(self):
+        p = subprocess.Popen([*WAIT, "--timeout", "20"], env=self.env())
+        try:
+            time.sleep(0.5)
+            self.assertIsNone(p.poll())
+            open(self.wake, "w").close()
+            self.assertEqual(p.wait(5), 0)
+            self.assertFalse(os.path.exists(self.wake))
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+
+    def test_wrong_call(self):
+        self.assertEqual(self.wait("--timeout", "soon").returncode, 1)
+        self.assertEqual(self.wait("extra").returncode, 1)
+
+    def test_the_pane_hosts_wake_reaches_the_watcher(self):
+        ph = PaneHostProcess(self.tmp)
+        try:
+            ph.start("alpha", 0, "idle")
+            self.assertEqual(ph.call("POST", "/v1/agents/alpha/wake")[0], 200)
+            proc = self.wait("--timeout", "5", home=ph.home("alpha"))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertFalse(os.path.exists(os.path.join(ph.home("alpha"), ".i3cm-flotte", "wake")))
+        finally:
+            ph.stop()
 
 
 if __name__ == "__main__":

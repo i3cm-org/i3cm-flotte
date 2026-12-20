@@ -11,7 +11,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use i3cm_flotte_drone::{Config, Drone, EXIT_USAGE, LIST_EVERY, Stop, log};
+use i3cm_flotte_drone::{Config, DEFERRED_EVERY, Drone, EXIT_USAGE, LIST_EVERY, Stop, log};
 
 fn usage() -> ! {
     eprintln!("usage: i3cm-flotte-drone --server URL --token-file FILE");
@@ -120,6 +120,14 @@ fn main() {
                 end(stop);
             }
             std::thread::sleep(LIST_EVERY);
+        }
+    });
+    // enrolment jobs that came before their turn are taken when it comes
+    let pacer = drone.clone();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(DEFERRED_EVERY);
+            pacer.retry_deferred();
         }
     });
     let mut after = None;

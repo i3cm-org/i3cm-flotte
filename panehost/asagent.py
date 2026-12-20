@@ -32,10 +32,16 @@ class AsAgent:
             raise ValueError("home must be an absolute path")
         self.home = home
 
-    def run(self, argv: list[str], env: dict[str, str], timeout: float) -> subprocess.CompletedProcess:
-        """Run a program for the agent, in its home, with exactly ``env``."""
+    def run(self, argv: list[str], env: dict[str, str], timeout: float,
+            input: bytes | None = None) -> subprocess.CompletedProcess:
+        """Run a program for the agent, in its home, with exactly ``env``; ``input`` (a secret such
+        as a code) goes only to its standard input, never to its arguments, environment or a file.
+        After ``timeout`` the program is killed."""
+        if input is None:
+            return subprocess.run(argv, capture_output=True, timeout=timeout, env=env, cwd=self.home,
+                                  stdin=subprocess.DEVNULL)
         return subprocess.run(argv, capture_output=True, timeout=timeout, env=env, cwd=self.home,
-                              stdin=subprocess.DEVNULL)
+                              input=input)
 
     def prepare(self) -> None:
         """The pane host's directory in the home, with a private temporary directory."""

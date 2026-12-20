@@ -14,6 +14,14 @@ agent's own account with the agent's own token. The client gives only the
 kernel's ids of the session and of the account; the pane host never reads the
 token and never gets it in an answer.
 
+``PUT /v1/agents/{agent}/redeem-code`` makes the agent's home and slot as a
+start does and runs ``enroll.py`` for the agent with the code on its standard
+input only (never in its arguments, environment or a file). ``via`` names the
+way the account redeems: ``kernel`` runs the enroller against the configured
+kernel; ``gateway`` is refused, as this version has no gateway setting. The
+answer is the enroller's exit code, or 124 when it did not end within 30 s
+and was killed; it never holds the code or the token.
+
 Every call that touches a pane names the agent and the ``paneRef`` the caller
 last saw: ``<server-pid>:<session-id>:<created>:<pane-id>``. If the agent's
 pane is no longer that pane (the session was restarted), the call fails with
@@ -51,6 +59,12 @@ SERVER_RE = re.compile(r"https?://[!-~]{1,200}")
 TENANT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 REGISTER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "register.py")
 REGISTER_TIMEOUT = 10.0
+ENROLL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "enroll.py")
+ENROLL_TIMEOUT = 30.0
+ENROLL_KILLED = 124            # the exit answered when the enroller did not end within its time
+CODE_RE = re.compile(r"[!-~]{1,512}")
+VIAS = ("kernel", "gateway")
+JOINED_RE = re.compile(r"joined=(true|false)")
 REGISTER_REASONS = ("no_token", "unreachable", "refused")
 DEFAULT_MAX_AGENTS = 10
 REQUEST_TIMEOUT = 10
@@ -262,25 +276,11 @@ class PaneHost:
         for value in (session, account):
             if value is not None and not (isinstance(value, str) and ID_RE.fullmatch(value)):
                 raise Rejected(400, "invalid", "session and account must be ids")
-        if isinstance(slot, bool) or not isinstance(slot, int) or not (0 <= slot < MAX_AGENTS_LIMIT):
-            raise Rejected(400, "invalid", f"slot must be an integer from 0 to {MAX_AGENTS_LIMIT - 1}")
-        if slot >= self.max_agents:
-            raise Rejected(409, "limit", f"slot must be below {self.max_agents} (max agents)")
+        self._check_slot(slot)
         if not isinstance(profile, str) or profile not in self.profiles:
             raise Rejected(400, "profile", "unknown profile")
         with self._agent_lock(agent):
-            with self._lock:
-                if agent in self._leftovers:
-                    raise Rejected(409, "leftover", f"a home of {agent} without a slot remains; remove the agent first")
-                if agent in self._slots:
-                    if self._slots[agent] != slot:
-                        raise Rejected(409, "slot_mismatch", f"agent {agent} has slot {self._slots[agent]}")
-                else:
-                    if len(self._slots) >= self.max_agents:
-                        raise Rejected(409, "limit", f"at most {self.max_agents} agents")
-                    if slot in self._slots.values():
-                        raise Rejected(409, "slot_taken", f"slot {slot} is taken")
-                    self._new_home(agent, slot)
+            self._take_slot(agent, slot)
             tm = self._tmux(agent)
             if tm.pane() is not None:
                 raise Rejected(409, "exists", f"agent {agent} has a session")
@@ -296,6 +296,67 @@ class PaneHost:
             if reason:
                 answer["reason"] = reason
             return answer
+
+    def _check_slot(self, slot) -> None:
+        if isinstance(slot, bool) or not isinstance(slot, int) or not (0 <= slot < MAX_AGENTS_LIMIT):
+            raise Rejected(400, "invalid", f"slot must be an integer from 0 to {MAX_AGENTS_LIMIT - 1}")
+        if slot >= self.max_agents:
+            raise Rejected(409, "limit", f"slot must be below {self.max_agents} (max agents)")
+
+    def _take_slot(self, agent: str, slot: int) -> None:
+        """The agent's home and slot: made if new, else checked; call under the agent's lock."""
+        with self._lock:
+            if agent in self._leftovers:
+                raise Rejected(409, "leftover", f"a home of {agent} without a slot remains; remove the agent first")
+            if agent in self._slots:
+                if self._slots[agent] != slot:
+                    raise Rejected(409, "slot_mismatch", f"agent {agent} has slot {self._slots[agent]}")
+            else:
+                if len(self._slots) >= self.max_agents:
+                    raise Rejected(409, "limit", f"at most {self.max_agents} agents")
+                if slot in self._slots.values():
+                    raise Rejected(409, "slot_taken", f"slot {slot} is taken")
+                self._new_home(agent, slot)
+
+    def redeem_code(self, agent: str, slot, account, code, via) -> dict:
+        """Redeem an agent's code: home and slot as for a start, then the enroller under the
+        agent's uid, the code on its standard input only. Answers the enroller's exit code (and
+        ``joined`` when it says so); never the code, never the token."""
+        check_agent(agent)
+        if via not in VIAS:
+            raise Rejected(400, "invalid", "via must be kernel or gateway")
+        if via == "gateway":
+            raise Rejected(409, "no_gateway", "no a2a gateway is configured")
+        self._check_slot(slot)
+        if not (isinstance(account, str) and ID_RE.fullmatch(account)):
+            raise Rejected(400, "invalid", "account must be an id")
+        if not (isinstance(code, str) and CODE_RE.fullmatch(code)):
+            raise Rejected(400, "invalid", "code must be 1 to 512 printable characters without spaces")
+        if not self.kernel:
+            raise Rejected(409, "no_kernel", "no kernel address is configured")
+        with self._agent_lock(agent):
+            self._take_slot(agent, slot)
+            tm = self._tmux(agent)
+            argv = [sys.executable, "-I", "-B", ENROLL, "--agent", agent, "--account", account,
+                    "--kernel", self.kernel, "--homes", self.homes]
+            data = (code + "\n").encode("ascii")
+            code = ""
+            try:
+                proc = tm.agent.run(argv, tm.env(), ENROLL_TIMEOUT, input=data)
+            except subprocess.TimeoutExpired:
+                self.log(f"redeem-code {agent}: the enroller did not end within {ENROLL_TIMEOUT:.0f} s")
+                return {"exit": ENROLL_KILLED}
+            except OSError:
+                raise Rejected(500, "internal", "the enroller could not be started") from None
+            finally:
+                data = b""
+        answer = {"exit": proc.returncode}
+        for line in proc.stdout.decode("utf-8", "replace").splitlines():
+            m = JOINED_RE.fullmatch(line.strip())
+            if m:
+                answer["joined"] = m.group(1) == "true"
+        self.log(f"redeem-code {agent}: exit {proc.returncode}")
+        return answer
 
     def _new_home(self, agent: str, slot: int) -> None:
         """Create the home and record the slot; call with the registry lock held. Undone on failure."""
@@ -542,7 +603,8 @@ class _Handler(BaseHTTPRequestHandler):
             if method == "POST" and parts[2:] == ["wake"]:
                 return h.wake(agent)
             if method == "PUT" and parts[2:] == ["redeem-code"]:
-                raise Rejected(501, "not_implemented", "redeeming a code is not available in this version")
+                slot, account, code, via = self._only(self._body(), "slot", "account", "code", "via")
+                return h.redeem_code(agent, slot, account, code, via)
         if _known_path(parts):
             raise Rejected(405, "method_not_allowed", "method not allowed for this endpoint")
         raise Rejected(404, "not_found", "no such endpoint")

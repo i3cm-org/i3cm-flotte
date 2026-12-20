@@ -12,11 +12,14 @@ use std::time::{Duration, Instant};
 
 use flotte_logic::rules;
 use serde_json::{Value, json};
+use zeroize::{Zeroize, Zeroizing};
 
 /// Deadline of one call.
 pub const DEADLINE: Duration = Duration::from_secs(12);
 /// Deadline of a start: the pane host runs the agent's registration (at most 10 s) first.
 pub const START_DEADLINE: Duration = Duration::from_secs(25);
+/// Deadline of redeeming a code: the pane host gives the enroller 30 s.
+pub const REDEEM_DEADLINE: Duration = Duration::from_secs(40);
 /// Largest answer of a listing (and of everything but a capture).
 pub const MAX_ANSWER: usize = 64 * 1024;
 /// Most records in a listing.
@@ -77,6 +80,14 @@ pub struct Started {
     pub pane_ref: String,
     pub registered: bool,
     pub reason: String,
+}
+
+/// What redeeming a code gave: the enroller's exit code, and whether the agent joined its team
+/// (only when the enroller said so).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Redeemed {
+    pub exit: i64,
+    pub joined: Option<bool>,
 }
 
 /// One capture.
@@ -162,6 +173,19 @@ fn parse_answer(raw: &[u8]) -> Result<(u16, Value), HostError> {
     Ok((status, v))
 }
 
+/// Reads the answer of a redemption: an exit code from 0 to 255, `joined` only as a boolean.
+fn redeemed(v: &Value) -> Result<Redeemed, HostError> {
+    let exit = v
+        .get("exit")
+        .and_then(Value::as_i64)
+        .filter(|e| (0..=255).contains(e))
+        .ok_or_else(|| HostError::Down("redeem: no exit code".into()))?;
+    Ok(Redeemed {
+        exit,
+        joined: v.get("joined").and_then(Value::as_bool),
+    })
+}
+
 fn quote(s: &str) -> String {
     s.bytes()
         .map(|b| {
@@ -206,8 +230,13 @@ impl PaneHost {
             .map_err(|e| HostError::Down(format!("connect: {}", e.kind())))?;
         let _ = s.set_read_timeout(Some(deadline));
         let _ = s.set_write_timeout(Some(deadline));
-        let payload = body.map(|b| b.to_string()).unwrap_or_default();
-        let mut req = format!("{method} {path} HTTP/1.0\r\nHost: panehost\r\n");
+        // a body may hold a code: both buffers are wiped when dropped
+        let payload = Zeroizing::new(body.map(|b| b.to_string()).unwrap_or_default());
+        // room for the whole request at once, so no copy of the body is left behind by growing
+        let mut req = Zeroizing::new(String::with_capacity(
+            method.len() + path.len() + 128 + payload.len(),
+        ));
+        req.push_str(&format!("{method} {path} HTTP/1.0\r\nHost: panehost\r\n"));
         if body.is_some() {
             req.push_str(&format!(
                 "Content-Type: application/json\r\nContent-Length: {}\r\n",
@@ -361,6 +390,31 @@ impl PaneHost {
         })
     }
 
+    /// Lets the pane host redeem the agent's code (home and slot as for a start, then the
+    /// enroller). The code goes only into the request body; it is wiped afterwards and never
+    /// logged.
+    pub fn redeem(
+        &self,
+        agent: &str,
+        slot: i64,
+        account: &str,
+        code: &str,
+        via: &str,
+    ) -> Result<Redeemed, HostError> {
+        let mut body = json!({ "slot": slot, "account": account, "code": code, "via": via });
+        let r = self.call_within(
+            "PUT",
+            &format!("/v1/agents/{}/redeem-code", quote(agent)),
+            Some(&body),
+            MAX_ANSWER,
+            REDEEM_DEADLINE,
+        );
+        if let Some(Value::String(c)) = body.get_mut("code") {
+            c.zeroize();
+        }
+        redeemed(&r?)
+    }
+
     pub fn stop(&self, agent: &str) -> Result<(), HostError> {
         self.call(
             "DELETE",
@@ -453,6 +507,32 @@ mod tests {
             json!({ "agent": "alpha", "slot": 0, "paneRef": null, "state": "hacked" }),
         ] {
             assert!(record(&bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn redemption_answers_are_checked() {
+        assert_eq!(
+            redeemed(&json!({ "exit": 0, "joined": true })).unwrap(),
+            Redeemed {
+                exit: 0,
+                joined: Some(true)
+            }
+        );
+        assert_eq!(redeemed(&json!({ "exit": 3 })).unwrap().joined, None);
+        assert_eq!(
+            redeemed(&json!({ "exit": 0, "joined": "yes" }))
+                .unwrap()
+                .joined,
+            None
+        );
+        for bad in [
+            json!({}),
+            json!({ "exit": -1 }),
+            json!({ "exit": 256 }),
+            json!({ "exit": "0" }),
+        ] {
+            assert!(redeemed(&bad).is_err(), "{bad}");
         }
     }
 

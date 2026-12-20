@@ -4,10 +4,15 @@
 //! poll), carries them to the pane host and reports their outcome, and reports the sessions'
 //! states from the pane host's listing (debounced, within the module's budget). It has no port of
 //! its own; it talks only to the kernel and to the pane host's socket.
+//!
+//! Codes for the agents arrive sealed to the drone's key (made fresh at each start, see [`seal`]);
+//! the drone opens one only for the one call that hands it to the pane host. It takes at most one
+//! enrolment job per [`ENROLL_EVERY`]; a job that comes earlier stays open and is taken later.
 
 pub mod panehost;
+pub mod seal;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,7 +22,8 @@ use flotte_logic::{AGENT, FLEET, JOB, SESSION, attr_i64, attr_str, first_ref, id
 use i3cm_core_client::{Client, Error, Reload, TokenCheck, idempotency_key, is_bearer_refused};
 use serde_json::{Value, json};
 
-use panehost::{HostError, PaneHost};
+use panehost::{HostError, PaneHost, Redeemed};
+use seal::SealKey;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const JOBS_FILTER: &str = "flotte:jobs";
@@ -33,6 +39,10 @@ pub const SCAN_EVERY: Duration = Duration::from_secs(5);
 pub const KEYS_SETTLE: Duration = Duration::from_secs(1);
 /// Longest pause between two attempts at start.
 pub const RETRY_MAX: Duration = Duration::from_secs(30);
+/// At most one enrolment job is taken per this time (the gateway counts redemptions per address).
+pub const ENROLL_EVERY: Duration = Duration::from_secs(15);
+/// How often deferred enrolment jobs are looked at again.
+pub const DEFERRED_EVERY: Duration = Duration::from_secs(1);
 /// Objects per batch read with references (the kernel's limit).
 pub const BATCH_REFS: usize = 50;
 /// Objects per page of a type listing (the kernel's limit).
@@ -95,6 +105,72 @@ pub struct Agent {
     pub debounce: Debounce,
 }
 
+/// Paces a kind of job: at most one per `every`. The clock is passed in, so it can be tested.
+#[derive(Debug, Clone)]
+pub struct Pacer {
+    every: Duration,
+    last: Option<Instant>,
+}
+
+impl Pacer {
+    pub fn new(every: Duration) -> Pacer {
+        Pacer { every, last: None }
+    }
+
+    /// Whether one may be taken at `now`.
+    pub fn ready(&self, now: Instant) -> bool {
+        self.last
+            .is_none_or(|l| now.saturating_duration_since(l) >= self.every)
+    }
+
+    /// Takes the turn at `now` if it is free; answers the previous turn for [`Pacer::give_back`].
+    #[allow(clippy::result_unit_err)]
+    pub fn take(&mut self, now: Instant) -> Result<Option<Instant>, ()> {
+        if !self.ready(now) {
+            return Err(());
+        }
+        Ok(self.last.replace(now))
+    }
+
+    /// Undoes a [`Pacer::take`] whose job was not taken after all.
+    pub fn give_back(&mut self, previous: Option<Instant>) {
+        self.last = previous;
+    }
+}
+
+/// The outcome of an enrolment job for the enroller's exit code.
+pub fn enroll_outcome(r: Redeemed) -> Value {
+    let error = match r.exit {
+        0 => {
+            let mut done = json!({ "outcome": "done" });
+            if let Some(j) = r.joined {
+                done["joined"] = json!(j);
+            }
+            return done;
+        }
+        3 => "code_expired",
+        4 => "host_down",
+        5 => "wrong_account",
+        7 => "not_writable",
+        8 => "token_lost",
+        9 => "rate_limited",
+        // 2 wrong call, 6 no home, 124 killed after its time, anything else
+        _ => "rejected",
+    };
+    json!({ "outcome": "failed", "error": error })
+}
+
+/// The outcome of an enrolment job the pane host did not carry out: down or failing itself
+/// (5xx) gives `host_down`, a refusal `rejected`.
+pub fn enroll_host_failure(e: &HostError) -> Value {
+    let error = match e {
+        HostError::Down(_) => "host_down",
+        HostError::Refused { status, .. } if *status >= 500 => "host_down",
+        HostError::Refused { .. } => "rejected",
+    };
+    json!({ "outcome": "failed", "error": error })
+}
+
 pub struct Config {
     pub server: String,
     pub token_file: PathBuf,
@@ -115,6 +191,12 @@ pub struct Drone {
     stop: Mutex<Option<Stop>>,
     /// reading the open jobs every few seconds instead of waiting for events
     scanning: Mutex<bool>,
+    /// the key codes are sealed to; made at start, never stored
+    seal: SealKey,
+    /// one enrolment job per [`ENROLL_EVERY`]
+    enroll_pace: Mutex<Pacer>,
+    /// open enrolment jobs that came before their turn
+    deferred: Mutex<BTreeSet<String>>,
 }
 
 /// Lists the ids of a type's objects, page by page.
@@ -253,6 +335,9 @@ impl Drone {
             token_read: Mutex::new(Instant::now()),
             stop: Mutex::new(None),
             scanning: Mutex::new(false),
+            seal: SealKey::generate(),
+            enroll_pace: Mutex::new(Pacer::new(ENROLL_EVERY)),
+            deferred: Mutex::new(BTreeSet::new()),
         })
     }
 
@@ -353,7 +438,7 @@ impl Drone {
             let key = idempotency_key(&["flotte", "registerDrone", &self.fleet, &started]);
             let r = self.op(
                 "registerDrone",
-                json!({ "fleet": self.fleet, "profiles": profiles, "droneVersion": VERSION }),
+                json!({ "fleet": self.fleet, "profiles": profiles, "droneVersion": VERSION, "sealKey": self.seal.public_b64() }),
                 &key,
             );
             match r {
@@ -586,11 +671,115 @@ impl Drone {
                 }
                 self.report(&id, outcome);
             }
-            // enrolment codes come with a later version
-            "enroll" if self.claim(&id).is_some() => {
-                self.report(&id, Self::failed("rejected"));
-            }
+            "enroll" => self.enroll(&id, &agent),
             _ => {}
+        }
+    }
+
+    /// An enrolment job: claimed only in its turn (else kept for later), the code opened, handed
+    /// to the pane host, the enroller's exit code reported. The code is in no trace.
+    fn enroll(&self, id: &str, agent: &Agent) {
+        let previous = {
+            let mut pace = self.enroll_pace.lock().unwrap_or_else(|p| p.into_inner());
+            match pace.take(Instant::now()) {
+                Ok(p) => p,
+                Err(()) => {
+                    self.deferred
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(id.to_string());
+                    return;
+                }
+            }
+        };
+        let claimed = self.claim(id);
+        self.deferred
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
+        let Some(c) = claimed else {
+            self.enroll_pace
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .give_back(previous);
+            return;
+        };
+        let text = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let of_agent = |k: &str| c.get("agent").and_then(|a| a.get(k));
+        let agent_id = of_agent("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&agent.id)
+            .to_string();
+        let name = of_agent("name")
+            .and_then(Value::as_str)
+            .filter(|n| rules::name_ok(n))
+            .unwrap_or(&agent.name)
+            .to_string();
+        let slot = of_agent("slot")
+            .and_then(Value::as_i64)
+            .unwrap_or(agent.slot);
+        let outcome = match self.seal.open(&text("sealed"), &agent_id) {
+            Err(e) => {
+                log(&format!("enroll {id}: the code cannot be opened ({e:?})"));
+                Self::failed("stale_key")
+            }
+            Ok(code) => {
+                match self
+                    .host
+                    .redeem(&name, slot, &text("account"), &code, &text("via"))
+                {
+                    Ok(r) => {
+                        log(&format!("enroll {id}: {name}: enroller exit {}", r.exit));
+                        enroll_outcome(r)
+                    }
+                    Err(e) => {
+                        log(&format!("enroll {id}: {name}: {e}"));
+                        enroll_host_failure(&e)
+                    }
+                }
+            }
+        };
+        self.report(id, outcome);
+    }
+
+    /// Looks at the deferred enrolment jobs again once their turn has come: a job still open is
+    /// carried out, one that is gone or no longer open is forgotten.
+    pub fn retry_deferred(&self) {
+        let ids: Vec<String> = self
+            .deferred
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        if ids.is_empty()
+            || !self
+                .enroll_pace
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .ready(Instant::now())
+        {
+            return;
+        }
+        let jobs = match batch(&self.client, &ids) {
+            Ok(j) => j,
+            Err(e) => {
+                log(&format!("deferred jobs: {e}"));
+                return;
+            }
+        };
+        let open: BTreeSet<String> = jobs
+            .iter()
+            .filter(|j| attr_str(j, JOB, "state") == "open")
+            .map(id_of)
+            .collect();
+        self.deferred
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|i| open.contains(i));
+        for j in &jobs {
+            self.handle_job(j);
         }
     }
 
@@ -829,5 +1018,72 @@ impl Drone {
             }
             Err(e) => log(&format!("reportState {}: {e}", a.session)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_enrolment_per_turn() {
+        let t0 = Instant::now();
+        let mut p = Pacer::new(ENROLL_EVERY);
+        assert!(p.ready(t0));
+        assert_eq!(p.take(t0), Ok(None));
+        assert!(p.take(t0 + Duration::from_secs(14)).is_err());
+        assert!(!p.ready(t0 + Duration::from_secs(14)));
+        assert!(p.ready(t0 + ENROLL_EVERY));
+        let prev = p.take(t0 + ENROLL_EVERY).unwrap();
+        assert_eq!(prev, Some(t0));
+        // a turn whose job was not taken is given back
+        p.give_back(prev);
+        assert!(p.take(t0 + Duration::from_secs(16)).is_ok());
+        assert!(p.take(t0 + Duration::from_secs(20)).is_err());
+    }
+
+    #[test]
+    fn enroller_exits_become_job_outcomes() {
+        let r = |exit, joined| enroll_outcome(Redeemed { exit, joined });
+        assert_eq!(r(0, None), json!({ "outcome": "done" }));
+        assert_eq!(
+            r(0, Some(false)),
+            json!({ "outcome": "done", "joined": false })
+        );
+        for (exit, error) in [
+            (3, "code_expired"),
+            (4, "host_down"),
+            (5, "wrong_account"),
+            (7, "not_writable"),
+            (8, "token_lost"),
+            (9, "rate_limited"),
+            (2, "rejected"),
+            (6, "rejected"),
+            (124, "rejected"),
+            (1, "rejected"),
+        ] {
+            assert_eq!(
+                r(exit, Some(true)),
+                json!({ "outcome": "failed", "error": error }),
+                "{exit}"
+            );
+        }
+    }
+
+    #[test]
+    fn pane_host_failures_of_an_enrolment() {
+        let refused = |status| HostError::Refused {
+            status,
+            error: "x".into(),
+            description: String::new(),
+        };
+        assert_eq!(
+            enroll_host_failure(&HostError::Down("deadline".into()))["error"],
+            "host_down"
+        );
+        assert_eq!(enroll_host_failure(&refused(503))["error"], "host_down");
+        assert_eq!(enroll_host_failure(&refused(500))["error"], "host_down");
+        assert_eq!(enroll_host_failure(&refused(409))["error"], "rejected");
+        assert_eq!(enroll_host_failure(&refused(400))["error"], "rejected");
     }
 }
