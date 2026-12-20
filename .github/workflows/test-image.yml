@@ -18,7 +18,7 @@ jobs:
     uses: i3cm-org/.github/.github/workflows/push.yml@main
     with:
       kind: image
-      public: false
+      public: true                       # public repository: never the self-hosted runners
       tag-runner: github
       image-name: ghcr.io/i3cm-org/i3cm-flotte-test
       dockerfile: image/Dockerfile.test

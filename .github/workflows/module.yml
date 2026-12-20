@@ -31,7 +31,7 @@ jobs:
     uses: i3cm-org/.github/.github/workflows/push.yml@b0868fb7cfd1a143b971e751e7f50104a619c8ca
     with:
       kind: module
-      public: false
+      public: true                       # public repository: never the self-hosted runners
       tag-runner: github
       rust-toolchain: stable
       typecat: true
@@ -43,9 +43,8 @@ jobs:
   ui:
     # Component tests of the pages under node --test, with the kernel's UI library.
     name: ui
-    # the job `ci` gets its runner from the shared workflow; these node-only jobs take any
-    # self-hosted runner of the organisation for a private repository
-    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted"]') || 'ubuntu-latest' }}
+    # public repository: GitHub-hosted runners only, never the self-hosted ones
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,9 +66,8 @@ jobs:
     # (kernel parts the module is built ahead of) are allowed on branches; any other error, or a
     # warning not in tests/typecat/expected-warnings.txt, fails. A tag needs no error at all.
     name: typecat
-    # the job `ci` gets its runner from the shared workflow; these node-only jobs take any
-    # self-hosted runner of the organisation for a private repository
-    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted"]') || 'ubuntu-latest' }}
+    # public repository: GitHub-hosted runners only, never the self-hosted ones
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
