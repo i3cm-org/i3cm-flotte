@@ -592,6 +592,9 @@ pub struct World {
     pub txn: u64,
     /// tests: what another order writes at a part just before the next transaction begins
     pub meanwhile: Option<(String, &'static str, Value)>,
+    /// tests: just before the next transaction begins, the carrier does not read this object any
+    /// more; with `true` it leaves the module's rooms, so that the carrier cannot lock it either
+    pub vanish: Option<(String, bool)>,
     /// tests: objects another order is writing; a side request waits for them in vain
     pub busy_rows: BTreeSet<String>,
     /// tests: no slot for side requests of module code comes free

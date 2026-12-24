@@ -112,7 +112,8 @@ impl Run<'_> {
                         seen.insert(fleet.clone());
                     }
                 }
-                Tried::Gone => {}
+                // no fleet to say it any more: the answer of the run does, if units of it failed
+                Tried::Gone => self.note_failed += usize::from(self.failed_fleets.contains(fleet)),
                 _ => self.note_failed += 1,
             }
         }
@@ -123,7 +124,7 @@ impl Run<'_> {
     fn write_note(&self, notes: &Notes, fleet: &String) -> Tried<()> {
         in_transaction(self.h, |tx| {
             let h: &dyn Host = self.h;
-            let Some(now) = lock(h, tx, std::slice::from_ref(fleet))? else {
+            let Some(now) = lock(h, tx, std::slice::from_ref(fleet), fleet)? else {
                 return Ok(Planned::Gone);
             };
             let mut ops = Vec::new();

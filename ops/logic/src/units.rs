@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 
-use crate::{Host, error, error_id, time};
+use crate::{Host, denied, error, error_id, time};
 
 // The times of a run, from its start. The kernel ends a run after ten seconds, and a call that
 // meets a row another order is writing waits five seconds for it.
@@ -39,7 +39,7 @@ pub trait Unit {
     fn fleet(&self) -> &str;
 }
 
-/// The objects of a unit as they are under its lock; one that is gone is missing.
+/// The objects of a unit as they are under its lock, all of them.
 pub type Objects = BTreeMap<String, Value>;
 
 /// The plan for one unit: what to order (nothing: it needs no write any more), and what the
@@ -113,7 +113,7 @@ enum Planned<D> {
     Order(Step<D>),
     /// not in this run
     Later,
-    /// an object of it is no more
+    /// its own object is no more
     Gone,
 }
 
@@ -278,7 +278,7 @@ impl<'a> Run<'a> {
             let mut ids = work.objects(u);
             ids.sort();
             ids.dedup();
-            let Some(now) = lock(self.h, tx, &ids)? else {
+            let Some(now) = lock(self.h, tx, &ids, u.id())? else {
                 return Ok(Planned::Gone);
             };
             let step = work.plan(self.h, u, &now)?;
@@ -349,31 +349,30 @@ impl<'a> Run<'a> {
     }
 }
 
-/// Whether a refused lock means that the object it names was deleted since the run read it. The
-/// kernel refuses that with the same `rights.denied` as a missing right. What tells them apart: the
-/// run has just read the object, so one that can still be read lacks the right, and one that cannot
-/// is gone (or gone from the module's rooms, and then no later run lists it either). Without a clear
-/// answer it is an error.
-fn gone(h: &dyn Host, e: &str) -> bool {
-    if !matches!(error_id(e).as_str(), "rights.denied" | "object.not_found") {
-        return false;
-    }
-    let e: Value = serde_json::from_str(e).unwrap_or_default();
-    e.pointer("/params/id")
-        .and_then(Value::as_str)
-        .is_some_and(|id| matches!(look(h, id), Ok(None)))
-}
-
-/// Locks objects for the transaction and reads them; `None`: one of them is gone.
-fn lock(h: &dyn Host, tx: &str, ids: &[String]) -> Result<Option<Objects>, String> {
+/// Locks the objects of a unit for the transaction and reads them, all of them. `None`: the unit's
+/// `own` object is gone, and with it what there was to do.
+///
+/// The kernel refuses the lock of a deleted object with the same `rights.denied` as a missing right.
+/// What tells them apart: the run has just read `own`, so when it can still be read, something else
+/// is wrong, and when it cannot, it was deleted (or left the module's rooms, and then no later run
+/// lists it either). Another object of the unit that is refused or cannot be read, such as a
+/// session's fleet, is an error: the unit still has its work to do, and nobody would learn of it.
+/// Without a clear answer it is an error too.
+fn lock(h: &dyn Host, tx: &str, ids: &[String], own: &str) -> Result<Option<Objects>, String> {
+    let gone = || matches!(look(h, own), Ok(None));
     if let Err(e) = h.transaction_lock(tx, &json!({ "objects": ids, "mode": "write" })) {
-        return if gone(h, &e) { Ok(None) } else { Err(e) };
+        return match error_id(&e).as_str() {
+            "rights.denied" | "object.not_found" if gone() => Ok(None),
+            _ => Err(e),
+        };
     }
     let mut now = Objects::new();
     for id in ids {
-        if let Some(o) = look(h, id)? {
-            now.insert(id.clone(), o);
-        }
+        match look(h, id)? {
+            Some(o) => now.insert(id.clone(), o),
+            None if gone() => return Ok(None),
+            None => return Err(denied(id)),
+        };
     }
     Ok(Some(now))
 }

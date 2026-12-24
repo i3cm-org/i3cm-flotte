@@ -481,6 +481,15 @@ impl World {
                 }
             });
         }
+        if let Some((id, moved)) = self.vanish.take() {
+            self.both(|w| {
+                w.unseen.insert(id.clone());
+                let root = w.root.clone();
+                if let Some(o) = w.objs.get_mut(&id).filter(|_| moved) {
+                    o.rooms = vec![root];
+                }
+            });
+        }
         if let Some(e) = self.refuse_begin.as_ref().filter(|_| who.module.is_some()) {
             return Err(err(e, 500));
         }

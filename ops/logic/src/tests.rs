@@ -8983,6 +8983,47 @@ fn a_unit_that_keeps_failing_is_noted_at_its_fleet_once() {
     assert!(t.k.w.borrow().attr(fleet, "scheduleErrors").is_null());
 }
 
+/// The fleet of a session whose job is overdue goes while the run waits. The session is still there
+/// and its job still open, so the unit failed: not done with, and not put off without a word. The
+/// fleet cannot say it, so the answer of the run does. The next run lists the session without a fleet.
+#[test]
+fn a_fleet_out_of_reach_does_not_settle_the_job_of_its_session() {
+    for moved in [true, false] {
+        let t = T::new();
+        let f = fleets_with_starts(&t, 1);
+        let (fleet, session) = &f[0];
+        t.k.advance(crate::rules::OPEN_TIMEOUT_MS + 1);
+        t.k.w.borrow_mut().vanish = Some((fleet.clone(), moved));
+        let r = t.tick();
+        assert_eq!(
+            (&r["failed"], &r["deferred"], &r["changed"]),
+            (&json!(1), &json!(0), &json!(0)),
+            "{moved}: {r}"
+        );
+        assert_eq!(r["firstError"], json!("rights.denied"));
+        assert_eq!(r["noteFailed"], json!(1), "{r}");
+        assert_eq!(t.job_attr(session, "state"), json!("open"));
+        let r = t.tick();
+        assert_eq!(
+            (&r["failed"], &r["changed"]),
+            (&json!(0), &json!(1)),
+            "{moved}: {r}"
+        );
+        assert_eq!(t.job_attr(session, "state"), json!("failed"));
+    }
+    // the session itself goes: done with
+    let t = T::new();
+    let f = fleets_with_starts(&t, 1);
+    t.k.advance(crate::rules::OPEN_TIMEOUT_MS + 1);
+    t.k.w.borrow_mut().vanish = Some((f[0].1.clone(), true));
+    let r = t.tick();
+    assert_eq!(
+        (&r["failed"], &r["deferred"], &r["noteFailed"]),
+        (&json!(0), &json!(0), &json!(0)),
+        "{r}"
+    );
+}
+
 /// All units of one fleet fail, and nothing else waits: the schedule goes on, whether the note can
 /// be written or not; the overview shows the delay in any case.
 #[test]

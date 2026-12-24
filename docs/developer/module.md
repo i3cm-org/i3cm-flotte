@@ -455,11 +455,13 @@ a run ten seconds; the code is `ops/logic/src/units.rs`, with its times in one p
 - Units begin up to 3.5 s after the start. The rest is `deferred` to the next run. Each run starts
   at another place, so none is always the last.
 - `lock.held`, `order.retry`, `version.changed` and `tenant.busy` defer the unit. `server.busy` and
-  `tx.too_many` end the run without an error. An object deleted between the list
-  and its lock is done with: the kernel refuses that lock with `rights.denied`, and the object can no
-  longer be read. Every other error is a failure of that unit, `rights.denied` at an object that can
-  still be read among them.
-- What fails is noted at the fleet (`scheduleErrors`, below).
+  `tx.too_many` end the run without an error. A unit whose own object
+  (the session, else the agent or fleet) was deleted between the list and the lock is done with: the
+  kernel refuses that lock with `rights.denied`, and the object can no longer be read. Every other
+  error is a failure of that unit: `rights.denied` while its own object can still be read, for example,
+  or another object of the unit, such as the session's fleet, that is out of reach.
+- What fails is noted at the fleet (`scheduleErrors`, below). When the fleet itself is out of reach,
+  only the answer of the run tells it: `failed`, `firstError` and `noteFailed`.
 
 The answer of each run ends with `{deferred, failed, firstError, noteFailed}`. A run as a whole
 fails, and three in a row make the kernel rest the schedule, only when
