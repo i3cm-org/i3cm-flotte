@@ -11,7 +11,8 @@
 //! this version any more. Infrastructure errors at start are tried again.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::mpsc::channel;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use i3cm_flotte_drone::{
@@ -23,15 +24,33 @@ fn usage() -> ! {
     std::process::exit(EXIT_USAGE)
 }
 
+/// The drone, once it is registered: whoever ends the process gives its locks free first.
+static DRONE: OnceLock<Arc<Drone>> = OnceLock::new();
+/// How long the end waits for that.
+const LET_GO: Duration = Duration::from_secs(5);
+
 fn end(stop: Stop) -> ! {
     log(&stop.to_string());
-    std::process::exit(stop.code())
+    exit(stop.code())
 }
 
-/// SIGTERM and SIGINT end the drone at once with exit code 0. As PID 1 of a container a process
+/// Gives the removals the drone left alone free, for at most [`LET_GO`], and ends the process.
+fn exit(code: i32) -> ! {
+    if let Some(drone) = DRONE.get() {
+        let (done, wait) = channel();
+        std::thread::spawn(move || {
+            drone.let_go();
+            let _ = done.send(());
+        });
+        let _ = wait.recv_timeout(LET_GO);
+    }
+    std::process::exit(code)
+}
+
+/// SIGTERM and SIGINT end the drone with exit code 0, at once but for locks it gives back. As PID 1 of a container a process
 /// gets no default action for these signals, so without this a stop would wait for SIGKILL. The
 /// signals are blocked in every thread and taken by one thread with `sigwait`; the drone keeps
-/// nothing that needs saving (a job it claimed and did not report ages in the kernel; a code being
+/// nothing else that needs saving (a job it claimed and did not report ages in the kernel; a code being
 /// redeemed is abandoned, and the pane host's enroller runs to its end without the drone).
 #[cfg(target_os = "linux")]
 mod signals {
@@ -70,7 +89,7 @@ mod signals {
             if unsafe { sigwait(&set, &mut sig) } == 0 {
                 let name = if sig == SIGINT { "SIGINT" } else { "SIGTERM" };
                 i3cm_flotte_drone::log(&format!("{name}: ending"));
-                std::process::exit(0);
+                super::exit(0);
             }
         });
     }
@@ -123,6 +142,7 @@ fn main() {
         Ok(d) => Arc::new(d),
         Err(stop) => end(stop),
     };
+    let _ = DRONE.set(drone.clone());
     let lister = drone.clone();
     std::thread::spawn(move || {
         loop {

@@ -38,7 +38,7 @@ pub mod seal;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -484,6 +484,17 @@ enum Wiped {
     LeftAlone,
 }
 
+/// The locks on removals of the round that runs.
+#[derive(Debug, Default)]
+struct HeldLocks {
+    /// of the removal the drone is at
+    at: Option<String>,
+    /// of the removals it left alone
+    left: Vec<Granted>,
+    /// the drone ends: no more locks
+    ending: bool,
+}
+
 /// The answer to a claim or report.
 #[derive(Debug)]
 enum Answer {
@@ -732,6 +743,8 @@ pub struct Drone {
     enrolments: Mutex<Sender<Enrolment>>,
     /// taken by the enrolment worker when it starts
     enrolments_in: Mutex<Option<Receiver<Enrolment>>>,
+    /// the locks on removals the drone holds
+    held: Mutex<HeldLocks>,
     /// how long a removal's lock is held before it is refreshed
     wipe_refresh: Duration,
 }
@@ -910,6 +923,7 @@ impl Drone {
             deferred: Mutex::new(BTreeMap::new()),
             enrolments: Mutex::new(enrolments),
             enrolments_in: Mutex::new(Some(enrolments_in)),
+            held: Mutex::new(HeldLocks::default()),
             wipe_refresh: WIPE_REFRESH_EVERY,
         })
     }
@@ -1569,52 +1583,93 @@ impl Drone {
     /// leaves out what is in its waiting time or failed for good, and gives a paused drone nothing.
     /// What the drone leaves alone without reporting an attempt stays locked until the round ends:
     /// given free at once, the kernel would hand it out again as the next one.
-    /// It takes none of the round's places, up to [`LEFT_PER_RECONCILE`].
+    /// It takes none of the round's places, up to [`LEFT_PER_RECONCILE`]. All locks of the round are
+    /// refreshed every [`WIPE_REFRESH_EVERY`], however short each removal is.
     pub fn run_wipes(&self) {
-        let mut left: Vec<Granted> = Vec::new();
+        let (working, ended) = channel::<()>();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                while ended.recv_timeout(self.wipe_refresh) == Err(RecvTimeoutError::Timeout) {
+                    self.refresh_held(&ended);
+                }
+            });
+            // dropped when the round ends, also when it panics
+            let _working = working;
+            self.wipe_round();
+        });
+        self.release_left();
+    }
+
+    fn wipe_round(&self) {
         let mut settled = 0;
-        while settled < WIPES_PER_RECONCILE && left.len() < LEFT_PER_RECONCILE {
+        while settled < WIPES_PER_RECONCILE {
+            {
+                let held = lock(&self.held);
+                if held.ending || held.left.len() >= LEFT_PER_RECONCILE {
+                    return;
+                }
+            }
             let r = self.with_token(|| self.client.lock_by_filter(WIPES_FILTER, 1, WIPE_LOCK_S));
             let granted = match r {
-                Ok(granted) if granted.is_empty() => break,
+                Ok(granted) if granted.is_empty() => return,
                 Ok(granted) => granted,
                 Err(e) => {
                     log(&format!("removals: {e}"));
-                    break;
+                    return;
                 }
             };
             for g in granted {
-                let mut after = Wiped::Settled;
-                self.holding(&g.lock, || after = self.wipe(&g));
+                lock(&self.held).at = Some(g.lock.clone());
+                let after = self.wipe(&g);
+                let mut held = lock(&self.held);
+                held.at = None;
                 match after {
-                    Wiped::LeftAlone => left.push(g),
+                    Wiped::LeftAlone => held.left.push(g),
                     Wiped::Settled => settled += 1,
                 }
             }
         }
+    }
+
+    /// Refreshes the lock of the removal the drone is at and those of the removals left alone. One
+    /// the kernel refuses is gone: the drone does not ask for it again, nor release it.
+    fn refresh_held(&self, ended: &Receiver<()>) {
+        let locks: Vec<String> = {
+            let held = lock(&self.held);
+            let left = held.left.iter().map(|g| g.lock.clone());
+            held.at.iter().cloned().chain(left).collect()
+        };
+        for id in locks {
+            if ended.try_recv() == Err(TryRecvError::Disconnected) {
+                return;
+            }
+            let Err(e) = self.with_token(|| self.client.refresh_lock(&id, WIPE_LOCK_S)) else {
+                continue;
+            };
+            log(&format!("refreshing a removal's lock: {e}"));
+            if !matches!(e, Error::Infra(_)) {
+                let mut held = lock(&self.held);
+                held.left.retain(|g| g.lock != id);
+                if held.at.as_ref() == Some(&id) {
+                    held.at = None;
+                }
+            }
+        }
+    }
+
+    /// Gives the removals left alone free, each once, whoever comes first: the round or the end.
+    fn release_left(&self) {
+        let left = std::mem::take(&mut lock(&self.held).left);
         for g in &left {
             self.release(g);
         }
     }
 
-    /// Does the work while the lock is refreshed every [`WIPE_REFRESH_EVERY`].
-    fn holding(&self, held: &str, work: impl FnOnce()) {
-        let (working, ended) = channel::<()>();
-        std::thread::scope(|s| {
-            s.spawn(move || {
-                while ended.recv_timeout(self.wipe_refresh) == Err(RecvTimeoutError::Timeout) {
-                    if let Err(e) = self.client.refresh_lock(held, WIPE_LOCK_S) {
-                        log(&format!("refreshing a removal's lock: {e}"));
-                        if !matches!(e, Error::Infra(_)) {
-                            return;
-                        }
-                    }
-                }
-            });
-            // dropped when the work ends, also when it panics
-            let _working = working;
-            work();
-        });
+    /// Before the drone ends: gives the removals it left alone free and takes no more. The lock of
+    /// the removal it is at stays: nobody knows how far that one came.
+    pub fn let_go(&self) {
+        lock(&self.held).ending = true;
+        self.release_left();
     }
 
     /// One removal under its lock: has the pane host remove the agent's home and reports it to
@@ -2381,6 +2436,8 @@ mod tests {
         stays_due: bool,
         held: BTreeSet<String>,
         gone: BTreeSet<String>,
+        /// sessions whose lock the kernel does not refresh any more
+        lost: BTreeSet<String>,
         /// the module has closed every job: a report of one is refused
         jobs_closed: bool,
         /// the kernel does not give the answer to a claim again
@@ -2434,6 +2491,13 @@ mod tests {
                     })
                     .collect();
                 return (200, json!({ "objects": objects, "missing": [] }));
+            }
+            if let Some(s) = line
+                .strip_prefix("POST /v1/locks/lk-")
+                .and_then(|l| l.strip_suffix("/refresh"))
+                && self.lost.contains(s)
+            {
+                return refused(404, "lock.unknown");
             }
             if let Some(s) = line.strip_prefix("DELETE /v1/locks/lk-") {
                 self.held.remove(s);
@@ -2591,6 +2655,7 @@ mod tests {
             deferred: Mutex::new(BTreeMap::new()),
             enrolments: Mutex::new(enrolments),
             enrolments_in: Mutex::new(Some(enrolments_in)),
+            held: Mutex::new(HeldLocks::default()),
             wipe_refresh: WIPE_REFRESH_EVERY,
         }
     }
@@ -2915,6 +2980,57 @@ mod tests {
             &[Part::Run],
         );
         assert!(lock(&asked).is_empty());
+    }
+
+    #[test]
+    fn removals_left_alone_keep_their_locks_through_a_long_round() {
+        // two removals the drone leaves alone, then three that take 300 ms each: none of them is
+        // longer than the pace of refreshing, the round is
+        let (socket, _) = pane_host(vec![(200, ""); 3], Duration::from_millis(300));
+        let (base, shared) = kernel(Script {
+            gone: BTreeSet::from(["g1".to_string(), "g2".to_string()]),
+            lost: BTreeSet::from(["g2".to_string()]),
+            ..due(&["g1", "g2", "s1", "s2", "s3"])
+        });
+        let mut d = drone_at(&base, &socket, &["s1", "s2", "s3"]);
+        d.wipe_refresh = Duration::from_millis(350);
+        d.run_wipes();
+        let seen = lock(&shared).seen.clone();
+        let count = |line: &str| lines(&seen).iter().filter(|l| **l == line).count();
+        assert!(count("POST /v1/locks/lk-g1/refresh") >= 2, "{seen:?}");
+        assert_eq!(count("DELETE /v1/locks/lk-g1"), 1);
+        // a refused refresh: that lock is gone, the others are not
+        assert_eq!(count("POST /v1/locks/lk-g2/refresh"), 1);
+        assert_eq!(count("DELETE /v1/locks/lk-g2"), 0);
+        assert_eq!(count(REPORT), 3);
+        assert_eq!(lines(&seen).last(), Some(&"DELETE /v1/locks/lk-g1"));
+    }
+
+    #[test]
+    fn a_drone_that_ends_gives_free_what_it_left_alone() {
+        let (socket, asked) = pane_host(vec![(200, ""); 2], Duration::from_millis(600));
+        let (base, shared) = kernel(Script {
+            gone: BTreeSet::from(["g1".to_string()]),
+            ..due(&["g1", "s1", "s2"])
+        });
+        let d = drone_at(&base, &socket, &["s1", "s2"]);
+        std::thread::scope(|s| {
+            s.spawn(|| d.run_wipes());
+            let began = Instant::now();
+            while lock(&asked).is_empty() && began.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            d.let_go();
+            // while the pane host still works at the removal of s1
+            let seen = lock(&shared).seen.clone();
+            assert_eq!(lines(&seen).last(), Some(&"DELETE /v1/locks/lk-g1"));
+            assert!(!lines(&seen).contains(&"DELETE /v1/locks/lk-s1"));
+        });
+        // nothing more was taken, and nothing given back twice
+        let seen = lock(&shared).seen.clone();
+        let count = |line: &str| lines(&seen).iter().filter(|l| **l == line).count();
+        assert_eq!((count(LOCKS), count("DELETE /v1/locks/lk-g1")), (2, 1));
+        assert_eq!(lock(&asked).len(), 1);
     }
 
     #[test]

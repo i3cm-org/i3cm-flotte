@@ -163,8 +163,8 @@ drone's key, and the module leaves a job `enroll`. The drone:
 
 After `removeAgent` the agent's session carries work the kernel counts
 ([../developer/module.md](../developer/module.md#removing-an-agent)). At each reconcile the drone
-takes up to five such removals, one after the other, each with a lock of its own (5 minutes,
-refreshed when a removal takes longer than 4). A removal therefore begins up to 60 s after
+takes up to five such removals, one after the other, each with a lock of its own (5 minutes;
+while the round lasts, the drone refreshes all locks it holds every 4 minutes). A removal therefore begins up to 60 s after
 `removeAgent`.
 
 - **It has the pane host remove** the agent's tmux server, home and slot. An agent the pane host does
@@ -183,9 +183,10 @@ refreshed when a removal takes longer than 4). A removal therefore begins up to 
   removes a home only for a removal, never because of an answer to a job.
 - **When the kernel's answer to the request for the lock gets lost,** the lock stands and nobody uses it.
   It runs out after 5 minutes and counts as an attempt, although nothing was tried.
-- **When the drone ends** in the middle of a removal, its lock runs out and counts as an attempt. So
-  does the lock of every removal it had left for a later round: it keeps those, 20 at most, until
-  the round ends. A removal is repeated safely: the pane host removes an agent under the same lock as a redemption,
+- **When the drone ends** in the middle of a removal, the lock of that removal runs out and counts as
+  an attempt. The locks of removals it had left for a later round, 20 at most, it gives back first,
+  for 5 seconds at most. A drone that is killed or crashes gives nothing back: each of those locks
+  then counts as an attempt too. A removal is repeated safely: the pane host removes an agent under the same lock as a redemption,
   so a token a redemption wrote just before is removed with the home, and a redemption made
   earlier is refused afterwards.
 
@@ -218,7 +219,7 @@ ages in the kernel, and the pane host's enrolment tool still runs to its end (at
 
 | Code | Meaning |
 |---|---|
-| 0 | ended by SIGTERM or SIGINT (a container stop): at once, nothing to save; a job it claimed and did not report ages in the kernel |
+| 0 | ended by SIGTERM or SIGINT (a container stop): at once, but for the locks of removals it left for a later round, which it gives back (5 seconds at most); a job it claimed and did not report ages in the kernel |
 | 2 | wrong arguments |
 | 3 | no fleet: the account is bound to none (or to several and `I3CM_FLOTTE_FLEET` is missing), the fleet is bound to another drone, or it is retired (also while running) |
 | 4 | no token accepted: missing or unreadable file, a file others can read, an account that is not a drone, or a token the kernel refuses (also while running, when reading the token file again brings no accepted token) |
