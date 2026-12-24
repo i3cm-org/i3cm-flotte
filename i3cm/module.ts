@@ -3,7 +3,7 @@ import type { ProfileDef, OperationDef, HookDef, CarrierDef, FilterDef, Schedule
 /** The flotte module: fleets of agent sessions on tmux panes. A pane is read and typed into only
  * through the kernel (`showpane`, `sendkeys`), with the kernel's rights and audit; the fleet's
  * drone types only what it read as a job from the kernel and claimed there. */
-export const module = { name: "flotte", requires: ["base", "tasks"], version: "0.5.0", minKernel: "0.12.8" };
+export const module = { name: "flotte", requires: ["base", "tasks"], version: "0.6.0", minKernel: "0.12.8" };
 
 /** The module's own room. Below it the carrier creates one room per fleet, and below that one
  * room per agent. `Fleet` and `Agent` lie in the fleet's room; `Session`, `Screen` and `Job` in
@@ -147,7 +147,8 @@ export const operations: Op[] = [
   { name: "syncTasks" },
   { name: "syncAccountTasks" },
   /** Upgrade hook (runs as the module's carrier): deletes the jobs of versions before 0.5.0 and
-   * settles what they left. */
+   * settles what they left; ends the references of versions before 0.6.0 that only noted who
+   * started a session or asked for a job, and keeps the account's id as a text. */
   { name: "migrate", hookOnly: true },
 ];
 
@@ -217,7 +218,8 @@ export const hooks: HookDef[] = [
   { type: "flotte:StartRight", on: "create", phase: "before", op: "guard" },
   { type: "flotte:ShareRight", on: "create", phase: "before", op: "guard" },
   { type: "flotte:DroneRight", on: "create", phase: "before", op: "guard" },
-  // linking and unlinking every reference of the module's objects
+  // linking and unlinking every reference of the module's objects, the ends kept for the upgrade
+  // only (`startedBy`, `jobRequestedBy`, `screenRequestedBy` and those of 0.4) included
   { type: "flotte:Fleet", on: "link", end: "drone", phase: "before", op: "guard" },
   { type: "flotte:Fleet", on: "unlink", end: "drone", phase: "before", op: "guard" },
   { type: "flotte:Agent", on: "link", end: "fleet", phase: "before", op: "guard" },

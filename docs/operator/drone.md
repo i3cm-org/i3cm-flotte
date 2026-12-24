@@ -1,8 +1,8 @@
 # The fleet drone (manual start)
 
-> **Version 0.5.0, before 1.0.** The drone needs kernel 0.12.8 or later and the module `flotte`
-> 0.5.0: drone and module change their job protocol together, so upgrade both in one go
-> ([../release-notes/0.5.0.md](../release-notes/0.5.0.md#upgrade-from-04)).
+> **Version 0.6.0, before 1.0.** The drone needs kernel 0.12.8 or later and the module `flotte`
+> 0.6.0: the module takes no drone older than itself, so upgrade both in one go
+> ([../release-notes/0.6.0.md](../release-notes/0.6.0.md#upgrade-from-05)).
 > The drone is tested in CI between the kernel mock
 > (`tests/mock-kernel/`) and a real pane host.
 

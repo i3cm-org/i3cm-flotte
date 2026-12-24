@@ -218,6 +218,7 @@ pub const SESSION_ATTRS: &[&str] = &[
     "holders",
     "agentName",
     "accountId",
+    "starter",
 ];
 
 /// Types that can be attached to a session (`@requires(flotte:Session)`), with their attributes
@@ -239,6 +240,7 @@ pub const SESSION_PARTS: &[(&str, &[&str])] = &[
             "jobInputLength",
             "jobInputAt",
             "jobError",
+            "jobRequester",
             "jobRequestedBy",
             "kind",
             "state",
@@ -262,6 +264,7 @@ pub const SESSION_PARTS: &[(&str, &[&str])] = &[
             "screenClosedAt",
             "screenPaneRef",
             "screenError",
+            "screenRequester",
             "screenRequestedBy",
             "screenDay",
             "screenCount",
@@ -470,6 +473,12 @@ pub struct World {
     pub refuse_grant: Option<String>,
     /// tests: the carrier does not see the reference `sponsor` of an agent account
     pub hide_sponsor: bool,
+    /// tests: references protect their target, as a kernel from 0.13 on does: deleting an account
+    /// some object still points to is refused (`object.referenced`). Off, the references to a
+    /// deleted account end with it, as in kernel 0.12
+    pub protect: bool,
+    /// tests: objects the module's carrier does not read
+    pub unseen: BTreeSet<String>,
     /// the module's schedules by operation
     pub generators: BTreeMap<String, Generator>,
     /// tests: the tasks module knows `role` (0.7.0-alpha.11 and later); without it a query that
@@ -832,7 +841,7 @@ impl World {
 
     pub fn reads(&self, account: &str, id: &str) -> bool {
         if account == self.carrier {
-            return self.objs.contains_key(id);
+            return self.objs.contains_key(id) && !self.unseen.contains(id);
         }
         let Some(o) = self.objs.get(id) else {
             return false;
@@ -1579,8 +1588,30 @@ impl World {
         {
             return Err(err("rights.denied", 404));
         }
+        self.check_referenced(id)?;
         self.delete_account(id);
         Ok(())
+    }
+
+    /// With [`World::protect`]: `object.referenced` while a reference points to an account. The
+    /// assignments it holds do not count, they are deleted with it.
+    pub fn check_referenced(&self, id: &str) -> Result<(), String> {
+        let by: Vec<Value> = self
+            .links
+            .iter()
+            .filter(|l| l.to == id && l.reference != "base:Assignment.holder")
+            .map(|l| json!({ "reference": l.reference, "id": l.from }))
+            .collect();
+        if !self.protect || by.is_empty() {
+            return Ok(());
+        }
+        Err(error(
+            "object.referenced",
+            409,
+            "other objects still point to the object",
+            "end these references first",
+            json!({ "id": id, "references": by }),
+        ))
     }
 
     /// Deletes an account with its assignments, as the kernel does: the references to it end,
@@ -2120,10 +2151,12 @@ impl Kernel {
 
     /// A tenant administrator deletes an account (`DELETE /v1/objects/{id}`), outside the module:
     /// its assignments and the references to it end without the module's hook. A required
-    /// reference to it would stop the deletion (`integrity.violated`), and nothing changes.
+    /// reference to it would stop the deletion (`integrity.violated`), and so does any reference
+    /// once references protect their target ([`World::protect`]); then nothing changes.
     pub fn delete_as_admin(&self, account: &str) -> Result<(), String> {
         let saved = self.w.borrow().clone();
         let mut w = self.w.borrow_mut();
+        w.check_referenced(account)?;
         w.delete_account(account);
         if let Err(e) = w.end_state() {
             *w = saved;

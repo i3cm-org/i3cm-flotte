@@ -54,13 +54,14 @@ impl Part {
         let first = c.next().map(|f| f.to_ascii_uppercase()).unwrap_or_default();
         format!("{}{first}{}", self.prefix(), c.as_str())
     }
-    /// The end that names who asked for the job.
+    /// The attribute that names the account (an id) that asked for the job.
+    pub fn requester(self) -> String {
+        self.key("requester")
+    }
+    /// The name under which the answers give that id; before 0.6.0 also the end that named the
+    /// account, which only the upgrade hook still touches.
     pub fn requested_by(self) -> String {
         self.key("requestedBy")
-    }
-    /// The reference of that end, as orders name it.
-    pub fn requested_by_reference(self) -> String {
-        format!("{}.{}", self.ty(), self.requested_by())
     }
 }
 
@@ -125,6 +126,7 @@ fn fresh(
     part: Part,
     kind: &str,
     seq: i64,
+    requested_by: &str,
     now: i64,
     pane_ref: &str,
     extra: &Map<String, Value>,
@@ -151,6 +153,7 @@ fn fresh(
     a.insert(part.key("state"), json!("open"));
     a.insert(part.key("seq"), json!(seq));
     a.insert(part.key("requestedAt"), json!(time::iso(now)));
+    a.insert(part.requester(), json!(requested_by));
     a.insert(part.key("paneRef"), json!(pane_ref));
     for (k, v) in extra {
         a.insert(part.key(k), v.clone());
@@ -159,8 +162,8 @@ fn fresh(
 }
 
 /// Order operations that write a new job into a part of the session: attached with number 1 when
-/// the part is missing, else overwritten with the next number; the end `…RequestedBy` names the
-/// caller; the job keeps the session's pane. The caller has checked that the part's job may be overwritten. Answers the operations
+/// the part is missing, else overwritten with the next number; `…Requester` keeps the
+/// caller's id as a text (a reference would stop the deletion of the account); the job keeps the session's pane. The caller has checked that the part's job may be overwritten. Answers the operations
 /// and the new job's number.
 pub fn write(
     session_id: &str,
@@ -178,18 +181,14 @@ pub fn write(
     let seq = match read(session, part) {
         Some(old) => {
             let seq = old.seq.max(0) + 1;
-            // always: the end may name an account this handle does not read, and unlinking an
-            // empty end does nothing
-            ops.push(json!({ "op": "unlink", "id": session_id, "end": part.requested_by() }));
-            ops.push(json!({ "op": "update", "id": session_id, "types": { t: fresh(part, kind, seq, now, pane_ref, &extra) } }));
+            ops.push(json!({ "op": "update", "id": session_id, "types": { t: fresh(part, kind, seq, requested_by, now, pane_ref, &extra) } }));
             seq
         }
         None => {
-            ops.push(json!({ "op": "attach", "id": session_id, "type": t, "values": fresh(part, kind, 1, now, pane_ref, &extra) }));
+            ops.push(json!({ "op": "attach", "id": session_id, "type": t, "values": fresh(part, kind, 1, requested_by, now, pane_ref, &extra) }));
             1
         }
     };
-    ops.push(json!({ "op": "link", "reference": part.requested_by_reference(), "from": session_id, "to": requested_by }));
     (ops, seq)
 }
 
@@ -204,13 +203,45 @@ pub fn update(session_id: &str, part: Part, attrs: Value) -> Value {
     json!({ "op": "update", "id": session_id, "types": { part.ty(): a } })
 }
 
-/// Order operations that take a part off the session: the end that names the caller first
-/// (always unlinked: it may name an account this handle does not read).
+/// The order operation that takes a part off the session.
 pub fn detach(session_id: &str, part: Part) -> Vec<Value> {
-    vec![
-        json!({ "op": "unlink", "id": session_id, "end": part.requested_by() }),
-        json!({ "op": "detach", "id": session_id, "type": part.ty() }),
-    ]
+    vec![json!({ "op": "detach", "id": session_id, "type": part.ty() })]
+}
+
+/// Order operations that move the ids of accounts out of the references of versions before 0.6.0
+/// (`Session.startedBy`, `Job.jobRequestedBy`, `ScreenJob.screenRequestedBy`) into the text
+/// attributes, and end those references; and how many ids they move. Every end of a type the
+/// session carries is unlinked, also one that shows nothing: it may name an account the handle
+/// does not read (its id is then lost), and unlinking an empty end does nothing. An end that
+/// shows an account wins over the text: only a version before 0.6.0 links it.
+pub fn references_to_text(session_id: &str, session: &Value) -> (Vec<Value>, i64) {
+    let ends = [
+        (SESSION, "startedBy".to_string(), "starter".to_string()),
+        (JOB, Part::Run.requested_by(), Part::Run.requester()),
+        (
+            SCREEN_JOB,
+            Part::Screen.requested_by(),
+            Part::Screen.requester(),
+        ),
+    ];
+    let mut types = Map::new();
+    let mut unlinks = Vec::new();
+    for (t, end, attribute) in ends {
+        if !has_type(session, t) {
+            continue;
+        }
+        if let Some(account) = first_ref(session, &end) {
+            types.insert(t.into(), json!({ attribute: account }));
+        }
+        unlinks.push(json!({ "op": "unlink", "id": session_id, "end": end }));
+    }
+    let moved = types.len() as i64;
+    let mut ops = Vec::new();
+    if !types.is_empty() {
+        ops.push(json!({ "op": "update", "id": session_id, "types": types }));
+    }
+    ops.extend(unlinks);
+    (ops, moved)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -251,7 +282,8 @@ pub fn enroll_account(session: &Value) -> String {
         .to_string()
 }
 
-/// The part as a data source shows it: its attributes by their names, or `null`.
+/// The part as a data source shows it: its attributes by their names (who asked for the job as
+/// `…RequestedBy`), or `null`.
 pub fn shown(session: &Value, part: Part) -> Value {
     if !has_type(session, part.ty()) {
         return Value::Null;
@@ -266,8 +298,12 @@ pub fn shown(session: &Value, part: Part) -> Value {
         .and_then(|p| p.get("attributes"))
         .cloned()
         .unwrap_or_else(|| json!({}));
-    if let Some(by) = first_ref(session, &part.requested_by()) {
-        out[part.requested_by()] = json!(by);
+    if let Some(by) = out
+        .as_object_mut()
+        .and_then(|m| m.remove(&part.requester()))
+        .filter(|v| !v.is_null())
+    {
+        out[part.requested_by()] = by;
     }
     out
 }

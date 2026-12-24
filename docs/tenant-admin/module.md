@@ -1,8 +1,8 @@
 # The module `flotte`: profiles and rights
 
-> **Version 0.5.0, before 1.0.** The module needs kernel 0.12.8 or later and the module `tasks`
-> 0.7.0-alpha.11 or newer. What changed in this version, and how to upgrade from 0.4:
-> [../release-notes/0.5.0.md](../release-notes/0.5.0.md).
+> **Version 0.6.0, before 1.0.** The module needs kernel 0.12.8 or later and the module `tasks`
+> 0.7.0-alpha.11 or newer. What changed in this version, and how to upgrade from 0.5 or 0.4:
+> [../release-notes/0.6.0.md](../release-notes/0.6.0.md).
 
 This page is for tenant administrators and fleet administrators: who sees fleets, who starts
 sessions, who sees a pane and types into it.
@@ -153,8 +153,8 @@ is attached:
 
 | Task at | Assignee |
 |---|---|
-| an agent, while a reason of its session holds (prompt, sign-in, ended program, failed start, pane not registered) | whoever started the session; without a starter as in the next line |
-| an agent, otherwise | the sponsor of the agent's account; if the module cannot read the sponsor, whoever linked the account |
+| an agent, while a reason of its session holds (prompt, sign-in, ended program, failed start, pane not registered) | whoever started the session, if that is a person whose account still exists and the module can read it; otherwise as in the next line |
+| an agent, otherwise | the sponsor of the agent's account; if the module cannot read the sponsor, whoever linked the account; if that account is gone too, nobody (the role alone) |
 | a fleet | whoever bound the drone (`bindDrone`); none for a fleet bound before 0.5.0, until the drone is bound again |
 
 A task has one assignee for all its reasons: while a trust prompt is open, "account off" goes to
@@ -315,8 +315,9 @@ own rights.
 - **An account deleted outside the module** (by a tenant administrator) leaves the agent without
   an account: `issueCode` answers `flotte.no_account`, the pane is not found, and
   `createAccount` makes a new one. Within a minute the module forgets the account's id, and the
-  page shows the agent without an account. Jobs an account or a person asked for never stop
-  their deletion: the reference to whoever asked ends with them (the audit keeps who it was). Accounts that an earlier build of the module switched off
+  page shows the agent without an account. Sessions an account or a person
+  started and jobs they asked for never stop their deletion: the module keeps only the id of
+  whoever it was, as a text, and the id stays. Accounts that an earlier build of the module switched off
   instead of deleting still count against their sponsor's 20; a tenant administrator deletes
   them.
 

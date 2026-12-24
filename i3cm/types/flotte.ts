@@ -106,6 +106,11 @@ export class Session {
   accountId?: string;
   agent!: Ref<Agent, "session", "0..1">;
   account?: Ref<AgentAccount, "flotteSession">;
+  /** The account (an id) that started the current or last run; a text, never a reference, like
+   * `Agent.linkedBy`. */
+  starter?: string;
+  // before 0.6.0: declared for one more version so that the upgrade can move the id into
+  // `starter` and end the reference; never linked
   startedBy?: Ref<Account, "flotteStarted">;
 }
 
@@ -124,7 +129,7 @@ export class Screen {
  * and closes it. Read only by holders of `paneWriter` or `paneOwner`, the drone and the carrier.
  * Every attribute carries the prefix `job`, as filters on the session name a part's attributes
  * by their bare name. The attributes without the prefix and the ends `session` and `requestedBy`
- * are what jobs were before 0.5.0 (objects of their own): declared for one more version so that
+ * are what jobs were before 0.5.0 (objects of their own): still declared for now so that
  * the upgrade can read and delete them, never written. */
 @ns("flotte") @requires(Session)
 export class Job {
@@ -145,7 +150,9 @@ export class Job {
   jobInputLength?: Int;
   jobInputAt?: DateTime;
   jobError?: Enum<"pane_changed" | "host_down" | "rejected" | "not_running" | "drone_timeout" | "stale_key" | "code_expired" | "wrong_account" | "not_writable" | "token_lost" | "rate_limited" | "redeem_timeout">;
-  /** Whoever asked for the job. Optional: the reference ends when that account is deleted. */
+  /** The account (an id) that asked for the job; a text, never a reference. */
+  jobRequester?: string;
+  // before 0.6.0, for the upgrade only, never linked
   jobRequestedBy?: Ref<Account, "flotteJobRequested">;
   // before 0.5.0, never written
   @indexed kind?: Enum<"screen" | "start" | "stop" | "keys" | "enroll" | "wipe">;
@@ -173,6 +180,9 @@ export class ScreenJob {
   /** The session's pane when the job was written: the drone takes the snapshot of this pane. */
   screenPaneRef?: string;
   screenError?: Enum<"pane_changed" | "host_down" | "rejected" | "not_running" | "drone_timeout" | "stale_key" | "code_expired" | "wrong_account" | "not_writable" | "token_lost" | "rate_limited" | "redeem_timeout">;
+  /** The account (an id) that asked for the snapshot; a text, never a reference. */
+  screenRequester?: string;
+  // before 0.6.0, for the upgrade only, never linked
   screenRequestedBy?: Ref<Account, "flotteScreenRequested">;
   screenDay?: LocalDate;
   screenCount?: Int;

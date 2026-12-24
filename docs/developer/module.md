@@ -1,14 +1,14 @@
 # The module `flotte`: types, operations, profiles
 
-> **Version 0.5.0, before 1.0.** The module needs kernel 0.12.8 or later (`minKernel`; WIT
+> **Version 0.6.0, before 1.0.** The module needs kernel 0.12.8 or later (`minKernel`; WIT
 > `i3cm:module@0.11.0`: pane routes, `directOnly`, `humanOnly`, `secretResult`, agent accounts of
 > a module that its carrier can delete; part types with `@requires`; the frame that opens pages by
 > level; the command line `i3cm op`) and the module `tasks` 0.7.0-alpha.11 or newer (`requires:
 > ["base", "tasks"]`; the kernel checks no minimum version there). Its logic, the drone's control
 > part and the pages are tested against `tests/mock-kernel/`, a small stand-in for the kernel's
 > HTTP API. The mock does not answer `module.upgrade_pending` or `module.no_runtime`. Names and
-> formats may still change before 1.0. What changed in this version, and how to upgrade from 0.4:
-> [../release-notes/0.5.0.md](../release-notes/0.5.0.md).
+> formats may still change before 1.0. What changed in this version, and how to upgrade from 0.5
+> or 0.4: [../release-notes/0.6.0.md](../release-notes/0.6.0.md).
 
 The module keeps fleets of agent sessions as kernel objects. A pane is read and typed into only
 through the kernel, with the kernel's rights and audit; the fleet's drone types only what it read
@@ -51,15 +51,19 @@ decision to the kernel's rights and the hooks of the tasks module. Every other `
 `422 flotte.managed`: one that names another type, alone or beside the task (a `tasks:Deadline`
 too), and every one at a session.
 
-No reference of the module's types to an account or a person is required: when the kernel deletes
-an account, the references to it end with it (the module's hooks do not run for that), and no
-fleet, agent, session or job stops the deletion.
+Whoever only did something is named by a text, the id of the account, never by a reference:
+`Fleet.boundBy`, `Agent.linkedBy`, `Session.starter`, `jobRequester` and `screenRequester`. So a
+person who started sessions or asked for jobs can be deleted, also on a kernel that refuses to
+delete an object something still points to; the id stays and may name an account that is gone.
+Read the account before you link it. Three references to accounts remain, because they bind the
+account: `Fleet.drone`, `Agent.account` and `Session.account`. None is required: when kernel 0.12
+deletes such an account, the references to it end with it (the module's hooks do not run for that).
 
 | Type | Lies in | Content |
 |---|---|---|
 | `flotte:Fleet` | the fleet's room | `name` (unique), `state` (`requested` until the drone registers for the first time, `running`, `stopped` after an upgrade of the module until the drone registers again, `retired`), `maxAgents` (1 to 20: a person sponsors at most 20 agent accounts of one module), `profiles` (as the drone reports them), `sealKey`, `droneVersion`, `startedAt`, `droneAssignment` (the assignment of `flotte:drone` made for the bound drone), `accountsRoom` (the room `_accounts`), `requestedAt` (when the fleet was created; empty for fleets made before 0.5.0), `boundBy` (the id of the account whose `bindDrone` bound the drone; a text, not a reference), `droneSilentSince` (since when a job of the fleet stayed unanswered: set by the schedule when it ends a job with `drone_timeout`, emptied by the drone's next `registerDrone`, `claimJob`, `reportJob` or `reportState`), reference `drone` |
 | `flotte:Agent` | the fleet's room | `name` (unique in the room), `slot`, `profile`, `state` (`active`, `removing`), `accountAssignment` (the assignment of `flotte:agent` made for the agent's account), `codeAt` (when a code for the agent's account could last have been issued: `createAccount`, then each `issueCode`; empty for agents made before 0.5.0), the account attributes below, references `fleet` and `account` (the account meant for the agent) |
-| `flotte:Session` | the agent's room | `state` (`stopped`, `starting`, `running`, `trust_prompt`, `auth_prompt`, `exited`), `stateSince`, `paneRef`, `startedAt`, `mailSince`, the report counters `reportDay`, `reportCount`, `lastReportAt`, `holders` (the pane profiles assigned for this run, `<mode>:<account>:<assignment>`), `agentName` and `accountId` (copied for holders of a pane profile, who may read neither the agent nor its account), references `agent`, `account`, `startedBy` |
+| `flotte:Session` | the agent's room | `state` (`stopped`, `starting`, `running`, `trust_prompt`, `auth_prompt`, `exited`), `stateSince`, `paneRef`, `startedAt`, `mailSince`, the report counters `reportDay`, `reportCount`, `lastReportAt`, `holders` (the pane profiles assigned for this run, `<mode>:<account>:<assignment>`), `agentName` and `accountId` (copied for holders of a pane profile, who may read neither the agent nor its account), `starter` (the id of the account that started the current or last run; a text, not a reference), references `agent`, `account` |
 | `flotte:Screen` | the agent's room | the last snapshot in the text `flotte:screen`, `at`, `paneRef`, reference `session`; earlier snapshots are versions |
 | `flotte:Job` | a part of the session | the session's job for the drone: a start, a stop, an input, an enrolment or a wipe. See [Jobs](#jobs-parts-of-the-session) |
 | `flotte:ScreenJob` | a part of the session | the session's snapshot job for the drone, with the day's count of snapshots. See [Jobs](#jobs-parts-of-the-session) |
@@ -118,7 +122,7 @@ filter on `flotte:Session` names the attributes of an attached part by their bar
 | `jobEnter` | an input ends with Enter |
 | `jobInputLength`, `jobInputAt` | the characters of an input and when it was given: what stays of an input |
 | `jobError` | `pane_changed`, `host_down`, `rejected`, `not_running`, `drone_timeout`, `stale_key`, `code_expired`, `wrong_account`, `not_writable`, `token_lost`, `rate_limited`, `redeem_timeout` |
-| end `jobRequestedBy` | whoever asked for the job (optional: it ends when that account is deleted) |
+| `jobRequester` | the id of the account that asked for the job; a text, not a reference |
 
 | `flotte:ScreenJob` | Content |
 |---|---|
@@ -128,18 +132,23 @@ filter on `flotte:Session` names the attributes of an attached part by their bar
 | `screenPaneRef` | the session's pane when the job was written: the drone takes the snapshot of this pane and reports it back; if the pane changed meanwhile the job fails with `pane_changed` |
 | `screenError` | as `jobError` |
 | `screenDay`, `screenCount` | the UTC day and the number of snapshot jobs of the session on that day (the daily budget: 200 per session, 500 per fleet) |
-| end `screenRequestedBy` | whoever asked for the snapshot |
+| `screenRequester` | the id of the account that asked for the snapshot; a text, not a reference |
 
 `flotte:Job` also still declares the attributes of 0.4 without a prefix (`kind`, `state`,
 `requestedAt`, `claimedAt`, `closedAt`, `paneRef`, `payload`, `enter`, `error`) and the ends
 `session` and `requestedBy`, all optional. Nothing writes or reads them but the upgrade hook,
-which deletes the job objects of 0.4 ([Upgrade hook](#upgrade-hook)). They go with the next
+which deletes the job objects of 0.4 ([Upgrade hook](#upgrade-hook)). They go with a later
 version.
+
+The ends of 0.5 that named an account, `flotte:Session.startedBy`, `flotte:Job.jobRequestedBy` and
+`flotte:ScreenJob.screenRequestedBy`, stay declared for this one version as well: the upgrade hook
+can only read and end a reference the module still declares, and an attribute cannot take the name
+of an end. Nothing links them any more.
 
 **One job, its number.** While the part is attached, a job is the pair of the session's id and
 the part's number (`jobSeq`, `screenSeq`). A new job overwrites the part whose job has ended: one
 order sets every attribute of the part (those not used to `null`, so nothing of the job before
-stays), counts the number up by one and links `…RequestedBy` to the caller. When the part is
+stays), counts the number up by one and writes the caller's id into `…Requester`. When the part is
 missing, the order attaches it with number 1. After the part was taken off, the count starts at
 1 again; over time a job is the triple with its `…RequestedAt`. In parameters and answers the
 session's id is called `job` and the number `seq`.
@@ -201,8 +210,8 @@ was attached. `sendKeys` and `overview`'s `canWrite` ask the same question
 (`may(session, "write")`). The right would let a holder order `update`, `link` and `unlink` on the
 parts at the kernel, so the hook `guard` (phase `before`) stands on `create`, `update` and
 `delete` of both part types and on `link` and `unlink` of each of their ends (`jobRequestedBy`,
-`screenRequestedBy`, and the ends of 0.4), and refuses everyone but the module's carrier with
-`422 flotte.managed`, a tenant administrator too. Attaching and detaching a part count as
+`screenRequestedBy` and the ends of 0.4, all kept for the upgrade only), and refuses everyone but
+the module's carrier with `422 flotte.managed`, a tenant administrator too. Attaching and detaching a part count as
 `create` and `delete` of its type. The hook is the only barrier there: a new end of a part type
 needs its two hooks. No profile of the module gives `history` on the two part types.
 
@@ -248,8 +257,8 @@ job's number at that session ([Jobs](#jobs-parts-of-the-session)).
 | `claimJob` | the bound drone | `job` (the session), `seq` | claims the job of the part `flotte:Job` with that number: `open` → `claimed`. See [The drone's protocol](#the-drones-protocol) |
 | `reportJob` | the bound drone | `job` (the session), `part` (`run`, the default, or `screen`), `seq`; `outcome` (`done`, `failed`), `error`, `state`, `paneRef`, `screen`, `joined` (`enroll` only) | closes the job of that part with that number; a snapshot job is reported without a claim. See [The drone's protocol](#the-drones-protocol) |
 | `reportState` | the bound drone | `session`, `state`, `paneRef`, `mailSince` (missing: unchanged, `null`: cleared), `screen` | a session's state; at most 200 reports per session and UTC day, 30 s apart unless the change needs a person |
-| `overview` | data source | `fleet` (optional) | what the caller may see of fleets, agents and sessions, with the actions offered; per agent `account`, the id of the agent's account (from the session's copy when the caller cannot read the account); per session `registered` (`true`, `false`, or `null` when the caller cannot read the account; `false` once the account was deleted and the schedule has run); for a fleet administrator per agent `accountInfo` of an account the module made (`active`, `tokens`, `tokenExpires`, `redeemedAt`, `attemptsAfterUse`, `lastUsed`, never a code or a token), asked with the caller's own identity: the kernel answers it only to the account's sponsor (and its guardians), so a second fleet administrator does not see it, and nobody sees it for an account of another module or of a tenant administrator. Per agent also `accountOrigin`, `a2aAgent`, `assigned` (whether the module keeps an assignment of `flotte:agent` for the account), `accountActive`, `enroll`, `enrollError`, `codeWaiting` (a sealed code is kept), `sponsorChanged`, `wakerStale` (`wakerDrone` is set and is not the fleet's drone; the mark the carrier keeps on the agent, so it is the same for every caller, also one who cannot read the drone's account) and `linkedByMe` (the caller made the current assignment; the id of `linkedBy` itself is not shown); per fleet `sealKey` and `droneSilentSince`. New in 0.5.0: per fleet and per agent `task`, the module's own task part at the object (role `flotte:fleetOperator`) as far as the caller reads it (`{subject, status}`), else `null`; per session `job`, the current or last job for a caller who reads the part (`{kind, state, seq, requestedAt, closedAt, error, inputLength}`), else `null`; per session `canWrite`, asked as the kernel's input route asks (`write` on every type the session carries), and `writeBlockedBy` (when `canWrite` is `false`: the types on the session besides the module's own, as far as the caller sees them; else `[]`); at the top `health`, for a fleet administrator `{schedules, tasksOutdated}`, else `null` ([Tasks](#tasks)). The sponsor does not read the account itself (it lies in `_accounts`, which only the account, the carrier and a tenant administrator read), so the module takes its id from the session; without `fleet` also `shared`: sessions shared with the caller whose fleet it cannot see |
-| `jobs` | data source | `session` | `{session, job, screen}`: the session's two job parts, each with its attributes under their names (`jobKind`, `jobState`, …, `screenState`, …) and the id in `jobRequestedBy` or `screenRequestedBy`, or `null` when the part is not attached. For readers of `flotte:Job` only (`404 rights.denied` otherwise). There is no list of earlier jobs any more |
+| `overview` | data source | `fleet` (optional) | what the caller may see of fleets, agents and sessions, with the actions offered; per agent `account`, the id of the agent's account (from the session's copy when the caller cannot read the account); per session `startedBy`, the id in `Session.starter` (shown whether the caller reads that account or not, and also after it was deleted), and `registered` (`true`, `false`, or `null` when the caller cannot read the account; `false` once the account was deleted and the schedule has run); for a fleet administrator per agent `accountInfo` of an account the module made (`active`, `tokens`, `tokenExpires`, `redeemedAt`, `attemptsAfterUse`, `lastUsed`, never a code or a token), asked with the caller's own identity: the kernel answers it only to the account's sponsor (and its guardians), so a second fleet administrator does not see it, and nobody sees it for an account of another module or of a tenant administrator. Per agent also `accountOrigin`, `a2aAgent`, `assigned` (whether the module keeps an assignment of `flotte:agent` for the account), `accountActive`, `enroll`, `enrollError`, `codeWaiting` (a sealed code is kept), `sponsorChanged`, `wakerStale` (`wakerDrone` is set and is not the fleet's drone; the mark the carrier keeps on the agent, so it is the same for every caller, also one who cannot read the drone's account) and `linkedByMe` (the caller made the current assignment; the id of `linkedBy` itself is not shown); per fleet `sealKey` and `droneSilentSince`. New in 0.5.0: per fleet and per agent `task`, the module's own task part at the object (role `flotte:fleetOperator`) as far as the caller reads it (`{subject, status}`), else `null`; per session `job`, the current or last job for a caller who reads the part (`{kind, state, seq, requestedAt, closedAt, error, inputLength}`), else `null`; per session `canWrite`, asked as the kernel's input route asks (`write` on every type the session carries), and `writeBlockedBy` (when `canWrite` is `false`: the types on the session besides the module's own, as far as the caller sees them; else `[]`); at the top `health`, for a fleet administrator `{schedules, tasksOutdated}`, else `null` ([Tasks](#tasks)). The sponsor does not read the account itself (it lies in `_accounts`, which only the account, the carrier and a tenant administrator read), so the module takes its id from the session; without `fleet` also `shared`: sessions shared with the caller whose fleet it cannot see |
+| `jobs` | data source | `session` | `{session, job, screen}`: the session's two job parts, each with its attributes under their names (`jobKind`, `jobState`, …, `screenState`, …), except that the id of whoever asked (`jobRequester`, `screenRequester`) keeps its earlier names `jobRequestedBy` and `screenRequestedBy` here, or `null` when the part is not attached. For readers of `flotte:Job` only (`404 rights.denied` otherwise). There is no list of earlier jobs any more |
 
 ### The drone's protocol
 
@@ -409,7 +418,7 @@ code is `ops/logic/src/tasks.rs`.
 | `subject` | `Fleet <fleet>, agent <agent>: ` or `Fleet <fleet>: `, then one piece per reason in a fixed order, joined by `; `; at most 200 characters (the names in the head are cut to 16, then to 8 characters when needed; the pieces stay whole) |
 | `status` | `open`, when attaching; set back to `open` with a new subject should it stand at `done` or `cancelled` |
 | `role` | `flotte:fleetOperator` |
-| `assignees` | at most one account, linked when attaching; replaced only while the task names exactly one assignee and that one is an account the module put there |
+| `assignees` | at most one account, linked when attaching, and only if the carrier reads it at that moment (a starter also only if it is a person): the ids the module keeps are texts, and a deleted account never fails a run; replaced only while the task names exactly one assignee and that one is an account the module put there |
 | `due`, `dueDate`, `deferredTo`, `followUpAt`, `plannedAt`, `doneAt`, `waitingFor`, `origin`, `recurrence`, `advancedAt`, `escalatedAt` | `null` when attaching, never afterwards |
 | `description` | never named, in no order |
 
@@ -793,8 +802,9 @@ carries the old number and gets `flotte.job_closed`; it changes nothing.
 
 The hook `upgrade` runs the operation `migrate` (`hookOnly`) as the module's carrier when the
 kernel upgrades the module in a tenant. It works in sections of at most 10 orders (it answers
-`{"more": true, "state": {}}` and the kernel calls it again), finds its work afresh each time,
-and a second run writes nothing.
+`{"more": true, "state": {"after", "moved"}}` and the kernel calls it again with that state). Steps
+1 to 3 find their work afresh each time; step 4 walks the sessions in the order of their ids,
+`after` being the last one done. A section may run twice, and a second run changes no data.
 
 1. Every object that carries `flotte:Job` and is not a session is deleted: the job objects of
    0.4. Nothing is carried over. This is required, not tidying: `flotte:Job` now needs a session
@@ -807,10 +817,16 @@ and a second run writes nothing.
 3. Every fleet that is `running` with a `droneVersion` below the module's is set `stopped`. `registerDrone` of the new drone sets it
    `running` again; the drone does that at its start and, when it ran before the upgrade, at its
    next reconcile.
-4. No task is attached here; the first runs of the task schedules do that.
+4. In every session the references of 0.5 that only noted who did something become texts:
+   `startedBy` → `starter`, `jobRequestedBy` → `jobRequester`, `screenRequestedBy` →
+   `screenRequester`, one order per session. Each of these ends is unlinked, also one that shows no
+   account: the carrier may be unable to read the account it names. The id of such an account is
+   not carried over. Frozen accounts do not matter: the reference belongs to the session. No
+   reference of these three is left afterwards.
+5. No task is attached here; the first runs of the task schedules do that.
 
 The answer names the counts: `{deletedJobs, sessionsStopped, enrolmentsFailed, wipes,
-fleetsStopped}`. `Fleet.requestedAt`, `Fleet.boundBy` and `Agent.codeAt` stay empty on what was
+fleetsStopped, accountIdsMoved}` (the first five of the last section, `accountIdsMoved` of all). `Fleet.requestedAt`, `Fleet.boundBy` and `Agent.codeAt` stay empty on what was
 made before 0.5.0: an empty `requestedAt` counts as older than 24 hours, an empty `codeAt` as
 older than 60 minutes, and a task at such a fleet names no assignee until `bindDrone` is called
 again.

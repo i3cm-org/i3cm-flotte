@@ -3560,7 +3560,7 @@ fn module_errors_keep_their_status() {
 
 /// An agent account of the module that started another agent's session (so it requested a job)
 /// is deleted with its agent; a person who requested jobs is deleted by a tenant administrator.
-/// Jobs keep no account from being deleted: the reference to whoever asked ends with it.
+/// Jobs keep no account from being deleted: they name whoever asked by a text, which stays.
 #[test]
 fn an_account_that_requested_jobs_can_be_deleted() {
     let t = T::new();
@@ -3574,8 +3574,8 @@ fn an_account_that_requested_jobs_can_be_deleted() {
     ));
     let job = t.session.clone();
     assert_eq!(
-        t.k.w.borrow().targets(&job, "jobRequestedBy"),
-        vec![acc.clone()],
+        t.job_attr(&job, "requester"),
+        json!(acc),
         "a job the agent's account asked for"
     );
     ok(t.k.call(
@@ -3588,7 +3588,10 @@ fn an_account_that_requested_jobs_can_be_deleted() {
         let w = t.k.w.borrow();
         assert!(!w.objs.contains_key(&acc), "the account is deleted");
         assert!(w.objs[&job].carries("flotte:Job"), "the job stays");
-        assert!(w.targets(&job, "jobRequestedBy").is_empty());
+        assert_eq!(
+            w.objs[&job].of("flotte:Job").unwrap()["jobRequester"],
+            json!(acc)
+        );
     }
     // a person who started sessions, deleted outside the module
     t.drone_does("start", REF1, None);
@@ -5478,23 +5481,30 @@ fn a_refusing_tasks_module_stops_writes_of_the_object_with_the_task() {
     ok(t.claim(&job));
 }
 
-/// The end that names who asked for a job may name an account the carrier does not read; its
-/// handle then shows no end. The orders unlink it all the same.
+/// Writing a job keeps who asked for it as a text and touches no end, whether the part is there
+/// or not; taking the part off is one operation.
 #[test]
-fn the_requester_of_a_job_is_unlinked_unseen() {
+fn the_requester_of_a_job_is_a_text() {
     let session = json!({ "id": "s", "types": ["flotte:Session", "flotte:Job", "flotte:ScreenJob"],
         "parts": [
             { "type": "flotte:Job", "attributes": { "jobKind": "keys", "jobState": "done", "jobSeq": 3 } },
             { "type": "flotte:ScreenJob", "attributes": { "screenState": "done", "screenSeq": 3 } },
         ] });
-    for (part, end) in [
-        (Part::Run, "jobRequestedBy"),
-        (Part::Screen, "screenRequestedBy"),
+    let bare = json!({ "id": "s", "types": ["flotte:Session"], "parts": [] });
+    for (part, name) in [
+        (Part::Run, "jobRequester"),
+        (Part::Screen, "screenRequester"),
     ] {
-        let unlink = json!({ "op": "unlink", "id": "s", "end": end });
         let (ops, seq) = job::write("s", &session, part, "stop", "p", 0, Default::default());
-        assert_eq!((ops[0].clone(), seq), (unlink.clone(), 4));
-        assert_eq!(job::detach("s", part)[0], unlink);
+        assert_eq!((ops.len(), seq), (1, 4), "{ops:?}");
+        assert_eq!(ops[0]["types"][part.ty()][name], json!("p"));
+        let (ops, seq) = job::write("s", &bare, part, "stop", "p", 0, Default::default());
+        assert_eq!((ops.len(), seq), (1, 1), "{ops:?}");
+        assert_eq!(ops[0]["values"][name], json!("p"));
+        assert_eq!(
+            job::detach("s", part),
+            [json!({ "op": "detach", "id": "s", "type": part.ty() })]
+        );
     }
 }
 
@@ -6210,6 +6220,7 @@ fn a_job_is_attached_then_overwritten_naming_every_attribute() {
         "jobInputLength",
         "jobInputAt",
         "jobError",
+        "jobRequester",
     ] {
         assert!(names.contains(&n.to_string()), "{n} in {names:?}");
     }
@@ -6230,7 +6241,7 @@ fn a_job_is_attached_then_overwritten_naming_every_attribute() {
         .unwrap();
     assert_eq!(
         update["types"]["flotte:Job"].as_object().unwrap().len(),
-        12,
+        13,
         "{update}"
     );
     // no order of the module names a legacy attribute
@@ -6264,6 +6275,11 @@ fn a_job_is_attached_then_overwritten_naming_every_attribute() {
                     r != "flotte:Job.session" && r != "flotte:Job.requestedBy",
                     "{o}"
                 );
+                // nor an end that only noted who did something (before 0.6.0)
+                let end = o["end"].as_str().unwrap_or_default();
+                for e in ["startedBy", "jobRequestedBy", "screenRequestedBy"] {
+                    assert!(end != e && !r.ends_with(&format!(".{e}")), "{o}");
+                }
             }
         }
     }
@@ -6458,12 +6474,6 @@ fn tick_keeps_an_ended_part_a_day() {
     assert!(
         !t.k.w.borrow().objs[&t.session].carries("flotte:Job"),
         "detached after a day"
-    );
-    assert!(
-        t.k.w
-            .borrow()
-            .targets(&t.session, "jobRequestedBy")
-            .is_empty()
     );
 }
 
@@ -7020,11 +7030,14 @@ fn the_upgrade_from_the_earlier_versions() {
     assert_eq!(t.job_attr(&session2, "kind"), json!("wipe"));
     assert_eq!(t.job_attr(&session2, "seq"), json!(1));
     assert_eq!(t.k.w.borrow().attr(&t.fleet, "state"), json!("stopped"));
-    // a second run changes nothing
+    // a second run changes no data: it only ends the ends of the sessions again, unseen
     let from = t.order_count();
     ok(t.k.upgrade());
     assert!(
-        t.orders_since(from).is_empty(),
+        t.orders_since(from)
+            .iter()
+            .flat_map(ops_of)
+            .all(|o| o["op"] == "unlink"),
         "{:?}",
         t.orders_since(from)
     );
@@ -7040,4 +7053,263 @@ fn the_upgrade_from_the_earlier_versions() {
     );
     ok(t.k.call(&t.drone, "registerDrone", json!({ "fleet": t.fleet, "profiles": ["shell", "demo-agent"], "droneVersion": crate::VERSION }), Via::Request));
     assert_eq!(t.k.w.borrow().attr(&t.fleet, "state"), json!("running"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Accounts that only did something are named by a text (0.6.0)
+
+/// The references of versions before 0.6.0 that only noted who did something.
+const WHO_ENDS: [&str; 3] = [
+    "flotte:Session.startedBy",
+    "flotte:Job.jobRequestedBy",
+    "flotte:ScreenJob.screenRequestedBy",
+];
+
+impl T {
+    fn who_links(&self) -> usize {
+        let w = self.k.w.borrow();
+        w.links
+            .iter()
+            .filter(|l| WHO_ENDS.contains(&l.reference.as_str()))
+            .count()
+    }
+
+    /// The three texts of a session: starter, who asked for the job, who asked for the snapshot.
+    fn who(&self, session: &str) -> [Value; 3] {
+        [
+            self.k.w.borrow().attr(session, "starter"),
+            self.job_attr(session, "requester"),
+            self.job_attr(session, "screenRequester"),
+        ]
+    }
+
+    /// Puts a session into the state of 0.5.0: the accounts at the ends, no texts.
+    fn as_in_050(&self, session: &str, who: [Option<&str>; 3]) {
+        let mut w = self.k.w.borrow_mut();
+        let o = w.objs.get_mut(session).unwrap();
+        o.attrs.remove("starter");
+        for t in ["flotte:Job", "flotte:ScreenJob"] {
+            if !o.carries(t) {
+                o.types.push(t.into());
+            }
+        }
+        let done = |v: Value| v.as_object().cloned().unwrap();
+        o.parts.insert(
+            "flotte:Job".into(),
+            done(json!({ "jobKind": "stop", "jobState": "done", "jobSeq": 3 })),
+        );
+        o.parts.insert(
+            "flotte:ScreenJob".into(),
+            done(json!({ "screenState": "done", "screenSeq": 2 })),
+        );
+        for (reference, account) in WHO_ENDS.iter().zip(who) {
+            if let Some(a) = account {
+                w.link(reference, session, a);
+            }
+        }
+    }
+}
+
+/// A start, an input and a snapshot name the caller by a text and link nothing; the answers keep
+/// their fields; and the account can be deleted where references protect their target.
+#[test]
+fn starts_and_jobs_name_the_caller_by_a_text() {
+    let t = T::new();
+    t.k.w.borrow_mut().protect = true;
+    t.start(&t.op, REF1);
+    ok(t.keys(&t.op, "x"));
+    t.k.advance(11_000);
+    ok(t.k.pane_show(&t.op, &t.account));
+    assert_eq!(t.who_links(), 0, "no reference to whoever did it");
+    let op = json!(t.op);
+    assert_eq!(t.who(&t.session), [op.clone(), op.clone(), op.clone()]);
+    let answers = |who: &str| {
+        let ov = overview_entry(&t, who, &t.agent)["session"]["startedBy"].clone();
+        let jobs =
+            ok(t.k.call(who, "jobs", json!({ "session": t.session }), Via::Request));
+        for (part, name) in [("job", "jobRequester"), ("screen", "screenRequester")] {
+            assert!(jobs[part].get(name).is_none(), "one name in the answer");
+        }
+        (
+            ov,
+            jobs["job"]["jobRequestedBy"].clone(),
+            jobs["screen"]["screenRequestedBy"].clone(),
+        )
+    };
+    assert_eq!(answers(&t.op), (op.clone(), op.clone(), op.clone()));
+    t.k.delete_as_admin(&t.op).unwrap();
+    assert_eq!(t.who(&t.session), [op.clone(), op.clone(), op], "it stays");
+}
+
+/// The starter's account is gone when the session needs a person: the run works, and the task
+/// names whom it names without a starter, or nobody.
+#[test]
+fn a_deleted_starter_is_no_assignee() {
+    for linked in [true, false] {
+        let t = T::new();
+        t.k.w.borrow_mut().protect = true;
+        t.start(&t.op, REF1);
+        if !linked {
+            t.set(&t.agent, json!({ "linkedBy": null }));
+        }
+        t.k.delete_as_admin(&t.op).unwrap();
+        t.session_in("trust_prompt", 61_000);
+        let r = t.sync();
+        assert_eq!(r["attached"], json!(1), "{r}");
+        let want = if linked {
+            vec![t.admin.clone()]
+        } else {
+            vec![]
+        };
+        assert_eq!(t.assignees(&t.agent), want);
+        // the next run has nothing to do either
+        let from = t.order_count();
+        t.sync();
+        assert!(t.orders_since(from).is_empty());
+    }
+}
+
+/// A starter the carrier does not read, or that is no person, is not linked; one an earlier
+/// version linked although it is an agent gives way to a person.
+#[test]
+fn only_a_readable_person_becomes_the_assignee_as_starter() {
+    let t = T::new();
+    t.set(&t.agent, json!({ "linkedBy": null }));
+    t.start(&t.op, REF1);
+    t.k.w.borrow_mut().unseen.insert(t.op.clone());
+    t.session_in("trust_prompt", 61_000);
+    t.sync();
+    assert!(t.task(&t.agent).is_some());
+    assert!(t.assignees(&t.agent).is_empty(), "not readable");
+
+    let t = T::new();
+    let starter = t.k.agent_account("starter-agent");
+    t.k.assign("flotte:operator", &starter, &t.fleet_room);
+    t.set(&t.agent, json!({ "linkedBy": null }));
+    t.start(&starter, REF1);
+    t.session_in("trust_prompt", 61_000);
+    t.sync();
+    assert!(t.task(&t.agent).is_some());
+    assert!(t.assignees(&t.agent).is_empty(), "an agent account");
+    t.k.w
+        .borrow_mut()
+        .link("tasks:Task.assignees", &t.agent, &starter);
+    t.set(&t.agent, json!({ "linkedBy": t.admin }));
+    t.sync();
+    assert_eq!(t.assignees(&t.agent), vec![t.admin.clone()]);
+}
+
+/// The upgrade from 0.5.0: in every session, over several sections, the ids move into the texts
+/// and every reference ends, also one to an account the carrier does not read; a second run
+/// changes nothing; then the accounts can be deleted.
+#[test]
+fn the_upgrade_turns_references_to_accounts_into_texts() {
+    let t = T::new();
+    let fleet = fleet_with_drone(&t, "many", 20);
+    let mut sessions = vec![t.session.clone()];
+    for i in 0..13 {
+        let r = ok(t.k.call(
+            &t.admin,
+            "addAgent",
+            json!({ "fleet": fleet, "name": format!("a{i}"), "profile": "shell" }),
+            Via::Request,
+        ));
+        sessions.push(s(&r, "session"));
+    }
+    let (starter, asker, looker) = (
+        t.k.person("starter"),
+        t.k.agent_account("asker"),
+        t.k.person("looker"),
+    );
+    let hidden = t.k.person("hidden");
+    t.k.w.borrow_mut().unseen.insert(hidden.clone());
+    // the last session has no link at all, the one before names an account nobody reads, and the
+    // first is without job parts
+    let n = sessions.len();
+    for (i, sid) in sessions.iter().enumerate().skip(1) {
+        let who = if i == n - 1 {
+            [None, None, None]
+        } else if i == n - 2 {
+            [Some(hidden.as_str()), Some(&hidden), Some(&looker)]
+        } else {
+            [Some(starter.as_str()), Some(&asker), Some(&looker)]
+        };
+        t.as_in_050(sid, who);
+    }
+    t.k.w
+        .borrow_mut()
+        .link("flotte:Session.startedBy", &sessions[0], &starter);
+    let accounts = [&starter, &asker, &looker, &hidden];
+    // where references protect their target, each of these accounts is held
+    t.k.w.borrow_mut().protect = true;
+    for a in accounts {
+        assert_eq!(
+            error_id(&t.k.delete_as_admin(a).unwrap_err()),
+            "object.referenced"
+        );
+    }
+    assert!(t.who_links() > 30);
+
+    let r = ok(t.k.upgrade());
+    assert_eq!(t.who_links(), 0, "no reference is left");
+    // one at the first session, three at eleven, the snapshot's at the one with the hidden account
+    assert_eq!(
+        r["accountIdsMoved"],
+        json!(1 + 3 * (n as i64 - 3) + 1),
+        "{r}"
+    );
+    let check = || {
+        assert_eq!(
+            t.who(&sessions[0]),
+            [json!(starter), Value::Null, Value::Null]
+        );
+        for sid in &sessions[1..n - 2] {
+            assert_eq!(
+                t.who(sid),
+                [json!(starter), json!(asker), json!(looker)],
+                "{sid}"
+            );
+        }
+        assert_eq!(
+            t.who(&sessions[n - 2]),
+            [Value::Null, Value::Null, json!(looker)]
+        );
+        assert_eq!(
+            t.who(&sessions[n - 1]),
+            [Value::Null, Value::Null, Value::Null]
+        );
+    };
+    check();
+    let r = ok(t.k.upgrade());
+    assert_eq!(r["accountIdsMoved"], json!(0), "{r}");
+    check();
+    for a in accounts {
+        t.k.delete_as_admin(a).unwrap();
+    }
+    check();
+    // and with the accounts gone the upgrade still runs
+    ok(t.k.upgrade());
+    check();
+}
+
+/// A section of the upgrade that is run again with the same state, as after a restart, moves
+/// nothing twice and leaves nothing out.
+#[test]
+fn a_section_of_the_upgrade_runs_twice() {
+    let t = T::new();
+    t.as_in_050(&t.session, [Some(&t.op), Some(&t.op), Some(&t.op)]);
+    let sys = carrier(&t.k);
+    let r = ok(crate::ops::migrate(
+        &sys,
+        &json!({ "state": { "after": "" } }),
+    ));
+    assert_eq!(r["accountIdsMoved"], json!(3), "{r}");
+    let r = ok(crate::ops::migrate(
+        &sys,
+        &json!({ "state": { "after": "" } }),
+    ));
+    assert_eq!(r["accountIdsMoved"], json!(0), "{r}");
+    let op = json!(t.op);
+    assert_eq!(t.who(&t.session), [op.clone(), op.clone(), op]);
+    assert_eq!(t.who_links(), 0);
 }

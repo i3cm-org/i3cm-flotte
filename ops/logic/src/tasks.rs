@@ -528,7 +528,8 @@ fn write(
 }
 
 /// Whom an agent's task names: while an occasion of its session holds, whoever started the
-/// session (if the carrier reads that account), else the sponsor of the bound account (as the
+/// session (kept as a text, so the account may be gone: only a person the carrier reads now is
+/// linked), else the sponsor of the bound account (as the
 /// carrier reads it), else whoever bound it. And the accounts the module itself puts there.
 fn agent_assignee(
     h: &dyn Host,
@@ -537,9 +538,14 @@ fn agent_assignee(
     from_session: bool,
 ) -> (Option<String>, Vec<String>) {
     let readable = |id: &str| h.get(id).is_ok();
-    let starter = session
-        .and_then(|s| first_ref(s, "startedBy"))
-        .filter(|a| readable(a));
+    let started = session
+        .map(|s| attr_str(s, SESSION, "starter"))
+        .filter(|x| !x.is_empty())
+        .and_then(|a| h.get(&a).ok().map(|o| (a, o)));
+    let starter = started
+        .as_ref()
+        .filter(|(_, o)| has_type(o, "base:PersonAccount"))
+        .map(|(a, _)| a.clone());
     let account = first_ref(agent, "account").or_else(|| {
         session
             .map(|s| attr_str(s, SESSION, "accountId"))
@@ -558,7 +564,11 @@ fn agent_assignee(
     } else {
         godparent
     };
-    let ours = [starter, sponsor, linker].into_iter().flatten().collect();
+    // an earlier version also named a starter that is no person
+    let ours = [started.map(|(a, _)| a), sponsor, linker]
+        .into_iter()
+        .flatten()
+        .collect();
     (want, ours)
 }
 

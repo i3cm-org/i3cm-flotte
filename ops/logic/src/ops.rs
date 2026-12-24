@@ -1595,9 +1595,7 @@ pub fn start_session(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Val
         assignment: owner,
     }];
     ops = Vec::new();
-    ops.push(json!({ "op": "unlink", "id": ctx.session_id, "end": "startedBy" }));
-    ops.push(json!({ "op": "link", "reference": "flotte:Session.startedBy", "from": ctx.session_id, "to": me }));
-    ops.push(update(&ctx.session_id, SESSION, json!({ "state": "starting", "stateSince": time::iso(t), "startedAt": time::iso(t), "holders": holder_strings(&hs) })));
+    ops.push(update(&ctx.session_id, SESSION, json!({ "state": "starting", "stateSince": time::iso(t), "startedAt": time::iso(t), "starter": me, "holders": holder_strings(&hs) })));
     let (w, seq) = write_job(&ctx, Part::Run, "start", &me, t, Map::new());
     ops.extend(w);
     order_at_session(sys, &ctx, &ops)?;
@@ -2268,7 +2266,7 @@ fn session_entry(caller: &dyn Host, entry: &mut Value, sid: &str, s: &Value, t: 
     let screen_ok = first_ref(s, "screen").is_some_and(|sc| caller.get(&sc).is_ok());
     entry["session"] = json!({
         "id": sid, "state": state, "stateSince": since.map(time::iso),
-        "mailSince": attr(s, SESSION, "mailSince"), "startedBy": first_ref(s, "startedBy"),
+        "mailSince": attr(s, SESSION, "mailSince"), "startedBy": attr(s, SESSION, "starter"),
         "startedAt": attr(s, SESSION, "startedAt"),
         // a start still pending after 30 s: the drone does not answer
         "droneSilent": state == "starting" && since.is_some_and(|x| t - x > rules::KEYS_TTL_MS),
@@ -2799,10 +2797,25 @@ const MIGRATE_ORDERS: usize = 10;
 /// 0.5.0 (objects of their own, which the job part's host requirement no longer allows), settles
 /// what they left as the schedule would have (a start under way stops, a delivery under way
 /// fails, an agent being removed gets its wipe again), and stops every running fleet until its
-/// drone, which must be as new as the module, registers again. Each step finds its work afresh,
-/// so a section may run twice and a second run writes nothing.
-pub fn migrate(h: &dyn Host, _p: &Value) -> Result<Value, String> {
+/// drone, which must be as new as the module, registers again. Each of these steps finds its work
+/// afresh. The last step walks every session once and turns the references of versions before
+/// 0.6.0 that only noted who did something into texts ([`job::references_to_text`]): a reference
+/// to an account may stop the deletion of that account. An end can name an account the carrier
+/// does not read, so nothing tells which sessions are done; the walk hands on how far it came
+/// (`state.after`, the id of the last session). A section may run twice, and a second run changes
+/// no data.
+pub fn migrate(h: &dyn Host, p: &Value) -> Result<Value, String> {
     let t = now(h)?;
+    let state = p.get("state");
+    let mut after = state
+        .and_then(|s| s.get("after"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let mut moved = state
+        .and_then(|s| s.get("moved"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
     let mut work: Vec<Vec<Value>> = Vec::new();
     // 1. old jobs: objects of the job type that are not sessions
     let mut deleted = 0;
@@ -2869,15 +2882,30 @@ pub fn migrate(h: &dyn Host, _p: &Value) -> Result<Value, String> {
             )]);
         }
     }
-    let more = work.len() > MIGRATE_ORDERS;
+    let mut more = work.len() > MIGRATE_ORDERS;
+    let mut left = MIGRATE_ORDERS.saturating_sub(work.len());
     for w in work.into_iter().take(MIGRATE_ORDERS) {
         h.order(&json!(w))?;
     }
+    // 4. references that only noted who did something become texts, session by session in the
+    // order of their ids
+    let start = after.clone();
+    for (id, s) in sessions.iter().filter(|(id, _)| **id > start) {
+        if left == 0 {
+            more = true;
+            break;
+        }
+        left -= 1;
+        let (ops, n) = job::references_to_text(id, s);
+        h.order(&json!(ops))?;
+        moved += n;
+        after = id.clone();
+    }
     if more {
-        return Ok(json!({ "more": true, "state": {} }));
+        return Ok(json!({ "more": true, "state": { "after": after, "moved": moved } }));
     }
     Ok(json!({
         "deletedJobs": deleted, "sessionsStopped": stopped, "enrolmentsFailed": failed,
-        "wipes": wipes, "fleetsStopped": fleets,
+        "wipes": wipes, "fleetsStopped": fleets, "accountIdsMoved": moved,
     }))
 }
