@@ -223,7 +223,7 @@ ages in the kernel, and the pane host's enrolment tool still runs to its end (at
 | 2 | wrong arguments |
 | 3 | no fleet: the account is bound to none (or to several and `I3CM_FLOTTE_FLEET` is missing), the fleet is bound to another drone, or it is retired (also while running) |
 | 4 | no token accepted: missing or unreadable file, a file others can read, an account that is not a drone, or a token the kernel refuses (also while running, when reading the token file again brings no accepted token) |
-| 5 | the module takes no drone of this version any more: it answered `409 flotte.drone_outdated`, to `registerDrone` at the start or to any later call. The drone is older than the module's protocol; install a drone image of 0.5.0 or later, best the one of the module's version |
+| 5 | the module takes no drone of this version any more: it answered `409 flotte.drone_outdated`, to `registerDrone` at the start or to any later call. The drone is older than the module's protocol; install a drone image of 0.7.0 or later, best the one of the module's version |
 
 ## Image
 
