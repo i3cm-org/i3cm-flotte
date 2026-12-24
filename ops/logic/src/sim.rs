@@ -545,6 +545,8 @@ pub struct World {
     pub tasks_role: bool,
     /// tests: objects at which the tasks module refuses every write of a task
     pub poison: BTreeSet<String>,
+    /// tests: objects whose reading by module code fails with this error id (409)
+    pub unreadable: BTreeMap<String, String>,
     /// tests: milliseconds each read (and each `account-info`) of module code takes
     pub read_delay: i64,
     pub info_delay: i64,
@@ -1371,9 +1373,15 @@ impl World {
                         let room = self.objs[&id].rooms.first().cloned().unwrap_or_default();
                         self.check_grant(account, &profile, &room)?;
                     }
+                    let mut ends = vec![id.clone()];
+                    if self.is(&id, "base:Room") {
+                        ends.extend(self.room_ends(account, &id)?);
+                    }
                     self.touch(&id);
-                    self.objs.remove(&id);
-                    self.links.retain(|l| l.from != id && l.to != id);
+                    for x in &ends {
+                        self.objs.remove(x);
+                        self.links.retain(|l| l.from != *x && l.to != *x);
+                    }
                     self.attempts.retain(|(o, _), _| *o != id);
                     for l in self.locks.values_mut() {
                         l.objects.retain(|o| *o != id);
@@ -1642,6 +1650,36 @@ impl World {
             }
         }
         Ok(())
+    }
+
+    /// Deleting a room as the kernel does: refused while child rooms or other objects lie in it
+    /// (`room.not_empty`); the assignments there do not count, they end with it, each with the checks
+    /// of ending it by hand. Answers the assignments that end.
+    fn room_ends(&self, account: &str, room: &str) -> Result<Vec<String>, String> {
+        let there = |assignment: bool| -> Vec<String> {
+            self.objs
+                .iter()
+                .filter(|(_, o)| o.rooms.iter().any(|r| r == room))
+                .filter(|(id, _)| self.is(id, "base:Assignment") == assignment)
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        let objects = there(false);
+        if !objects.is_empty() {
+            return Err(error(
+                "room.not_empty",
+                409,
+                "the room still holds objects that lie only there, or rooms",
+                "",
+                json!({ "room": room, "objects": objects }),
+            ));
+        }
+        let ends = there(true);
+        for a in &ends {
+            let profile = self.attr(a, "profile");
+            self.check_grant(account, profile.as_str().unwrap_or_default(), room)?;
+        }
+        Ok(ends)
     }
 
     /// The end state of an order: every required reference holds (`integrity.violated`).
@@ -2070,6 +2108,9 @@ impl Host for View<'_> {
     }
     fn get(&self, id: &str) -> Result<Value, String> {
         self.w.slow(self.w.read_delay);
+        if let Some(e) = self.w.unreadable.get(id) {
+            return Err(err(e, 409));
+        }
         self.w
             .view(&self.me, id)
             .ok_or_else(|| err("object.not_found", 404))

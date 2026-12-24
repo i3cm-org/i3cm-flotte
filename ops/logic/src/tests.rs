@@ -7150,7 +7150,7 @@ fn the_upgrade_from_the_earlier_versions() {
         r,
         json!({ "deletedJobs": 12, "sessionsStopped": 1, "enrolmentsFailed": 1, "agentsRemoved": 0,
             "wipesMoved": 0, "wipesAdded": 1, "fleetsStopped": 1, "accountIdsMoved": 0,
-            "removingWithoutSession": 0 })
+            "removingWithoutSession": 0, "removingInconsistent": 0 })
     );
     {
         let w = t.k.w.borrow();
@@ -7684,20 +7684,15 @@ fn the_rights_on_the_removal() {
 #[test]
 fn removing_ends_the_job_under_way_in_the_same_order() {
     let t = T::new();
-    ok(t.k.call(
-        &t.op,
-        "startSession",
-        json!({ "agent": t.agent }),
-        Via::Request,
-    ));
-    let job = t.current(&t.session);
+    t.start(&t.op, REF1);
+    let job = jid(&ok(t.keys(&t.op, "typed")));
     ok(t.claim(&job));
     let from = t.order_count();
     t.remove();
     let orders = t.orders_since(from);
     assert_eq!(orders.len(), 1, "{orders:?}");
     assert_eq!(t.job_attr(&t.session, "state"), json!("expired"));
-    assert_eq!(t.job_attr(&t.session, "kind"), json!("start"));
+    assert_eq!(t.job_attr(&t.session, "kind"), json!("keys"));
     assert_eq!(
         t.part(WIPE),
         json!({ "wipeRequestedAt": crate::time::iso(t.k.now()), "wipeRequester": t.admin })
@@ -8225,4 +8220,296 @@ fn the_upgrade_gives_every_removed_agent_its_removal_once() {
         t.orders_since(from).is_empty(),
         "a second run writes nothing"
     );
+}
+
+/// An agent being removed gets no assignment any more: sharing its pane is refused, and what the
+/// drone still reports of its session is taken as heard and written nowhere, also while the session
+/// is locked for the removal.
+#[test]
+fn nothing_is_shared_or_reported_at_an_agent_being_removed() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let friend = t.k.person("friend");
+    t.remove();
+    // as if the starter still held the right to pass the pane on
+    t.k.assign("flotte:paneOwner", &t.op, &t.agent_room());
+    let share = json!({ "agent": t.agent, "to": friend, "mode": "read" });
+    let (from, version) = (t.order_count(), t.version(&t.session));
+    assert_eq!(
+        eid(t.k.call(&t.op, "sharePane", share, Via::Request)),
+        "flotte.agent_removed"
+    );
+    let state = |state: &str, pane: &str| {
+        t.k.call(
+            &t.drone,
+            "reportState",
+            json!({ "session": t.session, "state": state, "paneRef": pane }),
+            Via::Request,
+        )
+    };
+    let taken = json!({ "session": t.session, "state": "running", "unchanged": true });
+    assert_eq!(ok(state("exited", REF2)), taken);
+    let (lock, _) = lock_wipe(&t.k, &t.drone).unwrap();
+    assert_eq!(ok(state("stopped", "")), taken);
+    assert_eq!(ok(state("exited", REF1)), taken);
+    assert!(t.orders_since(from).is_empty(), "nothing written");
+    assert_eq!(t.version(&t.session), version);
+    ok(report_wipe(&t.k, &t.drone, &lock, &t.session));
+}
+
+/// A share that began before the removal and writes after it leaves nothing: no assignment and no
+/// holder.
+#[test]
+fn a_share_overtaken_by_another_write_leaves_nothing() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let friend = t.k.person("friend");
+    let assignments = || t.k.w.borrow().of_type("base:Assignment").len();
+    let (before, holders) = (assignments(), t.part("flotte:Session")["holders"].clone());
+    t.k.w.borrow_mut().race = Some(t.session.clone());
+    let share = json!({ "agent": t.agent, "to": friend, "mode": "read" });
+    assert_eq!(
+        eid(t.k.call(&t.op, "sharePane", share, Via::Request)),
+        "version.changed"
+    );
+    assert_eq!(assignments(), before);
+    assert_eq!(t.part("flotte:Session")["holders"], holders);
+}
+
+/// The kernel ends the assignments at a room with the room, each as if the carrier ended it by hand:
+/// one the module could have made goes, one with rights the carrier does not hold keeps the whole
+/// agent until it is ended. Any other object that lies only there keeps the room too.
+#[test]
+fn the_assignments_at_the_room_end_with_the_agent() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    t.remove();
+    let room = t.agent_room();
+    let left = t.k.assign("flotte:paneViewer", &t.op, &room);
+    let foreign = t.k.assign("test:tenantAdmin", &t.op, &room);
+    let (lock, _) = lock_wipe(&t.k, &t.drone).unwrap();
+    let there = |id: &str| t.k.w.borrow().objs.contains_key(id);
+    assert_eq!(
+        eid(report_wipe(&t.k, &t.drone, &lock, &t.session)),
+        "grant.beyond_own"
+    );
+    for id in [&t.agent, &t.session, &room, &left, &foreign] {
+        assert!(there(id), "nothing is deleted by halves");
+    }
+    t.k.unassign(&foreign);
+    let stray = t.k.w.borrow_mut().add("base:Person", json!({}), &[&room]);
+    assert_eq!(
+        eid(report_wipe(&t.k, &t.drone, &lock, &t.session)),
+        "room.not_empty"
+    );
+    t.k.w.borrow_mut().objs.remove(&stray);
+    ok(report_wipe(&t.k, &t.drone, &lock, &t.session));
+    for id in [&t.agent, &t.session, &room, &left] {
+        assert!(!there(id));
+    }
+}
+
+/// A drone that comes back registers although the one that ended still holds the lock on a removal:
+/// that session is left as it is, every other one counts as ended.
+#[test]
+fn a_drone_registers_while_a_removal_is_locked() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let (agent2, session2, _) = second_agent(&t);
+    ok(t.k.call(
+        &t.op,
+        "startSession",
+        json!({ "agent": agent2 }),
+        Via::Request,
+    ));
+    t.drone_does("start", REF2, None);
+    t.remove();
+    lock_wipe(&t.k, &t.drone).unwrap();
+    let version = t.version(&t.session);
+    let register = || {
+        t.k.call(
+            &t.drone,
+            "registerDrone",
+            json!({ "fleet": t.fleet, "profiles": ["shell"], "droneVersion": crate::VERSION }),
+            Via::Request,
+        )
+    };
+    let r = ok(register());
+    assert_eq!(r["state"], json!("running"));
+    assert_eq!(t.k.w.borrow().attr(&session2, "state"), json!("exited"));
+    assert_eq!(t.version(&t.session), version);
+    let listed = |r: &Value| -> Vec<(String, String)> {
+        let l = r["sessions"].as_array().unwrap();
+        l.iter()
+            .map(|x| (s(x, "session"), s(x, "agentState")))
+            .collect()
+    };
+    assert_eq!(listed(&r).len(), 2);
+    assert!(listed(&r).contains(&(t.session.clone(), "removing".into())));
+    // nor does an agent being removed whose session is broken keep the fleet from running; an error
+    // of the kernel does, and so does a broken agent in use
+    t.k.w
+        .borrow_mut()
+        .unreadable
+        .insert(t.session.clone(), "order.retry".into());
+    assert_eq!(eid(register()), "order.retry");
+    t.k.w.borrow_mut().unreadable.clear();
+    let broken = |sid: &str| {
+        let mut w = t.k.w.borrow_mut();
+        let elsewhere = w.flotte.clone();
+        w.objs.get_mut(sid).unwrap().rooms.push(elsewhere);
+    };
+    broken(&t.session);
+    assert_eq!(
+        listed(&ok(register())),
+        [(session2.clone(), "active".into())]
+    );
+    broken(&session2);
+    assert_eq!(eid(register()), "flotte.inconsistent");
+}
+
+/// Over a start the drone is carrying out no removal begins: it would make the home again. One it
+/// has not taken, and one the module gave up, end with the removal.
+#[test]
+fn removing_during_a_start() {
+    let start = |t: &T| {
+        ok(t.k.call(
+            &t.op,
+            "startSession",
+            json!({ "agent": t.agent }),
+            Via::Request,
+        ));
+        t.current(&t.session)
+    };
+    let remove = |t: &T| {
+        t.k.call(
+            &t.admin,
+            "removeAgent",
+            json!({ "agent": t.agent }),
+            Via::Request,
+        )
+    };
+    let t = T::new();
+    let job = start(&t);
+    ok(t.claim(&job));
+    t.k.advance(30_000);
+    let from = t.order_count();
+    let e = remove(&t).unwrap_err();
+    assert_eq!(error_id(&e), "flotte.job_pending");
+    let e: Value = serde_json::from_str(&e).unwrap();
+    assert_eq!(
+        e["params"],
+        json!({ "job": t.session, "seq": job.1, "kind": "start", "retryAfter": 90 })
+    );
+    assert!(t.orders_since(from).is_empty(), "nothing written");
+    // also when its time is over and the schedule has not run yet
+    t.k.advance(10 * 60_000);
+    assert_eq!(eid(remove(&t)), "flotte.job_pending");
+    ok(t.k.schedule());
+    assert_eq!(t.job_attr(&t.session, "state"), json!("unknown"));
+    ok(remove(&t));
+    assert_eq!(
+        eid(t.report(
+            &job,
+            json!({ "outcome": "done", "state": "running", "paneRef": REF1 })
+        )),
+        "flotte.job_closed"
+    );
+
+    let t = T::new();
+    let job = start(&t);
+    ok(remove(&t));
+    assert_eq!(t.job_attr(&t.session, "state"), json!("expired"));
+    assert_eq!(eid(t.claim(&job)), "flotte.job_expired");
+}
+
+/// Agents being removed that are not as the module built them are passed over and counted, in the
+/// upgrade; an error of the kernel still ends it.
+#[test]
+fn the_upgrade_passes_over_a_broken_removal() {
+    let t = T::new();
+    let fleet = fleet_with_drone(&t, "broken", 20);
+    let mut agents = Vec::new();
+    for i in 0..4 {
+        let r = ok(t.k.call(
+            &t.admin,
+            "addAgent",
+            json!({ "fleet": fleet, "name": format!("b{i}"), "profile": "shell" }),
+            Via::Request,
+        ));
+        agents.push((s(&r, "agent"), s(&r, "session")));
+        let (a, sid) = &agents[i];
+        old_wipe(
+            &t,
+            a,
+            sid,
+            "wipe",
+            if i == 3 { "open" } else { "done" },
+            false,
+        );
+    }
+    let room = t.k.w.borrow().objs[&agents[0].1].rooms[0].clone();
+    // removed already, but the kernel would refuse to delete its room
+    let foreign = t.k.assign("test:tenantAdmin", &t.op, &room);
+    // somebody put its session into a second room
+    {
+        let mut w = t.k.w.borrow_mut();
+        let elsewhere = w.flotte.clone();
+        w.objs.get_mut(&agents[1].1).unwrap().rooms.push(elsewhere);
+    }
+    // a conflict is no broken agent
+    t.k.w
+        .borrow_mut()
+        .unreadable
+        .insert(agents[1].1.clone(), "order.retry".into());
+    assert_eq!(eid(t.k.upgrade_from("0.6.0")), "order.retry");
+    t.k.w.borrow_mut().unreadable.clear();
+    let r = ok(t.k.upgrade_from("0.6.0"));
+    assert_eq!(r["removingInconsistent"], json!(2), "{r}");
+    assert_eq!(
+        (&r["agentsRemoved"], &r["wipesMoved"]),
+        (&json!(1), &json!(1)),
+        "the others are settled: {r}"
+    );
+    let there = |id: &str| t.k.w.borrow().objs.contains_key(id);
+    assert!(there(&agents[0].0) && there(&agents[1].0) && !there(&agents[2].0));
+    // the schedule asks for their removal again; there a refusal shows in the failure list
+    assert_eq!(ok(t.k.schedule())["wipesAdded"], json!(2));
+    assert_eq!(
+        ok(t.k.upgrade_from("0.7.0"))["removingInconsistent"],
+        json!(0)
+    );
+    assert!(there(&foreign));
+}
+
+/// The upgrade writes no session that carries a removal, since a drone may hold it; the references
+/// of the others become texts in the order that asks for the removal.
+#[test]
+fn the_upgrade_leaves_a_locked_removal_alone() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let (agent2, session2, _) = second_agent(&t);
+    t.remove();
+    lock_wipe(&t.k, &t.drone).unwrap();
+    t.set(&agent2, json!({ "state": "removing" }));
+    t.k.w
+        .borrow_mut()
+        .link("flotte:Session.startedBy", &session2, &t.op);
+    let version = t.version(&t.session);
+    let from = t.order_count();
+    let r = ok(t.k.upgrade_from("0.5.0"));
+    assert_eq!(
+        (&r["wipesAdded"], &r["accountIdsMoved"]),
+        (&json!(1), &json!(1)),
+        "{r}"
+    );
+    assert_eq!(t.version(&t.session), version);
+    assert_eq!(t.who_links(), 0);
+    assert_eq!(t.k.w.borrow().attr(&session2, "starter"), json!(t.op));
+    let to_second = t
+        .orders_since(from)
+        .iter()
+        .filter(|o| o.to_string().contains(&session2))
+        .count();
+    assert_eq!(to_second, 1);
 }
