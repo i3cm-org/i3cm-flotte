@@ -574,9 +574,12 @@ additions:
    Accounts are read one by one only where the answer depends on them: at a session that runs
    unregistered, and at a task whose only possible change is its one assignee. Whom a new task
    names is read when it is written.
-4. **Writing**, one transaction per object: the object is locked and read again, the plan made from
-   that read, and `may` asked for the right the order needs (`create@tasks:Task`,
-   `write@tasks:Task` or `delete@tasks:Task`; a "no" is counted `denied` and skipped).
+4. **Writing**, one transaction per object: the object is locked and read again. The whole plan is
+   made anew, for an agent also from its session and fleet as they are now and, in the hourly run,
+   from a new `account-info`. Session and fleet are read without a lock: nothing is written there,
+   and whatever changes them later is the next run's to follow. Then `may` is asked for the right
+   the order needs (`create@tasks:Task`, `write@tasks:Task` or `delete@tasks:Task`; a "no" is counted
+   `denied` and skipped).
 
 A run without a change writes nothing. The answer is `{attached, updated, detached, foreign,
 blocked, denied, tasksOutdated, deferred, failed, firstError, noteFailed}`.

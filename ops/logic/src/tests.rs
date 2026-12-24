@@ -6248,6 +6248,72 @@ fn the_hourly_run_reaches_every_agent_however_slow() {
     );
 }
 
+/// Another order changes the session between the run's reading and the agent's lock: the task says
+/// what is, not what was.
+#[test]
+fn a_task_follows_what_changed_while_the_run_waited() {
+    let t = T::new();
+    let meanwhile = |id: &str, part: &'static str, set: Value| {
+        t.k.w.borrow_mut().meanwhile = Some((id.to_string(), part, set));
+    };
+    // the session goes on: no task, though the run had planned one
+    t.session_in("trust_prompt", 61_000);
+    meanwhile(&t.session, "flotte:Session", json!({ "state": "running" }));
+    let r = t.sync();
+    assert_eq!((&r["attached"], &r["deferred"]), (&json!(0), &json!(0)));
+    assert!(t.task(&t.agent).is_none(), "{}", t.subject(&t.agent));
+    // it waits for something else
+    t.session_in("trust_prompt", 61_000);
+    meanwhile(
+        &t.session,
+        "flotte:Session",
+        json!({ "state": "auth_prompt" }),
+    );
+    assert_eq!(t.sync()["attached"], json!(1));
+    let subject = t.subject(&t.agent);
+    assert!(subject.contains("waits for a sign-in since"), "{subject}");
+    // the agent itself, and the name of its fleet
+    t.session_in("running", 1_000);
+    t.set(&t.agent, json!({ "wakerStale": true }));
+    meanwhile(
+        &t.agent,
+        "flotte:Agent",
+        json!({ "wakerStale": false, "sponsorChanged": true }),
+    );
+    t.sync();
+    assert!(t.subject(&t.agent).ends_with(": sponsor changed"));
+    t.set(&t.agent, json!({ "wakerStale": true }));
+    meanwhile(&t.fleet, "flotte:Fleet", json!({ "name": "renamed" }));
+    t.sync();
+    let subject = t.subject(&t.agent);
+    assert!(subject.starts_with("Fleet renamed, agent "), "{subject}");
+}
+
+#[test]
+fn the_hourly_run_plans_anew_under_the_lock_too() {
+    let t = T::new();
+    let agents = agents_without_token(&t, 1);
+    let a = &agents[0];
+    let now = crate::time::iso(t.k.now() + 3_600_000);
+    // a new code came meanwhile: no token is what is expected
+    t.k.w.borrow_mut().meanwhile = Some((a.clone(), "flotte:Agent", json!({ "codeAt": now })));
+    assert_eq!(t.sync_accounts()["attached"], json!(0));
+    assert!(t.task(a).is_none(), "{}", t.subject(a));
+    t.set(a, json!({ "codeAt": null }));
+    // it got an account the module did not make: the hourly run leaves it alone
+    t.k.w.borrow_mut().meanwhile = Some((
+        a.clone(),
+        "flotte:Agent",
+        json!({ "accountOrigin": "linked" }),
+    ));
+    let r = t.sync_accounts();
+    assert_eq!((&r["attached"], &r["failed"]), (&json!(0), &json!(0)));
+    assert!(t.task(a).is_none(), "{}", t.subject(a));
+    t.set(a, json!({ "accountOrigin": crate::ORIGIN }));
+    assert_eq!(t.sync_accounts()["attached"], json!(1));
+    assert!(t.subject(a).ends_with(": no token"));
+}
+
 #[test]
 fn a_poisoned_agent_never_makes_the_hourly_run_rest() {
     let t = T::new();

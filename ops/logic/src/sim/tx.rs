@@ -467,9 +467,15 @@ impl World {
         if let Some((id, part, set)) = self.meanwhile.take() {
             let set = set.as_object().cloned().unwrap_or_default();
             self.both(|w| {
-                if let Some(o) = w.objs.get_mut(&id)
-                    && let Some(p) = o.parts.get_mut(part)
-                {
+                let Some(o) = w.objs.get_mut(&id) else {
+                    return;
+                };
+                let own = o.types[0] == part;
+                if let Some(p) = if own {
+                    Some(&mut o.attrs)
+                } else {
+                    o.parts.get_mut(part)
+                } {
                     p.extend(set.clone());
                     o.version += 1;
                 }

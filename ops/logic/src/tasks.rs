@@ -405,7 +405,7 @@ type Fresh = Box<dyn Fn(&dyn Host, &Value) -> Result<Plan, String>>;
 struct Waiting {
     id: String,
     fleet: String,
-    /// recomputes the plan from the object read afresh, with whom it names
+    /// makes the whole plan anew from the object read under its lock, with whom it names
     fresh: Fresh,
 }
 
@@ -622,6 +622,7 @@ fn kept_pieces(agent: &Value) -> Vec<String> {
 
 /// What a run needs to plan an agent's task, without the reads that tell whom it names.
 struct AgentWork {
+    /// the fleet's name
     fleet: String,
     session: Option<Value>,
     pieces: Vec<String>,
@@ -666,19 +667,51 @@ impl AgentWork {
         self.full(run.h, agent).map(Some)
     }
 
-    /// Puts the agent among those that wait for a write, if it does.
-    fn enlist(self, run: &mut Run, agent: &Value, waiting: &mut Vec<Waiting>, c: &mut Counts) {
+    /// Puts the agent among those that wait for a write, if it does. `hourly`: the run asks the
+    /// kernel about the account.
+    fn enlist(
+        self,
+        run: &mut Run,
+        agent: &Value,
+        hourly: bool,
+        waiting: &mut Vec<Waiting>,
+        c: &mut Counts,
+    ) {
         let (id, fleet) = (id_of(agent), first_ref(agent, "fleet").unwrap_or_default());
         match self.quick(run, agent) {
             Ok(Some(p)) => {
-                // read afresh: the hourly pieces as they stand now
-                let fresh = Box::new(move |h: &dyn Host, o: &Value| self.full(h, o));
+                let fresh = Box::new(move |h: &dyn Host, o: &Value| fresh_agent(h, o, hourly));
                 push_waiting(run, waiting, c, Waiting { id, fleet, fresh }, &p);
             }
             Ok(None) => run.later(&id),
             Err(e) => run.error(&id, &fleet, &e),
         }
     }
+}
+
+/// The whole plan of an agent under its lock, from the agent `a` as it is now and from its session
+/// and fleet read again; nothing of what the run read before goes in.
+///
+/// Session and fleet are read without a lock. Nothing is written to them, and the task states what
+/// they were at a moment after the agent was locked: whoever changes the session later than that
+/// changes it as if the task had been written just before, and the next minutely run follows. A
+/// lock on the session would hold up the drone's claims and reports for nothing.
+fn fresh_agent(h: &dyn Host, a: &Value, hourly: bool) -> Result<Plan, String> {
+    // no agent of the hourly run any more: its task is the minutely run's alone
+    if hourly && !own_account(a) {
+        return Ok(Plan::default());
+    }
+    let info = match first_ref(a, "account").filter(|_| hourly) {
+        Some(account) => Some(h.account_info(&account)?),
+        None => None,
+    };
+    let read = |end: &str| match first_ref(a, end) {
+        Some(id) => look(h, &id),
+        None => Ok(None),
+    };
+    let session = read("session")?;
+    let fleet = read("fleet")?.map(|f| attr_str(&f, FLEET, "name"));
+    plan_agent(h, a, session, fleet.unwrap_or_default(), info, h.now_ms()?)?.full(h, a)
 }
 
 /// Minutely, as the module's carrier: the tasks of every fleet and agent from the module's own
@@ -707,8 +740,8 @@ pub fn sync_tasks(h: &dyn Host, p: &Value) -> Result<Value, String> {
             run.later(&id_of(a));
             continue;
         }
-        match plan_agent(h, a, session, &names, None, run.start) {
-            Ok(work) => work.enlist(&mut run, a, &mut waiting, &mut c),
+        match plan_agent(h, a, session, fleet_name(a, &names), None, run.start) {
+            Ok(work) => work.enlist(&mut run, a, false, &mut waiting, &mut c),
             Err(e) => run.error(&id_of(a), &first_ref(a, "fleet").unwrap_or_default(), &e),
         }
     }
@@ -745,21 +778,27 @@ fn names(fleets: &[Value]) -> BTreeMap<String, String> {
         .collect()
 }
 
+fn fleet_name(agent: &Value, names: &BTreeMap<String, String>) -> String {
+    first_ref(agent, "fleet")
+        .and_then(|f| names.get(&f).cloned())
+        .unwrap_or_default()
+}
+
 /// One fleet: puts it among those that wait for a write, if its task is not in step.
 fn plan_fleet(run: &mut Run, f: &Value, waiting: &mut Vec<Waiting>, c: &mut Counts) {
-    let now = run.start;
-    let wish = move |f: &Value| {
+    let wish = |f: &Value, now: i64| {
         let p = fleet_pieces(f, now);
         (!p.is_empty()).then(|| subject(&attr_str(f, FLEET, "name"), None, &p))
     };
-    let p = plan(f, wish(f).as_deref(), None, &[]);
+    let p = plan(f, wish(f, run.start).as_deref(), None, &[]);
     let fresh = move |h: &dyn Host, o: &Value| {
         let bound = Some(attr_str(o, FLEET, "boundBy")).filter(|a| !a.is_empty());
         let bound = match bound {
             Some(a) => look(h, &a)?.filter(|x| !deactivated(x)).map(|_| a),
             None => None,
         };
-        Ok(plan(o, wish(o).as_deref(), bound.as_deref(), &[]))
+        let wish = wish(o, h.now_ms()?);
+        Ok(plan(o, wish.as_deref(), bound.as_deref(), &[]))
     };
     let w = Waiting {
         id: id_of(f),
@@ -775,7 +814,7 @@ fn plan_agent(
     h: &dyn Host,
     a: &Value,
     session: Option<Value>,
-    names: &BTreeMap<String, String>,
+    fleet: String,
     info: Option<Value>,
     now: i64,
 ) -> Result<AgentWork, String> {
@@ -784,9 +823,7 @@ fn plan_agent(
     facts.info = info;
     let (pieces, from_session) = agent_pieces(&facts, now);
     Ok(AgentWork {
-        fleet: first_ref(a, "fleet")
-            .and_then(|f| names.get(&f).cloned())
-            .unwrap_or_default(),
+        fleet,
         session,
         pieces,
         from_session,
@@ -832,9 +869,11 @@ pub fn sync_account_tasks(h: &dyn Host, p: &Value) -> Result<Value, String> {
         // it is until a run gets an answer
         let work = h
             .account_info(&first_ref(a, "account").unwrap_or_default())
-            .and_then(|info| plan_agent(h, a, session, &names, Some(info), run.start));
+            .and_then(|info| {
+                plan_agent(h, a, session, fleet_name(a, &names), Some(info), run.start)
+            });
         match work {
-            Ok(work) => work.enlist(&mut run, a, &mut waiting, &mut c),
+            Ok(work) => work.enlist(&mut run, a, true, &mut waiting, &mut c),
             Err(e) => run.error(&id_of(a), &first_ref(a, "fleet").unwrap_or_default(), &e),
         }
     }
