@@ -1,7 +1,7 @@
 # The module `flotte`: types, operations, profiles
 
 > **Version 0.8.0, before 1.0.** The module needs kernel 0.13.0 or later (`minKernel`; processing
-> types whose failures the kernel counts, `@noFreeze`; WIT `i3cm:module@0.13.0`: transactions, the kernel's feature `module-transactions`; pane routes, `directOnly`, `humanOnly`, `secretResult`, agent accounts of
+> types whose failures the kernel counts, `@noFreeze`; WIT `i3cm:module@0.13.0`: transactions, the kernel's feature `module-transactions`, which v0.13.0-alpha.1 lacks though `minKernel` lets it pass: [check before you install](../operator/module-install.md); pane routes, `directOnly`, `humanOnly`, `secretResult`, agent accounts of
 > a module that its carrier can delete; part types with `@requires`; the frame that opens pages by
 > level; the command line `i3cm op`) and the module `tasks` 0.7.0-alpha.11 or newer (`requires:
 > ["base", "tasks"]`; the kernel checks no minimum version there). Its logic, the drone's control

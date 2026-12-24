@@ -14,6 +14,7 @@ change; see [release-notes/0.8.0.md](release-notes/0.8.0.md)).
 | Know what is protected and what is not | [operator/security.md](operator/security.md) |
 | Decide who may start sessions and send input | [tenant-admin/README.md](tenant-admin/README.md) |
 | Call the HTTP API from a program | [developer/README.md](developer/README.md), [developer/api.md](developer/api.md) |
+| Install the module `flotte`: what to check first, and the way back | [operator/module-install.md](operator/module-install.md) |
 | Run the module's pane host (in development) | [operator/panehost.md](operator/panehost.md), [developer/panehost-api.md](developer/panehost-api.md) |
 | Work with the module `flotte` (0.8.0, needs kernel 0.13.0 and the module `tasks` 0.7.0-alpha.11) | [developer/module.md](developer/module.md), [tenant-admin/module.md](tenant-admin/module.md), [operator/drone.md](operator/drone.md) |
 | See what changed in the module, and how to upgrade | [release-notes/0.8.0.md](release-notes/0.8.0.md) (from 0.7), [release-notes/0.7.0.md](release-notes/0.7.0.md) (from 0.6), [release-notes/0.6.0.md](release-notes/0.6.0.md) (from 0.5), [release-notes/0.5.0.md](release-notes/0.5.0.md) (from 0.4) |

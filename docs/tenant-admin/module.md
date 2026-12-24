@@ -1,6 +1,8 @@
 # The module `flotte`: profiles and rights
 
-> **Version 0.8.0, before 1.0.** The module needs kernel 0.13.0 or later and the module `tasks`
+> **Version 0.8.0, before 1.0.** The module needs kernel 0.13.0 or later with the feature
+> `module-transactions` (not v0.13.0-alpha.1:
+> [check before you install](../operator/module-install.md)) and the module `tasks`
 > 0.7.0-alpha.11 or newer. What changed in this version, and how to upgrade from 0.7:
 > [../release-notes/0.8.0.md](../release-notes/0.8.0.md).
 

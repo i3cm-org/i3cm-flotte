@@ -1,0 +1,71 @@
+# Installing the module `flotte`
+
+This page is for the operator of the i3cm kernel: what to check before a package of the module
+`flotte` is installed, and the way back when the kernel does not start any more. How the kernel
+installs packages, and whom it trusts, is in the kernel's own operator guide.
+
+> **A kernel that cannot run the module's code does not start.** The installation does not notice:
+> `i3cm-server module install` ends with exit status 0 and prints no warning. The version installed
+> before goes on running, while `GET /v1/modules` already names the new one. The new code is loaded
+> at the next start, whenever that is; the kernel then ends with exit status 1, and every module of
+> the instance is gone with it.
+
+flotte 0.8.0 needs kernel 0.13.0 with the feature `module-transactions`. The kernel
+**v0.13.0-alpha.1 does not have it, and `minKernel` does not stop you**: it says `0.13.0`, and
+v0.13.0-alpha.1 passes as that. Do not install flotte 0.8.0 there. The first tag with the feature,
+v0.13.0-alpha.2, follows.
+
+## Before every installation
+
+1. **Ask the running kernel for its features.** `GET /v1/version` needs no token; `features` must
+   contain `module-transactions`:
+
+   ```sh
+   curl -fsS https://i3cm.example.com/v1/version
+   ```
+
+2. **Check the package with the image of the kernel you install on**, not with another one:
+   `module check` links the module's code against the kernel it runs in. It needs neither the server
+   nor the database, no network and no rights (`docker run` takes the same options):
+
+   ```sh
+   podman run --rm --network none --read-only --cap-drop=ALL --user 10001:10001 --tmpfs /tmp \
+       -v "$PWD:/check:ro" ghcr.io/i3cm-org/i3cm-kernel:<version> \
+       module check /check/flotte-0.8.0.tar.gz /check/tasks-<version>.tar.gz
+   ```
+
+   | Answer | Meaning |
+   |---|---|
+   | exit status 0, `"ok": true` | the kernel can run the module |
+   | exit status 1, an error for `flotte` with `module code does not fit the kernel: …` | do not install: the kernel would not start any more |
+   | exit status 1, `path.unknown_attribute` | the `tasks` package is missing from the call, or too old. Says nothing about the kernel |
+
+   - **Always give the `tasks` package that runs on the instance.** Without it the check takes the
+     `tasks` 0.6.0 bundled with the kernel and fails on every kernel.
+   - The files must be readable for everybody.
+   - The version in the report does not tell the states of kernel 0.13.0 apart. What counts is the
+     result, or the feature in `GET /v1/version`.
+   - The check looks neither at the signature nor at the database.
+
+3. **Install, and restart the kernel at once**, while the package you replace is at hand, and not at
+   some later time:
+
+   ```sh
+   i3cm-server module install flotte-0.8.0.tar.gz
+   ```
+
+## The kernel does not start any more
+
+The last line of its output names the module and what the kernel lacks. For flotte 0.8.0 on
+v0.13.0-alpha.1:
+
+```text
+Error: internal: module code does not fit the kernel: component imports instance `i3cm:module/host@0.13.0`, but a matching implementation was not found in the linker {"module": String("flotte")}
+```
+
+**The way back:** install the version that ran before, with the same command, and start the kernel
+again:
+
+```sh
+i3cm-server module install flotte-0.7.0.tar.gz
+```

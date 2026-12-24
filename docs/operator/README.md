@@ -9,6 +9,7 @@ and the audit log. Who may do what in the UI is in
 | this page | image, install with compose, local run, upgrade, audit log, tests |
 | [configuration.md](configuration.md) | every option and environment variable, defaults, fixed limits |
 | [security.md](security.md) | threat model, controls, residual risks |
+| [module-install.md](module-install.md) | installing the module `flotte` in the kernel: the check before, and the way back |
 | [drone.md](drone.md) | the module's fleet drone, manual start (in development) |
 | [panehost.md](panehost.md) | the module's pane host and its test image (in development) |
 
