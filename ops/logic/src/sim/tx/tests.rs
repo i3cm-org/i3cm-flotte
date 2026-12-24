@@ -587,7 +587,10 @@ fn a_run_past_its_time_leaves_its_transaction_open() {
         // 12 s are over: the kernel stops the code
         s.end_transaction(&tx, &json!({}))
     });
-    assert_eq!(eid(r), "module.timeout");
+    let e = r.unwrap_err();
+    assert_eq!(error_id(&e), "module.timeout");
+    let e: Value = serde_json::from_str(&e).unwrap();
+    assert_eq!(e["status"], json!(400), "as the kernel answers it");
     f.k.w.borrow_mut().side_delay = 0;
     let open = f
         .code(|s| s.transactions(&json!({ "state": "open" })))

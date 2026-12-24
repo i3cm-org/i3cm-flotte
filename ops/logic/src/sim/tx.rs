@@ -381,7 +381,7 @@ impl World {
         }
         // code past its deadline makes no call any more
         if self.lag.get() > OP_LIMIT_MS {
-            return Err(err("module.timeout", 504));
+            return Err(err("module.timeout", 400));
         }
         self.slow(self.side_delay);
         if self.no_slot {

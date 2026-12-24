@@ -2661,7 +2661,7 @@ impl Kernel {
         // the time the operation's reads took; past the kernel's limit the whole run is lost
         let spent = self.w.borrow().lag.replace(0);
         let r = if spent > OP_LIMIT_MS {
-            Err(err("module.timeout", 504))
+            Err(err("module.timeout", 400))
         } else {
             r
         };
