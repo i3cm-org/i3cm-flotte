@@ -8,6 +8,7 @@ use serde_json::{Map, Value, json};
 
 use crate::job::{self, Job, Part};
 use crate::rules::{self, Fetch, JobState, Report, Standing};
+use crate::units::{Objects, Run, Step, Unit, Work, first_look, look};
 use crate::{
     ACCOUNTS_ROOM, ADMIN_RIGHT, AGENT, AGENT_PROFILE, CODE_MINUTES, DRONE, DRONE_RIGHT, FLEET,
     Host, JOB, MARKERS, MODULE_ORIGIN_PREFIX, MODULE_ROOM, OPERATOR, ORIGIN, PANE_OWNER,
@@ -2669,62 +2670,99 @@ pub fn guard(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, Stri
 /// switched off or on (`accountActive`), a sponsor who is no longer `linkedBy`
 /// (`sponsorChanged`, for accounts of another module, only while it reads the sponsor), and it
 /// drops a sealed code older than its code. It ends or removes nothing because of these.
-pub fn tick(h: &dyn Host, _p: &Value) -> Result<Value, String> {
-    let t = now(h)?;
-    let mut seen = Seen::read(h)?;
-    let mut out = TickPlan::default();
-    for s in query_all(h, SESSION, json!({ "references": true, "limit": 500 }))? {
-        plan_session(&mut seen, &s, t, &mut out);
-    }
-    for a in query_all(h, AGENT, json!({ "references": true, "limit": 500 }))? {
-        plan_agent(h, &a, t, &mut out);
-    }
-    write_tick(h, out)
-}
-
-/// What a run of `tick` knows of the fleets and agents before it looks at the sessions.
-struct Seen {
-    /// the fleet of each agent
-    fleet_of: std::collections::BTreeMap<String, String>,
-    /// the agents being removed
-    removing: std::collections::BTreeSet<String>,
-    /// the fleets whose drone is already marked silent, also by this run
-    silent: std::collections::BTreeSet<String>,
-}
-
-impl Seen {
-    fn read(h: &dyn Host) -> Result<Seen, String> {
-        let mut seen = Seen {
-            fleet_of: Default::default(),
-            removing: Default::default(),
-            silent: Default::default(),
+/// Each session is written with its agent, in a transaction of its own ([`crate::units`]).
+pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
+    let mut run = Run::new(h, "tick", 60_000, p)?;
+    let sessions = query_all(h, SESSION, json!({ "references": true, "limit": 500 }))?;
+    let mut agents = query_all(h, AGENT, json!({ "references": true, "limit": 500 }))?;
+    let fleets = query_all(h, FLEET, json!({ "limit": 500 }))?;
+    agents.sort_by_key(id_of);
+    let mut sessions: std::collections::BTreeMap<String, Value> =
+        sessions.into_iter().map(|s| (id_of(&s), s)).collect();
+    let mut work = TickWork {
+        silent: fleets
+            .iter()
+            .filter(|f| attr(f, FLEET, "droneSilentSince").is_some())
+            .map(id_of)
+            .collect(),
+        count: TickCount::default(),
+    };
+    // each agent with its session, from another agent each run; then the sessions without one
+    let at = first_look(run.n, agents.len());
+    agents.rotate_left(at);
+    let mut found: Vec<(Option<Value>, Option<Value>)> = agents
+        .into_iter()
+        .map(|a| {
+            let s = first_ref(&a, "session").and_then(|s| sessions.remove(&s));
+            (s, Some(a))
+        })
+        .collect();
+    found.extend(sessions.into_values().map(|s| (Some(s), None)));
+    let mut waiting = Vec::new();
+    for (s, a) in &found {
+        let mut u = TickUnit {
+            session: s.as_ref().map(id_of),
+            agent: a.as_ref().map(id_of),
+            fleet: a
+                .as_ref()
+                .and_then(|a| first_ref(a, "fleet"))
+                .unwrap_or_default(),
+            silent: false,
         };
-        for a in query_all(h, AGENT, json!({ "references": true, "limit": 500 }))? {
-            if attr_str(&a, AGENT, "state") == "removing" {
-                seen.removing.insert(id_of(&a));
+        // jobs age without a single read; only what changed at the account takes some
+        let reads = a.as_ref().is_some_and(|a| {
+            attr_str(a, AGENT, "state") == "active" && first_ref(a, "account").is_some()
+        });
+        let account = !reads || run.may_look();
+        match plan_unit(
+            h,
+            s.as_ref(),
+            a.as_ref().filter(|_| account),
+            a.as_ref(),
+            run.start,
+        ) {
+            Ok(plan) if !plan.is_empty() => {
+                u.silent = plan.silent;
+                waiting.push(u);
             }
-            if let Some(f) = first_ref(&a, "fleet") {
-                seen.fleet_of.insert(id_of(&a), f);
-            }
+            Ok(_) if account => run.fine(u.id()),
+            Ok(_) => run.later(u.id()),
+            Err(e) => run.error(u.id(), &u.fleet, &e),
         }
-        for f in query_all(h, FLEET, json!({ "limit": 500 }))? {
-            if attr(&f, FLEET, "droneSilentSince").is_some() {
-                seen.silent.insert(id_of(&f));
-            }
-        }
-        Ok(seen)
+    }
+    run.write(&mut work, waiting, &Default::default())?;
+    run.verdict(&Default::default())?;
+    let c = &work.count;
+    Ok(run.answer(json!({
+        "changed": c.changed, "detached": c.detached, "wipesAdded": c.wipes,
+        "accountsGone": c.cleared, "agentsShown": c.shown,
+    })))
+}
+
+/// A session with its agent, or one of them alone: what `tick` writes in one transaction.
+struct TickUnit {
+    session: Option<String>,
+    agent: Option<String>,
+    fleet: String,
+    /// a job the drone never took ends: the fleet's drone is silent since now
+    silent: bool,
+}
+
+impl Unit for TickUnit {
+    fn id(&self) -> &str {
+        self.session
+            .as_deref()
+            .or(self.agent.as_deref())
+            .unwrap_or_default()
+    }
+    fn fleet(&self) -> &str {
+        &self.fleet
     }
 }
 
-/// What a run of `tick` writes, collected object by object.
-#[derive(Default)]
-struct TickPlan {
-    ops: Vec<Value>,
-    /// the versions of the sessions this run writes, as it read them: a job that came in between
-    /// is not closed or taken off unseen; the kernel runs the schedule again
-    expect: Map<String, Value>,
-    /// changes to agents, one update per agent
-    agents: std::collections::BTreeMap<String, Map<String, Value>>,
+/// What a run of `tick` counts.
+#[derive(Default, Clone, Copy)]
+struct TickCount {
     changed: usize,
     detached: usize,
     wipes: usize,
@@ -2732,21 +2770,121 @@ struct TickPlan {
     shown: usize,
 }
 
+struct TickWork {
+    /// the fleets whose drone is marked silent, also by this run
+    silent: std::collections::BTreeSet<String>,
+    count: TickCount,
+}
+
+impl Work for TickWork {
+    type Unit = TickUnit;
+    type Done = (TickCount, bool);
+
+    /// With the fleet when its mark is due: the job ends and the mark is set together, or neither.
+    /// A later run would not set the mark, since it finds no open job any more.
+    fn objects(&self, u: &TickUnit) -> Vec<String> {
+        let mut ids: Vec<String> = u.session.iter().chain(&u.agent).cloned().collect();
+        if u.silent && !u.fleet.is_empty() && !self.silent.contains(&u.fleet) {
+            ids.push(u.fleet.clone());
+        }
+        ids
+    }
+
+    fn plan(
+        &self,
+        h: &dyn Host,
+        u: &TickUnit,
+        now: &Objects,
+    ) -> Result<Option<Step<Self::Done>>, String> {
+        let t = h.now_ms()?;
+        let get = |id: &Option<String>| id.as_ref().and_then(|id| now.get(id));
+        let (s, a) = (get(&u.session), get(&u.agent));
+        let mut plan = plan_unit(h, s, a, a, t)?;
+        if plan.silent && !u.fleet.is_empty() && !self.silent.contains(&u.fleet) {
+            match now.get(&u.fleet) {
+                Some(f) if attr(f, FLEET, "droneSilentSince").is_none() => plan.ops.push(update(
+                    &u.fleet,
+                    FLEET,
+                    json!({ "droneSilentSince": time::iso(t) }),
+                )),
+                Some(_) => {}
+                // the job's time ran out only now, and the fleet is not locked: the next run
+                None => return Ok(None),
+            }
+        }
+        if !plan.agent.is_empty()
+            && let Some(a) = &u.agent
+        {
+            plan.ops.push(update(a, AGENT, Value::Object(plan.agent)));
+        }
+        Ok(Some(Step {
+            ops: plan.ops,
+            done: (plan.count, plan.silent),
+        }))
+    }
+
+    fn done(&mut self, u: &TickUnit, (c, silent): Self::Done, wrote: bool) {
+        if !wrote {
+            return;
+        }
+        if silent {
+            self.silent.insert(u.fleet.clone());
+        }
+        let sum = &mut self.count;
+        sum.changed += c.changed;
+        sum.detached += c.detached;
+        sum.wipes += c.wipes;
+        sum.cleared += c.cleared;
+        sum.shown += c.shown;
+    }
+}
+
+/// What `tick` writes at one unit.
+#[derive(Default)]
+struct TickPlan {
+    ops: Vec<Value>,
+    /// changes to the agent, one update
+    agent: Map<String, Value>,
+    silent: bool,
+    count: TickCount,
+}
+
+impl TickPlan {
+    fn is_empty(&self) -> bool {
+        self.ops.is_empty() && self.agent.is_empty()
+    }
+}
+
+/// Plans a session, whose agent is `owner`, and an agent, if its account is to be read.
+fn plan_unit(
+    h: &dyn Host,
+    s: Option<&Value>,
+    a: Option<&Value>,
+    owner: Option<&Value>,
+    t: i64,
+) -> Result<TickPlan, String> {
+    let mut out = TickPlan::default();
+    if let Some(s) = s {
+        plan_session(s, owner, t, &mut out);
+    }
+    if let Some(a) = a {
+        plan_agent(h, a, s, t, &mut out)?;
+    }
+    Ok(out)
+}
+
 /// One session: ages its jobs, and settles a start that nothing dates any more. A session whose
 /// agent is being removed only gets the removal it may lack.
-fn plan_session(seen: &mut Seen, s: &Value, t: i64, out: &mut TickPlan) {
+fn plan_session(s: &Value, agent: Option<&Value>, t: i64, out: &mut TickPlan) {
     let sid = id_of(s);
-    let agent = first_ref(s, "agent").unwrap_or_default();
-    let before = out.ops.len();
     if job::wipe(s).is_some() {
         return;
     }
-    if seen.removing.contains(&agent) {
+    if agent.is_some_and(|a| attr_str(a, AGENT, "state") == "removing") {
         // every agent being removed has its removal at the session
-        out.wipes += 1;
+        out.count.wipes += 1;
         out.ops.extend(job::end_run(&sid, s, t));
         out.ops.push(job::ask_wipe(&sid, &time::iso(t), None));
-        out.expect.insert(sid, version_of(s));
         return;
     }
     let mut session_set = Map::new();
@@ -2758,7 +2896,7 @@ fn plan_session(seen: &mut Seen, s: &Value, t: i64, out: &mut TickPlan) {
         match rules::tick(kind, j.state, j.times, t) {
             rules::Tick::Keep => {}
             rules::Tick::Set(to, err) => {
-                out.changed += 1;
+                out.count.changed += 1;
                 let mut set =
                     json!({ "state": to.as_str(), "error": err, "closedAt": time::iso(t) });
                 if kind == "keys"
@@ -2768,16 +2906,7 @@ fn plan_session(seen: &mut Seen, s: &Value, t: i64, out: &mut TickPlan) {
                 }
                 out.ops.push(job::update(&sid, part, set));
                 // a job the drone never took: the fleet's drone is silent since now
-                if err == Some("drone_timeout")
-                    && let Some(f) = seen.fleet_of.get(&agent)
-                    && seen.silent.insert(f.clone())
-                {
-                    out.ops.push(update(
-                        f,
-                        FLEET,
-                        json!({ "droneSilentSince": time::iso(t) }),
-                    ));
-                }
+                out.silent |= err == Some("drone_timeout");
                 if kind == "start"
                     && matches!(to, JobState::Failed | JobState::Expired)
                     && attr_str(s, SESSION, "state") == "starting"
@@ -2787,12 +2916,12 @@ fn plan_session(seen: &mut Seen, s: &Value, t: i64, out: &mut TickPlan) {
                 }
                 // an enrolment the drone never took, or never reported: nobody knows whether
                 // the code was used, so it goes
-                if kind == "enroll" && !agent.is_empty() {
+                if kind == "enroll" && agent.is_some() {
                     let e = err.unwrap_or(match to {
                         JobState::Unknown => "outcome_unknown",
                         _ => "drone_timeout",
                     });
-                    let m = out.agents.entry(agent.clone()).or_default();
+                    let m = &mut out.agent;
                     m.insert("enroll".into(), json!("failed"));
                     m.insert("enrollError".into(), json!(e));
                     m.insert("sealedCode".into(), Value::Null);
@@ -2800,7 +2929,7 @@ fn plan_session(seen: &mut Seen, s: &Value, t: i64, out: &mut TickPlan) {
                 }
             }
             rules::Tick::Detach => {
-                out.detached += 1;
+                out.count.detached += 1;
                 out.ops.extend(job::detach(&sid, part));
             }
         }
@@ -2822,49 +2951,42 @@ fn plan_session(seen: &mut Seen, s: &Value, t: i64, out: &mut TickPlan) {
         out.ops
             .push(update(&sid, SESSION, Value::Object(session_set)));
     }
-    if out.ops.len() > before {
-        out.expect.insert(sid, version_of(s));
-    }
 }
 
-/// One active agent: what changed at its account outside the module.
-fn plan_agent(h: &dyn Host, a: &Value, t: i64, out: &mut TickPlan) {
+/// One active agent: what changed at its account outside the module. `s`: its session.
+fn plan_agent(
+    h: &dyn Host,
+    a: &Value,
+    s: Option<&Value>,
+    t: i64,
+    out: &mut TickPlan,
+) -> Result<(), String> {
     if attr_str(a, AGENT, "state") != "active" {
-        return;
+        return Ok(());
     }
-    let aid = id_of(a);
     let Some(account) = first_ref(a, "account") else {
         // an agent whose account was deleted outside the module (the kernel ended the
         // references with it, without a hook): the copy of the account's id on the session
         // and the id of the assignment on the agent go too, so that no page shows the
         // account as the agent's
-        let Some(s) = first_ref(a, "session").and_then(|sid| h.get(&sid).ok()) else {
-            return;
+        let Some(s) = s.filter(|s| !attr_str(s, SESSION, "accountId").is_empty()) else {
+            return Ok(());
         };
-        if attr_str(&s, SESSION, "accountId").is_empty() {
-            return;
-        }
-        out.cleared += 1;
-        out.expect
-            .entry(id_of(&s))
-            .or_insert_with(|| version_of(&s));
+        out.count.cleared += 1;
         out.ops
-            .push(update(&id_of(&s), SESSION, json!({ "accountId": null })));
+            .push(update(&id_of(s), SESSION, json!({ "accountId": null })));
         if !attr_str(a, AGENT, "accountAssignment").is_empty() {
-            out.agents
-                .entry(aid)
-                .or_default()
-                .insert("accountAssignment".into(), Value::Null);
+            out.agent.insert("accountAssignment".into(), Value::Null);
         }
-        return;
+        return Ok(());
     };
     let mut m = Map::new();
     // 1. the assignment of `flotte:agent` ended outside the module
     let asg = attr_str(a, AGENT, "accountAssignment");
-    if !asg.is_empty() && h.get(&asg).is_err() {
+    if !asg.is_empty() && look(h, &asg)?.is_none() {
         m.insert("accountAssignment".into(), Value::Null);
     }
-    let acc = h.get(&account).ok();
+    let acc = look(h, &account)?;
     // an agent bound before the origin was kept: once, from the account
     let mut origin = attr_str(a, AGENT, "accountOrigin");
     if origin.is_empty()
@@ -2894,12 +3016,7 @@ fn plan_agent(h: &dyn Host, a: &Value, t: i64, out: &mut TickPlan) {
         m.insert("sealedCode".into(), Value::Null);
         m.insert("sealedAt".into(), Value::Null);
         // a job this run ended already named the reason (drone_timeout, outcome_unknown)
-        if attr_str(a, AGENT, "enroll") == "delivered"
-            && !out
-                .agents
-                .get(&aid)
-                .is_some_and(|x| x.contains_key("enrollError"))
-        {
+        if attr_str(a, AGENT, "enroll") == "delivered" && !out.agent.contains_key("enrollError") {
             m.insert("enroll".into(), json!("failed"));
             m.insert("enrollError".into(), json!("code_expired"));
         }
@@ -2921,31 +3038,20 @@ fn plan_agent(h: &dyn Host, a: &Value, t: i64, out: &mut TickPlan) {
     }
     // 6. the waker the sponsor named is not (or again) the fleet's drone: kept up to date
     // here too, should the fleet's drone change other than by `bindDrone`
-    let fleet_drone = first_ref(a, "fleet")
-        .and_then(|fid| h.get(&fid).ok())
-        .and_then(|f| first_ref(&f, "drone"));
-    let stale = waker_stale(&attr_str(a, AGENT, "wakerDrone"), fleet_drone.as_deref());
+    let waker = attr_str(a, AGENT, "wakerDrone");
+    let fleet_drone = match first_ref(a, "fleet") {
+        Some(f) if !waker.is_empty() => look(h, &f)?.and_then(|f| first_ref(&f, "drone")),
+        _ => None,
+    };
+    let stale = waker_stale(&waker, fleet_drone.as_deref());
     if marked_stale(a) != stale {
         m.insert("wakerStale".into(), json!(stale));
     }
     if !m.is_empty() {
-        out.shown += 1;
-        out.agents.entry(aid).or_default().extend(m);
+        out.count.shown += 1;
+        out.agent.extend(m);
     }
-}
-
-/// Writes what the run collected, in one order.
-fn write_tick(h: &dyn Host, out: TickPlan) -> Result<Value, String> {
-    let mut ops = out.ops;
-    for (id, m) in out.agents {
-        ops.push(update(&id, AGENT, Value::Object(m)));
-    }
-    if !ops.is_empty() {
-        h.order(&json!({ "ops": ops, "expectVersions": out.expect }))?;
-    }
-    Ok(
-        json!({ "changed": out.changed, "detached": out.detached, "wipesAdded": out.wipes, "accountsGone": out.cleared, "agentsShown": out.shown }),
-    )
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2969,7 +3075,7 @@ const MIGRATE_COUNTS: [&str; 8] = [
 
 /// One order of the upgrade, with the count it adds one to, and how many ids of accounts it moves
 /// into texts.
-type Step = (&'static str, Vec<Value>, i64);
+type Move = (&'static str, Vec<Value>, i64);
 
 /// The upgrade hook, as the module's carrier, in sections: deletes the jobs of versions before
 /// 0.5.0 (objects of their own, which the job part's host requirement no longer allows), settles
@@ -3007,7 +3113,7 @@ pub fn migrate(h: &dyn Host, p: &Value) -> Result<Value, String> {
     let from = p.get("from").and_then(Value::as_str).unwrap_or_default();
     let had_references = !rules::at_least(from, "0.6.0");
     // the orders of the first steps, each with the count it adds to
-    let mut work: Vec<Step> = Vec::new();
+    let mut work: Vec<Move> = Vec::new();
     // 1. old jobs: objects of the job type that are not sessions
     for j in query_all(h, JOB, json!({ "limit": 500 }))? {
         if !has_type(&j, SESSION) {
@@ -3149,7 +3255,7 @@ fn settle_removal(
     session_id: &str,
     t: i64,
     had_references: bool,
-) -> Result<Option<Step>, String> {
+) -> Result<Option<Move>, String> {
     let s = object(h, session_id, SESSION)?;
     if job::wipe(&s).is_some() {
         return Ok(None);

@@ -593,6 +593,8 @@ pub struct World {
     inside: Option<String>,
     /// a counter for the ends of transactions
     pub txn: u64,
+    /// tests: what another order writes at a part just before the next transaction begins
+    pub meanwhile: Option<(String, &'static str, Value)>,
     /// tests: objects another order is writing; a side request waits for them in vain
     pub busy_rows: BTreeSet<String>,
     /// tests: no slot for side requests of module code comes free

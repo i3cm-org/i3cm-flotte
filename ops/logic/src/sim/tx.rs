@@ -464,6 +464,17 @@ impl World {
 
     pub(super) fn tx_begin(&mut self, who: &Owner, req: &Value) -> Result<Value, String> {
         const F: &str = "begin-transaction";
+        if let Some((id, part, set)) = self.meanwhile.take() {
+            let set = set.as_object().cloned().unwrap_or_default();
+            self.both(|w| {
+                if let Some(o) = w.objs.get_mut(&id)
+                    && let Some(p) = o.parts.get_mut(part)
+                {
+                    p.extend(set.clone());
+                    o.version += 1;
+                }
+            });
+        }
         let r = object(req, F)?;
         let ttl = match r.get("ttl") {
             None | Some(Value::Null) => TX_TTL_S,

@@ -6865,14 +6865,6 @@ fn a_job_that_came_in_between_is_not_overwritten() {
     );
     assert_eq!(t.current(&t.session), before);
     ok(t.keys(&t.op, "again"));
-    // the schedule: an input past its time, and a session written in between
-    t.k.advance(31_000);
-    race();
-    assert_eq!(eid(t.k.schedule()), "version.changed");
-    assert_eq!(t.job_attr(&t.session, "state"), json!("open"));
-    assert_eq!(t.k.generator("tick").1, 0, "no failure");
-    ok(t.k.schedule());
-    assert_eq!(t.job_attr(&t.session, "state"), json!("expired"));
     // a delivery
     let f = F::new();
     ok(f.link(&f.t.admin, json!({})));
@@ -8621,4 +8613,237 @@ fn a_removal_that_is_missing_for_good_is_told() {
     assert_eq!(a["state"], json!("removing"));
     assert_eq!(a.get("wipe").unwrap_or(&Value::Null), &Value::Null);
     assert_eq!(a["task"]["subject"], json!(missing));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The schedule `tick` in units
+
+/// Fleets, each with an agent whose session carries an open start; their ids and the sessions'.
+fn fleets_with_starts(t: &T, n: usize) -> Vec<(String, String)> {
+    (0..n)
+        .map(|i| {
+            let fleet = fleet_with_drone(t, &format!("u{i}"), 5);
+            let a = ok(t.k.call(
+                &t.admin,
+                "addAgent",
+                json!({ "fleet": fleet, "name": format!("u{i}"), "profile": "shell" }),
+                Via::Request,
+            ));
+            ok(t.k.call(
+                &t.admin,
+                "startSession",
+                json!({ "agent": a["agent"] }),
+                Via::Request,
+            ));
+            (fleet, s(&a, "session"))
+        })
+        .collect()
+}
+
+impl T {
+    fn silent(&self, fleet: &str) -> bool {
+        self.k
+            .w
+            .borrow()
+            .attr(fleet, "droneSilentSince")
+            .is_string()
+    }
+    /// Whether the start at the session ended, and the mark at the fleet, always together.
+    fn timed_out(&self, (fleet, session): &(String, String)) -> bool {
+        let ended = self.job_attr(session, "state") == json!("failed");
+        assert_eq!(ended, self.silent(fleet), "one without the other");
+        ended
+    }
+}
+
+/// A session its drone writes all the time holds up nobody but itself.
+#[test]
+fn a_busy_session_holds_up_no_other_fleet() {
+    let t = T::new();
+    let f = fleets_with_starts(&t, 3);
+    t.k.advance(crate::rules::OPEN_TIMEOUT_MS + 1);
+    ok(t.k.hold(std::slice::from_ref(&f[0].1), 30));
+    let r = ok(t.k.schedule());
+    assert_eq!(
+        (&r["changed"], &r["deferred"], &r["failed"]),
+        (&json!(2), &json!(1), &json!(0)),
+        "{r}"
+    );
+    assert!(!t.timed_out(&f[0]) && t.timed_out(&f[1]) && t.timed_out(&f[2]));
+    t.k.advance(60_000);
+    assert_eq!(ok(t.k.schedule())["changed"], json!(1));
+    assert!(t.timed_out(&f[0]));
+    let count = t.order_count();
+    let r = ok(t.k.schedule());
+    assert_eq!(t.order_count(), count, "at rest nothing is written");
+    let zero = json!({ "changed": 0, "detached": 0, "wipesAdded": 0, "accountsGone": 0,
+        "agentsShown": 0, "deferred": 0, "failed": 0, "firstError": null });
+    assert_eq!(r, zero);
+}
+
+/// The end of a job the drone never took and the mark at its fleet come together or not at all.
+#[test]
+fn the_mark_of_a_silent_drone_comes_with_the_end_of_the_job() {
+    let t = T::new();
+    let f = fleets_with_starts(&t, 1);
+    let second = ok(t.k.call(
+        &t.admin,
+        "addAgent",
+        json!({ "fleet": f[0].0, "name": "second", "profile": "shell" }),
+        Via::Request,
+    ));
+    ok(t.k.call(
+        &t.admin,
+        "startSession",
+        json!({ "agent": second["agent"] }),
+        Via::Request,
+    ));
+    let mut both = [f[0].1.clone(), s(&second, "session")];
+    both.sort();
+    t.k.advance(crate::rules::OPEN_TIMEOUT_MS + 1);
+    // someone else holds the fleet: neither
+    ok(t.k.hold(std::slice::from_ref(&f[0].0), 30));
+    let r = ok(t.k.schedule());
+    assert_eq!(
+        (&r["changed"], &r["deferred"]),
+        (&json!(0), &json!(2)),
+        "{r}"
+    );
+    assert!(!t.timed_out(&f[0]));
+    t.k.advance(30_000);
+    // the first unit fails: the second one sets the mark, and the fleet is written once
+    let first = if t.k.now().div_euclid(60_000).rem_euclid(2) == 0 {
+        0
+    } else {
+        1
+    };
+    t.k.w
+        .borrow_mut()
+        .refuse_end
+        .insert(both[first].clone(), "some.hook".into());
+    let from = t.order_count();
+    let marks = || {
+        let orders = t.orders_since(from);
+        let marks = orders.iter().flat_map(ops_of);
+        marks
+            .filter(|o| o["types"][crate::FLEET].get("droneSilentSince").is_some())
+            .count()
+    };
+    let r = ok(t.k.schedule());
+    assert_eq!((&r["changed"], &r["failed"]), (&json!(1), &json!(1)), "{r}");
+    assert_eq!(r["firstError"], json!("some.hook"));
+    assert!(t.silent(&f[0].0));
+    assert_eq!(marks(), 2, "one of them was thrown away");
+    let since = t.k.w.borrow().attr(&f[0].0, "droneSilentSince");
+    assert_eq!(t.job_attr(&both[first], "state"), json!("open"));
+    // the fleet carries the mark: the other job ends without it
+    t.k.w.borrow_mut().refuse_end.clear();
+    assert_eq!(ok(t.k.schedule())["changed"], json!(1));
+    assert_eq!(marks(), 2);
+    assert_eq!(t.k.w.borrow().attr(&f[0].0, "droneSilentSince"), since);
+}
+
+/// The drone takes the job between the run's reading and its lock: nothing ends, nothing is marked.
+#[test]
+fn a_job_taken_meanwhile_goes_on() {
+    let t = T::new();
+    let f = fleets_with_starts(&t, 1);
+    t.k.advance(crate::rules::OPEN_TIMEOUT_MS + 1);
+    let now = crate::time::iso(t.k.now());
+    t.k.w.borrow_mut().meanwhile = Some((
+        f[0].1.clone(),
+        "flotte:Job",
+        json!({ "jobState": "claimed", "jobClaimedAt": now }),
+    ));
+    let r = ok(t.k.schedule());
+    assert_eq!(
+        (&r["changed"], &r["deferred"]),
+        (&json!(0), &json!(0)),
+        "{r}"
+    );
+    assert!(!t.silent(&f[0].0));
+    assert_eq!(t.job_attr(&f[0].1, "state"), json!("claimed"));
+}
+
+/// A run that is cut off after it began a transaction leaves the session locked; the next run that
+/// finds it older than a run lives rolls it back.
+#[test]
+fn a_run_cut_off_is_cleaned_up_by_the_next() {
+    let t = T::new();
+    let f = fleets_with_starts(&t, 1);
+    t.k.advance(crate::rules::OPEN_TIMEOUT_MS + 1);
+    ok(t.k.hold(std::slice::from_ref(&f[0].1), 30));
+    assert_eq!(ok(t.k.schedule())["deferred"], json!(1));
+    t.k.advance(16_000);
+    assert_eq!(ok(t.k.schedule())["changed"], json!(1));
+    assert!(t.timed_out(&f[0]));
+}
+
+/// What cannot be read costs its agent alone, and an account that cannot be read now is not one
+/// that is gone.
+#[test]
+fn an_unreadable_account_costs_its_agent_alone() {
+    let t = T::new();
+    let f = fleets_with_starts(&t, 1);
+    t.k.advance(crate::rules::OPEN_TIMEOUT_MS + 1);
+    t.k.w
+        .borrow_mut()
+        .unreadable
+        .insert(t.account.clone(), "objects.unreadable".into());
+    let v = t.version(&t.agent);
+    let r = ok(t.k.schedule());
+    assert_eq!((&r["changed"], &r["failed"]), (&json!(1), &json!(1)), "{r}");
+    assert_eq!(r["firstError"], json!("objects.unreadable"));
+    assert!(t.timed_out(&f[0]));
+    assert_eq!(t.version(&t.agent), v);
+}
+
+/// Slow reads: jobs age all the same, and only a run that comes to nothing is an error.
+#[test]
+fn slow_reads_and_the_schedule() {
+    let t = T::new();
+    let f = fleets_with_starts(&t, 1);
+    t.k.advance(crate::rules::OPEN_TIMEOUT_MS + 1);
+    // the lists take 2.7 s: no single read any more, but the job's end begins
+    t.k.w.borrow_mut().read_delay = 900;
+    let r = ok(t.k.schedule());
+    assert!(t.timed_out(&f[0]), "{r}");
+    // they take 3.6 s: three such runs and the schedule rests
+    let t = T::new();
+    fleets_with_starts(&t, 1);
+    t.k.advance(crate::rules::OPEN_TIMEOUT_MS + 1);
+    t.k.w.borrow_mut().read_delay = 1_200;
+    for n in 1..=3 {
+        assert_eq!(eid(t.k.schedule()), "flotte.schedule_slow");
+        assert_eq!(t.k.generator("tick").1, n);
+    }
+    assert_eq!(t.k.generator("tick").0, "resting");
+}
+
+/// No transaction to be had: the run ends without an error and the schedule goes on.
+#[test]
+fn a_full_kernel_is_no_failure_of_the_schedule() {
+    let t = T::new();
+    let f = fleets_with_starts(&t, 2);
+    t.k.advance(crate::rules::OPEN_TIMEOUT_MS + 1);
+    for i in 0..16 {
+        ok(t.k
+            .hold(
+                &[if i % 2 == 0 { &t.fleet } else { &t.agent }.clone()],
+                3_600,
+            )
+            .or_else(|_| {
+                let w = t.k.w.borrow().carrier.clone();
+                t.k.module_code(&w, |_, h| h.begin_transaction(&json!({ "ttl": 3_600 })))
+            }));
+    }
+    for _ in 0..4 {
+        let r = ok(t.k.schedule());
+        assert_eq!(r["changed"], json!(0), "{r}");
+        assert_eq!(r["failed"], json!(0), "{r}");
+        assert!(r["deferred"].as_u64().unwrap() >= 2, "{r}");
+        t.k.advance(60_000);
+    }
+    assert_eq!(t.k.generator("tick"), ("active".to_string(), 0));
+    assert!(!t.timed_out(&f[0]));
 }
