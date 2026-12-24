@@ -3409,6 +3409,7 @@ fn one_place_deletes_an_account() {
         ("time.rs", include_str!("time.rs")),
         ("job.rs", include_str!("job.rs")),
         ("tasks.rs", include_str!("tasks.rs")),
+        ("units.rs", include_str!("units.rs")),
         ("component", include_str!("../../component/src/lib.rs")),
     ];
     // every source file of the logic is in the list: a new one must be added above

@@ -17,6 +17,7 @@ pub mod screen;
 pub mod sim;
 pub mod tasks;
 pub mod time;
+pub mod units;
 
 use serde_json::{Value, json};
 
