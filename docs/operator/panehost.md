@@ -155,9 +155,21 @@ request line was not complete.
   or change what its screen shows.
 - An agent can delete its tmux socket. Its old server then keeps running
   unseen, and the next start creates a second one beside it.
-- Ending an agent's tmux server ends the programs in its session. A process
-  that detached itself from the session survives until the container stops;
-  ending every process of an agent needs the uid per agent.
+- Stopping a session ends the agent's tmux server and the programs in the
+  session. A process that detached itself from the session survives a stop.
+- Removing an agent also ends its other processes: every one whose `HOME` is
+  the agent's home, that stands in the home, or that one of these started.
+  **That includes a shell of the same uid opened by hand in the home**, for
+  example with `docker compose exec`. A process that detached itself, left the
+  home and changed its `HOME` is not found and survives until the container
+  stops; finding every process of an agent needs the uid per agent.
+- A process of the agent that runs under another account cannot be ended by
+  the pane host. The removal waits five seconds for it, then answers 502 with
+  `a process of the agent runs under another account and did not end`; the slot
+  stays taken, and the removal can be repeated.
+- Stopping a session (`DELETE /v1/sessions/<agent>`) whose home somebody
+  deleted beside the pane host is answered with 502, since tmux runs in the
+  home. Remove the agent instead: that works without the home.
 - Redeeming a code through the pane host (`redeem-code`) works only for accounts that redeem at
   the kernel. An account of the messaging module redeems at its gateway, which this version
   cannot reach: the pane host refuses it, and the code stays unused.

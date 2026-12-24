@@ -248,3 +248,4 @@ The options are described in
 | `panehost/demo.py` | the stand-in agent of the `demo-agent` profile |
 | `image/Dockerfile.test` | test image: tests in the build, then the pane host |
 | `tests/protocol/` | black-box tests of this protocol |
+| `tests/panehost/` | what those cannot arrange: a process the pane host may not end |

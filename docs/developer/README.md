@@ -48,7 +48,7 @@ boundary between the two parts, not as a stable interface.
 | `fleet/demo.py` | the stand-in agent of the `demo-agent` profile |
 | `static/` | browser UI, vendored xterm.js |
 | `tests/test_fleet.py` | test suite (standard library `unittest`) |
-| `panehost/`, `image/`, `tests/protocol/` | the module's pane host, its test image and black-box tests (in development; [panehost-api.md](panehost-api.md#code-layout)) |
+| `panehost/`, `image/`, `tests/protocol/`, `tests/panehost/` | the module's pane host, its test image and its tests (in development; [panehost-api.md](panehost-api.md#code-layout)) |
 
 Tests run in the container build; see
 [operator/README.md](../operator/README.md#running-the-tests).

@@ -16,12 +16,15 @@ COPY --chmod=0755 image/i3cm-flotte-wait /usr/local/bin/i3cm-flotte-wait
 COPY LICENSE /opt/i3cm-flotte/LICENSE
 
 FROM base AS test
-# Black-box tests against the socket, with real tmux; they never import the package.
+# Black-box tests against the socket, with real tmux; they never import the package. What they
+# cannot arrange is tested at the module itself, in tests/panehost.
 COPY tests/protocol /opt/i3cm-flotte-tests/protocol
+COPY tests/panehost /opt/i3cm-flotte-tests/panehost
 RUN useradd -m -u 10010 tester
 USER tester
 WORKDIR /home/tester
 RUN python3 -I -B -m unittest discover -v -s /opt/i3cm-flotte-tests/protocol -p 'test_*.py' \
+ && python3 -I -B -m unittest discover -v -s /opt/i3cm-flotte-tests/panehost -p 'test_*.py' \
  && touch /tmp/tests-passed
 
 FROM base AS runtime

@@ -471,8 +471,10 @@ class PaneHost:
                 self._end_server(self._tmux(agent))
             try:
                 AsAgent(home).end_processes()
-            except (AgentFileError, OSError):
-                raise TmuxError("a process of the agent did not end; the slot stays taken") from None
+            except AgentFileError as exc:
+                raise TmuxError(f"{exc}; the slot stays taken") from None
+            except OSError:
+                raise TmuxError("the agent's processes could not be looked up; the slot stays taken") from None
             try:
                 if there:
                     AsAgent(home).wipe()

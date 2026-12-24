@@ -104,17 +104,24 @@ class AsAgent:
         return found
 
     def end_processes(self, timeout: float = 5.0, grace: float = 1.0) -> None:
-        """End whatever still runs for the agent: asked first, killed after ``grace`` seconds."""
+        """End whatever still runs for the agent: asked first, killed after ``grace`` seconds. One
+        that runs under another account cannot be ended from here: it counts as still running, and
+        the others are ended all the same."""
         start = time.monotonic()
+        foreign = False
         while pids := self._processes():
             passed = time.monotonic() - start
             if passed > timeout:
-                raise AgentFileError("a process of the agent did not end")
+                raise AgentFileError("a process of the agent runs under another account and did not end"
+                                     if foreign else "a process of the agent did not end")
+            foreign = False
             for pid in pids:
                 try:
                     os.kill(pid, signal.SIGTERM if passed < grace else signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+                except PermissionError:
+                    foreign = True
             time.sleep(0.1)
 
     def wipe(self) -> None:
