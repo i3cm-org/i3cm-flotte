@@ -35,6 +35,8 @@ The three open questions of the first version of this record are decided:
 2. **The write right is passed on only to people.** This concerns passing it on, not typing: every account that holds the write right itself, an agent account too, types through `sendkeys`, with the same audit.
 3. **Input text stays word for word** in the audit and the backup. The documentation and the input field warn: do not type into a pane what is secret.
 
+**Later (0.8.0):** from kernel v0.13.0-alpha.2 on, the audit record names the length of an input, no longer its text; records written by a kernel before that keep it. The input still stays word for word in earlier versions of the session and in the backup. See [What is kept of an input](../tenant-admin/module.md#what-is-kept-of-an-input).
+
 ## Open questions
 
 - **Named keys:** the kernel's input command takes text and Enter only. Keys such as Escape, Tab, arrows or Ctrl-C, which some trust questions need, are not available through it yet.

@@ -143,8 +143,8 @@ The audit records are described in
 > started it until the run ends (as specified, an agent account too; may
 > change). Only a person passes
 > it on, and only to other people, to read or to write; an agent account
-> with the right of its own types too. Every input is audited word for word
-> in the kernel, and
+> with the right of its own types too. Every input leaves a line in the
+> kernel's audit with its length, not its text, and
 > snapshot requests are audited too
 > ([decisions/0012](../decisions/0012-pane-access-only-through-the-kernel.md)).
 > The single user and password file of 0.3 then go away.
@@ -152,8 +152,9 @@ The audit records are described in
 > - The UI shows a preview before sending; it is a step of the UI only. The
 >   two-step approval ticket of 0.3 is not part of the planned design.
 >
-> Input text stays word for word in the kernel's audit, in the job that
-> carries it to the drone, and with them in the backup: tell users
+> Input text stays word for word in earlier versions of the session whose
+> job carried it to the drone, and with them in the backup (in the kernel's
+> audit too, where a kernel before v0.13.0-alpha.2 wrote it): tell users
 > not to type into a pane what is secret. Agents get normal network access
 > ([decisions/0014](../decisions/0014-agents-get-normal-network-access.md)),
 > so give them only credentials they may lose, and put agents that must not

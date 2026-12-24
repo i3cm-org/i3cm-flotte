@@ -946,8 +946,10 @@ class RegistrationTests(World):
             seen = argv.stop()
         status, dump = self.http.call("GET", "/mock/dump")
         self.assertEqual(status, 200)
-        self.assertTrue(any(l.get("action") == "pane.keys" and l.get("keys") == "canary-input"
-                            for l in dump["audit"]), "the input stands in the audit")
+        self.assertTrue(any(l.get("action") == "pane.keys" and l.get("length") == len("canary-input")
+                            for l in dump["audit"]), "the length of the input stands in the audit")
+        self.assertNotIn("canary-input", json.dumps(dump["audit"]), "its text does not")
+        self.assertIn("canary-input", json.dumps(dump["versions"]), "earlier versions keep it")
         places = {"objects, versions and audit": json.dumps(dump), "process arguments": seen,
                   "enrolment output": enroll.stdout + enroll.stderr + again.stdout + again.stderr}
         places.update({f"log {i}": self.output(p) for i, p in enumerate(self.procs)})

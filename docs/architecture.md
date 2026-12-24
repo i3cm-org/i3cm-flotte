@@ -224,8 +224,8 @@ wake path ([decisions/0015](decisions/0015-waking-an-agent.md)).
   The answer means "accepted": the input becomes a job for the fleet drone,
   which expires if the drone does not take it up in time (specified as 30
   seconds; may change).
-- **Every input is audited** in the kernel, word for word: who, to which
-  agent, what. Snapshot requests are audited too, without the screen content.
+- **Every input is audited** in the kernel: who, to which agent, when and how
+  many characters, not the text. Snapshot requests are audited too, without the screen content.
 - The kernel runs both only on a direct request of an account, not from other
   module code, hooks or schedules.
 - **Typing takes a token of the caller's own.** The kernel refuses input made
@@ -271,8 +271,10 @@ agents get normal network access, without an egress proxy. An agent with a
 shell and network access can send out whatever it can read; treat agent
 output and the credentials given to agents accordingly.
 
-**What is stored.** Input text is kept word for word in the kernel's audit and
-in earlier versions of the session whose job carried it to the drone, and with them in the backup; snapshots that the module stores become kernel versions
+**What is stored.** Input text is kept word for word in earlier versions of the
+session whose job carried it to the drone, and with them in the backup. The
+kernel's audit keeps its length and time; lines written by a kernel before
+v0.13.0-alpha.2 keep the text. Snapshots that the module stores become kernel versions
 and are in the backup too. Do not type secrets into panes.
 
 The rights to view a fleet and start sessions then come from kernel profiles

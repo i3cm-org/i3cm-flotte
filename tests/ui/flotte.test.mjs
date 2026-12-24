@@ -898,7 +898,9 @@ test("a fleet says which objects a schedule cannot write, after five minutes, an
 
 test("the hint at the pane says where input stays", async () => {
   const en = (await import("node:fs")).readFileSync("i3cm/i18n/en.ftl", "utf8");
-  assert.match(en, /^flotte-ui-input-warning = Do not type secrets: input is kept in object versions and the audit trail\.$/m);
+  assert.match(en, /^flotte-ui-input-warning = Do not type secrets: input is kept in earlier versions of the session\.$/m);
+  const de = (await import("node:fs")).readFileSync("i3cm/i18n/de.ftl", "utf8");
+  assert.match(de, /^flotte-ui-input-warning = Keine Geheimnisse tippen: Eingaben bleiben in früheren Versionen der Sitzung\.$/m);
   for (const key of ["flotte-ui-current-job", "flotte-ui-task", "flotte-ui-schedule-resting", "flotte-ui-tasks-outdated", "flotte-ui-schedule-error", "flotte-ui-schedule-more", "flotte-ui-schedule-overdue", "flotte-ui-input-length", "flotte-ScreenJob-name"]) {
     assert.match(en, new RegExp(`^${key} = `, "m"), key);
   }

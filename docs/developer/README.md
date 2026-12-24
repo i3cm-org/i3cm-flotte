@@ -61,7 +61,7 @@ Tests run in the container build; see
 > agents and sessions as kernel types, operations to start and stop sessions,
 > and the kernel's rights and audit around them. Pane access goes only through
 > the kernel's `showpane` (snapshot) and `sendkeys` (input, at most 1,024
-> characters, audited word for word, answered as "accepted"), with the write
+> characters, audited by its length, answered as "accepted"), with the write
 > right held by the account that started the session until the run ends (as
 > specified, an agent account too; may change); the snapshot needs a pane profile for the agent
 > ([decisions/0012](../decisions/0012-pane-access-only-through-the-kernel.md)).

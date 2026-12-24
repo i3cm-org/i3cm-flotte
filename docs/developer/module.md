@@ -198,7 +198,7 @@ at the session.
   job (`reportJob`, the schedule). `jobInputLength` and `jobInputAt` stay. The code that puts the
   input on the part and takes it off is kept behind three functions in `ops/logic/src/job.rs`, so
   that the way an input reaches the drone can change without touching the operations. The input
-  still stays in earlier versions of the session and in the kernel's audit trail; the answer of
+  still stays in earlier versions of the session, and with them in the backup; the answer of
   `claimJob` is not kept, as the operation is marked `secretResult`
   ([../tenant-admin/module.md](../tenant-admin/module.md#what-is-kept-of-an-input)).
 - **An ended part stays attached** with its outcome: the caller reads the result there, and a
@@ -382,8 +382,8 @@ agent account, `object` the session. Both operations refuse any other parameter,
 that is not the session's account (`accountId`), with `flotte.bad_parameters`. Called any other way
 (`POST /v1/modules/flotte/ops/…`, a function at a node) they answer `409 operation.pane_only`,
 from module code `409 operation.direct_only`. The audit lines (`pane.show`, `pane.keys` with the
-input word for word) and the limit of 1,024 characters are the kernel's; `sendKeys` checks the
-length again.
+length of the input, not its text; a kernel before v0.13.0-alpha.2 wrote the text) and the limit of 1,024 characters are the kernel's; `sendKeys`
+checks the length again.
 
 **Typing only with a token of one's own.** The kernel takes input only with a token of the
 caller's own, never with the device cookie or a token made in a browser session
@@ -645,7 +645,7 @@ What the pages show of 0.5.0, all from `overview`:
 - in an agent's detail on `main` the session's current or last job (kind, state, error; an input
   by its length only), for readers of the job part. The list of the last inputs is gone;
 - next to the command lines for typing the hint `flotte-ui-input-warning`, which reads exactly
-  "Do not type secrets: input is kept in object versions and the audit trail.";
+  "Do not type secrets: input is kept in earlier versions of the session.";
 - on `fleets`, from `health`: for each schedule with `state: "resting"` the text `Schedule <op>
   is resting after repeated failures. A tenant administrator resumes it (POST
   /v1/generators/<id>/resume).` and for `tasksOutdated: true` the text `tasks too old: tasks

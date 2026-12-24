@@ -512,7 +512,8 @@ In addition:
 > under one uid; its limits are in
 > [panehost.md](panehost.md#limits-of-this-stage).
 > Pane access goes only through the kernel with its rights and audit; input
-> text is kept word for word in the kernel's audit, in the job that carries
-> it to the drone, and with them in the backup, so do not type
-> secrets into panes
+> text is kept word for word in earlier versions of the session whose job
+> carried it to the drone, and with them in the backup (in the kernel's audit
+> only its length, but the text in lines written by a kernel before
+> v0.13.0-alpha.2), so do not type secrets into panes
 > ([decisions/0012](../decisions/0012-pane-access-only-through-the-kernel.md)).

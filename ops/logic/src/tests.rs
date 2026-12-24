@@ -835,7 +835,7 @@ fn keys_by_the_starter() {
     let r = ok(t.keys(&t.op, "echo hi"));
     assert_eq!(r["state"], json!("open"));
     let job = jid(&r);
-    // the wording is in the audit before the drone claims the job
+    // the audit has a line before the drone claims the job, with the length and not the wording
     {
         let w = t.k.w.borrow();
         let line = w
@@ -844,8 +844,9 @@ fn keys_by_the_starter() {
             .rev()
             .find(|l| l["action"] == "pane.keys")
             .unwrap();
-        assert_eq!(line["keys"], json!("echo hi"));
+        assert_eq!(line["length"], json!(7));
         assert_eq!(line["account"], json!(t.op));
+        assert!(line.get("keys").is_none(), "{line}");
     }
     assert_eq!(t.job_attr(&job.0, "state"), json!("open"));
     t.drone_does("keys", REF1, Some("$ echo hi\nhi"));
@@ -9569,4 +9570,41 @@ fn whoever_ends_links_reads_the_object() {
         }
     }
     assert!(ended > 0);
+}
+
+/// Where an input stays: in earlier versions of the session, not in the audit; the page's warning
+/// and the guide for administrators say so.
+#[test]
+fn an_input_stays_in_versions_and_not_in_the_audit() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    ok(t.keys(&t.op, "geheim\u{e4}23"));
+    let job = {
+        let part = t.part("flotte:Job");
+        assert_eq!(part["jobInputLength"], json!(9));
+        (t.session.clone(), part["jobSeq"].as_i64().unwrap())
+    };
+    ok(t.claim(&job));
+    ok(t.report(&job, json!({ "outcome": "done" })));
+    let w = t.k.w.borrow();
+    let line = w
+        .audit
+        .iter()
+        .rfind(|l| l["action"] == "pane.keys")
+        .unwrap();
+    assert_eq!(line["length"], json!(9), "characters, not bytes");
+    assert!(!format!("{:?}", w.audit).contains("geheim"));
+    assert!(format!("{:?}", w.history).contains("geheim"));
+    assert!(!t.part("flotte:Job").to_string().contains("geheim"));
+    drop(w);
+    let warning = "Do not type secrets: input is kept in earlier versions of the session.";
+    let en = include_str!("../../../i3cm/i18n/en.ftl");
+    assert!(en.contains(&format!("flotte-ui-input-warning = {warning}\n")));
+    for guide in [
+        include_str!("../../../docs/tenant-admin/module.md"),
+        include_str!("../../../docs/developer/module.md"),
+    ] {
+        let flat = guide.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains(warning));
+    }
 }

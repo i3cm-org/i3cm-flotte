@@ -3012,7 +3012,8 @@ impl Kernel {
         )?;
         // in the operation's own order: an input that fails leaves no line
         let mut w = self.w.borrow_mut();
-        let line = json!({ "at": crate::time::iso(w.clock), "action": "pane.keys", "account": caller, "agent": account, "keys": keys, "enter": enter });
+        // the length in characters, never the text
+        let line = json!({ "at": crate::time::iso(w.clock), "action": "pane.keys", "account": caller, "agent": account, "length": length, "enter": enter });
         w.audit.push(line);
         Ok(r)
     }
