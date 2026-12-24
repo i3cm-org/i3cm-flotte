@@ -480,6 +480,8 @@ pub struct World {
     /// tests: milliseconds each read (and each `account-info`) of module code takes
     pub read_delay: i64,
     pub info_delay: i64,
+    /// tests: someone else writes this object just before the next order of module code
+    pub race: Option<String>,
     /// time spent by reads in the running operation, added to the clock at its end
     pub lag: Cell<i64>,
     /// tests: every order as it was asked for, with the account that asked, refused ones too
@@ -1956,7 +1958,13 @@ impl Host for Handle<'_> {
     }
     fn order(&self, ops: &Value) -> Result<Value, String> {
         self.writable()?;
-        self.w.borrow_mut().apply(&self.me, ops)
+        let mut w = self.w.borrow_mut();
+        if let Some(id) = w.race.take()
+            && let Some(o) = w.objs.get_mut(&id)
+        {
+            o.version += 1;
+        }
+        w.apply(&self.me, ops)
     }
     fn text(&self, id: &str, text_type: &str) -> Result<String, String> {
         self.read(|v| v.text(id, text_type))
@@ -2173,6 +2181,7 @@ impl Kernel {
                 let mut back = saved;
                 let w = self.w.borrow();
                 back.generators = w.generators.clone();
+                back.race = w.race.clone();
                 drop(w);
                 *self.w.borrow_mut() = back;
             }

@@ -313,6 +313,16 @@ fn write_job(
     )
 }
 
+/// Writes an order that touches a job part, with the version of the session it was decided on:
+/// when another job came in between, the kernel refuses it (`version.changed`) and nothing is
+/// overwritten unseen.
+fn order_at_session(sys: &dyn Host, ctx: &Ctx, ops: &[Value]) -> Result<Value, String> {
+    sys.order(&json!({
+        "ops": ops,
+        "expectVersions": { ctx.session_id.as_str(): version_of(&ctx.session) },
+    }))
+}
+
 /// The update that empties `droneSilentSince` of the fleet, when it is set: the drone answered.
 fn drone_heard(ctx: &Ctx) -> Option<Value> {
     attr(&ctx.fleet, FLEET, "droneSilentSince")
@@ -1316,7 +1326,12 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     }
     mark_waker(&ctx, &mut attrs);
     ops.push(update(agent_id, AGENT, attrs));
-    if let Err(e) = sys.order(&json!(ops)) {
+    let bound = if enrolment.is_some() {
+        order_at_session(sys, &ctx, &ops)
+    } else {
+        sys.order(&json!(ops))
+    };
+    if let Err(e) = bound {
         let _ = sys.order(&json!([{ "op": "delete", "id": asg }]));
         return Err(e);
     }
@@ -1423,7 +1438,7 @@ pub fn deliver_code(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     extra.insert("payload".into(), json!(account));
     let (w, seq) = write_job(&ctx, Part::Run, "enroll", &caller.me(), t, extra);
     ops.extend(w);
-    sys.order(&json!(ops))?;
+    order_at_session(sys, &ctx, &ops)?;
     Ok(json!({ "agent": agent_id, "job": ctx.session_id, "seq": seq, "enroll": "delivered" }))
 }
 
@@ -1453,10 +1468,12 @@ pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     if attr_str(&ctx.agent, AGENT, "state") == "removing"
         && let Some(j) = job::read(&ctx.session, Part::Run).filter(|j| j.kind == "wipe")
     {
-        // a wipe the drone may still carry out, or one that is done, is the answer; only a
-        // failed one (or one that was never taken) is written anew
+        // a wipe the drone may still carry out, or one that is done, is the answer; a failed
+        // one, one that was never taken, and one whose outcome stayed unknown beyond the time
+        // for a late report are written anew (a wipe is repeated safely)
         let under_way = match j.state {
-            JobState::Claimed | JobState::Unknown | JobState::Done => true,
+            JobState::Claimed | JobState::Done => true,
+            JobState::Unknown => !rules::closed(j.state, j.times, t),
             JobState::Open => j.running(t),
             _ => false,
         };
@@ -1512,7 +1529,7 @@ pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     ops.push(update(&ctx.session_id, SESSION, json!({ "holders": [] })));
     let (w, seq) = write_job(&ctx, Part::Run, "wipe", &caller.me(), t, Map::new());
     ops.extend(w);
-    sys.order(&json!(ops))?;
+    order_at_session(sys, &ctx, &ops)?;
     // an account the module made ends its tokens and is deleted: it no longer counts against
     // its sponsor's limit
     if let Some(a) = account {
@@ -1591,7 +1608,7 @@ pub fn start_session(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Val
     ops.push(update(&ctx.session_id, SESSION, json!({ "state": "starting", "stateSince": time::iso(t), "startedAt": time::iso(t), "holders": holder_strings(&hs) })));
     let (w, seq) = write_job(&ctx, Part::Run, "start", &me, t, Map::new());
     ops.extend(w);
-    sys.order(&json!(ops))?;
+    order_at_session(sys, &ctx, &ops)?;
     Ok(json!({ "session": ctx.session_id, "state": "starting", "job": ctx.session_id, "seq": seq }))
 }
 
@@ -1622,7 +1639,7 @@ pub fn stop_session(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     ops.push(update(&ctx.session_id, SESSION, json!({ "holders": [] })));
     let (w, seq) = write_job(&ctx, Part::Run, "stop", &caller.me(), t, Map::new());
     ops.extend(w);
-    sys.order(&json!(ops))?;
+    order_at_session(sys, &ctx, &ops)?;
     Ok(json!({ "session": ctx.session_id, "job": ctx.session_id, "seq": seq }))
 }
 
@@ -1707,39 +1724,31 @@ pub fn unshare_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     Ok(json!({ "agent": agent_id, "to": to }))
 }
 
-/// Snapshot jobs written today, for the session and for its whole fleet (the day's counters on
-/// each session's snapshot part), and whether the session's snapshot job is under way.
-fn screen_jobs_today(sys: &dyn Host, ctx: &Ctx, now: i64) -> Result<(usize, usize, bool), String> {
-    let today = time::day(now);
-    let count = |s: &Value| -> usize {
-        let day = job::value(s, Part::Screen, "day").and_then(Value::as_str);
-        if day == Some(today.as_str()) {
-            job::value(s, Part::Screen, "count")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as usize
-        } else {
-            0
-        }
-    };
-    let mine = count(&ctx.session);
-    let mut fleet = 0;
-    for a in all_ends(sys, &ctx.fleet_id, "agents")? {
-        let Some(sid) = sys
-            .get(&a)
-            .ok()
-            .and_then(|agent| first_ref(&agent, "session"))
-        else {
-            continue;
-        };
-        if sid == ctx.session_id {
-            fleet += mine;
-        } else if let Ok(s) = sys.get(&sid) {
-            fleet += count(&s);
-        }
+/// Snapshot jobs written on `today` for a session (the day's counter on its snapshot part).
+fn screen_jobs(session: &Value, today: &str) -> usize {
+    if job::value(session, Part::Screen, "day").and_then(Value::as_str) != Some(today) {
+        return 0;
     }
-    let open = job::read(&ctx.session, Part::Screen)
-        .is_some_and(|j| j.state == JobState::Open && j.running(now));
-    Ok((mine, fleet, open))
+    job::value(session, Part::Screen, "count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize
+}
+
+/// Snapshot jobs written on `today` for the whole fleet: one query over the sessions that had
+/// one, not a read of every agent.
+fn fleet_screen_jobs(sys: &dyn Host, ctx: &Ctx, today: &str) -> Result<usize, String> {
+    let agents: std::collections::BTreeSet<String> = all_ends(sys, &ctx.fleet_id, "agents")?
+        .into_iter()
+        .collect();
+    Ok(query_all(
+        sys,
+        SESSION,
+        json!({ "where": format!("screenDay = '{today}'"), "references": true, "limit": 500 }),
+    )?
+    .iter()
+    .filter(|s| first_ref(s, "agent").is_some_and(|a| agents.contains(&a)))
+    .map(|s| screen_jobs(s, today))
+    .sum())
 }
 
 /// The session the kernel resolved for a pane route: `object` is the session, `agent` the agent
@@ -1794,18 +1803,30 @@ pub fn show_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, 
         String::new()
     };
     let t = now(sys)?;
-    let (mine, fleet, open) = screen_jobs_today(sys, &ctx, t)?;
+    let today = time::day(t);
+    let mine = screen_jobs(&ctx.session, &today);
+    let open = job::read(&ctx.session, Part::Screen)
+        .is_some_and(|j| j.state == JobState::Open && j.running(t));
     let mut out = json!({
         "session": session_id, "state": state, "stateSince": since,
         "text": text, "at": at.map(time::iso), "ageSeconds": at.map(|a| (t - a) / 1000),
         "paneRef": attr_str(&shot, SCREEN, "paneRef"),
     });
-    match rules::fetch(&state, at, open, mine, fleet, t) {
+    // the fleet's budget is counted only when a job would be written: a page that follows a pane
+    // asks every few seconds
+    let mut fetch = rules::fetch(&state, at, open, mine, 0, t);
+    if matches!(fetch, Fetch::Yes) {
+        let fleet = fleet_screen_jobs(sys, &ctx, &today)?;
+        fetch = rules::fetch(&state, at, open, mine, fleet, t);
+    }
+    match fetch {
         Fetch::Yes => {
             let mut extra = Map::new();
-            extra.insert("day".into(), json!(time::day(t)));
+            extra.insert("day".into(), json!(today));
             extra.insert("count".into(), json!(mine + 1));
             let (w, seq) = write_job(&ctx, Part::Screen, "screen", &caller.me(), t, extra);
+            // without the session's version: a refused order would lose the whole answer, and a
+            // snapshot asked for twice does no harm
             sys.order(&json!(w))?;
             out["job"] = json!(session_id);
             out["seq"] = json!(seq);
@@ -1887,7 +1908,7 @@ pub fn send_keys(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, 
         t,
         job::input(keys, enter, t),
     );
-    sys.order(&json!(w))?;
+    order_at_session(sys, &ctx, &w)?;
     Ok(json!({ "job": session_id, "seq": seq, "state": "open" }))
 }
 
@@ -2508,6 +2529,9 @@ pub fn guard(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, Stri
 pub fn tick(h: &dyn Host, _p: &Value) -> Result<Value, String> {
     let t = now(h)?;
     let mut ops = Vec::new();
+    // the versions of the sessions this run writes, as it read them: a job that came in between
+    // is not closed or taken off unseen; the kernel runs the schedule again
+    let mut expect = Map::new();
     let mut changed = 0;
     let mut detached = 0;
     let mut wiped = Vec::new();
@@ -2533,6 +2557,7 @@ pub fn tick(h: &dyn Host, _p: &Value) -> Result<Value, String> {
     for s in query_all(h, SESSION, json!({ "references": true, "limit": 500 }))? {
         let sid = id_of(&s);
         let agent = first_ref(&s, "agent").unwrap_or_default();
+        let before = ops.len();
         let mut session_set = Map::new();
         for part in [Part::Run, Part::Screen] {
             let Some(j) = job::read(&s, part) else {
@@ -2613,6 +2638,9 @@ pub fn tick(h: &dyn Host, _p: &Value) -> Result<Value, String> {
         if !session_set.is_empty() {
             ops.push(update(&sid, SESSION, Value::Object(session_set)));
         }
+        if ops.len() > before {
+            expect.insert(sid, version_of(&s));
+        }
     }
     let mut cleared = 0;
     let mut shown = 0;
@@ -2633,6 +2661,7 @@ pub fn tick(h: &dyn Host, _p: &Value) -> Result<Value, String> {
                 continue;
             }
             cleared += 1;
+            expect.entry(id_of(&s)).or_insert_with(|| version_of(&s));
             ops.push(update(&id_of(&s), SESSION, json!({ "accountId": null })));
             if !attr_str(&a, AGENT, "accountAssignment").is_empty() {
                 agents
@@ -2737,7 +2766,7 @@ pub fn tick(h: &dyn Host, _p: &Value) -> Result<Value, String> {
         ops.push(json!({ "op": "delete", "id": ctx.agent_room }));
     }
     if !ops.is_empty() {
-        h.order(&json!(ops))?;
+        h.order(&json!({ "ops": ops, "expectVersions": expect }))?;
     }
     Ok(
         json!({ "changed": changed, "detached": detached, "removedAgents": removed, "accountsGone": cleared, "agentsShown": shown }),

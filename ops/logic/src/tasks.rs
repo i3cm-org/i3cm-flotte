@@ -8,22 +8,23 @@
 //! A task's subject has a fixed form: a head (`Fleet <fleet>, agent <agent>: ` or
 //! `Fleet <fleet>: `), then one piece per occasion in a fixed order, joined by `; `. The hourly
 //! run writes the whole subject of the agents whose accounts the module made (with what the
-//! kernel tells about those accounts); the minutely one keeps those pieces word for word and puts
-//! its own in front.
+//! kernel tells about those accounts); the minutely one keeps those pieces word for word in their
+//! place.
 //!
 //! Each run first checks that the module's carrier runs it (any other caller gets `{}`), then its
 //! phase by the kernel's clock: every third run is idle and does nothing, so that a schedule never
 //! fails three times in a row and never comes to rest; the others write up to 20 orders, or
 //! exactly one, from a place that moves with each run, so that one object the tasks module always
 //! refuses holds up nobody else for long. A run stops after six seconds and leaves the rest to
-//! the next.
+//! the next; it ends reading before that, and writes at least one object, so that slow reads delay
+//! tasks but never keep them away.
 
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 
 use crate::job::{self, Part};
-use crate::rules::JobState;
+use crate::rules::{JobState, LATE_REPORT_MS, closed};
 use crate::{
     AGENT, FLEET, Host, ORIGIN, SESSION, TASK, TASK_ROLE, attr, attr_str, attr_time, first_ref,
     has_type, id_of, query_all, refs, time, version_of,
@@ -60,6 +61,8 @@ pub const ENDS: [&str; 10] = [
 
 /// A run stops writing and reading after this long and leaves the rest to the next.
 pub const RUN_BUDGET_MS: i64 = 6_000;
+/// The hourly run reads accounts at most this long: the rest of its time is for writing.
+pub const ACCOUNT_READS_MS: i64 = 5_000;
 /// Orders a normal run writes at most.
 pub const MAX_ORDERS: usize = 20;
 /// Characters of a subject at most.
@@ -77,6 +80,8 @@ pub const NEVER_STARTED_MS: i64 = time::DAY_MS;
 
 /// The pieces the hourly run owns at an agent: the minutely run keeps them as they are.
 const ACCOUNT_PIECES: [&str; 3] = ["code retried", "no token", "token ends "];
+/// The last piece of an agent's subject; the pieces of the hourly run stand before it.
+const PROFILE_ENDED: &str = "profile ended";
 
 // ---------------------------------------------------------------------------------------------
 // The subject
@@ -130,7 +135,7 @@ pub struct AgentFacts {
     pub job: Option<(String, JobState, Option<i64>)>,
     /// the agent's account as the session keeps it (`accountId`)
     pub account_id: String,
-    /// whether the carrier reads that account
+    /// whether the carrier reads that account (asked only of a session that runs unregistered)
     pub account_readable: bool,
     /// the session's end `account`: the account that registered the pane
     pub registered: Option<String>,
@@ -223,7 +228,7 @@ pub fn agent_pieces(f: &AgentFacts, now: i64) -> (Vec<String>, bool) {
         }
     }
     if !f.assignment && !f.account_id.is_empty() {
-        out.push("profile ended".into());
+        out.push(PROFILE_ENDED.into());
     }
     (out, from_session)
 }
@@ -424,6 +429,8 @@ struct Counts {
 struct Run<'a> {
     h: &'a dyn Host,
     start: i64,
+    /// when the reads that decide what to write end; what is left is for writing
+    reads_end: i64,
 }
 
 impl Run<'_> {
@@ -434,13 +441,19 @@ impl Run<'_> {
             .map(|t| t - self.start >= RUN_BUDGET_MS)
             .unwrap_or(true)
     }
+    /// Whether the time for reading is up.
+    fn read_up(&self) -> bool {
+        self.h.now_ms().map(|t| t >= self.reads_end).unwrap_or(true)
+    }
 }
+
+type Fresh = Box<dyn Fn(&dyn Host, &Value) -> Plan>;
 
 /// An object that waits for a write.
 struct Waiting {
     id: String,
-    /// recomputes the plan from the object read afresh
-    fresh: Box<dyn Fn(&Value) -> Plan>,
+    /// recomputes the plan from the object read afresh, with whom it names
+    fresh: Fresh,
 }
 
 fn answer(phase: Phase, c: &Counts) -> Value {
@@ -452,7 +465,7 @@ fn answer(phase: Phase, c: &Counts) -> Value {
 }
 
 /// Writes the chosen waiting objects, each in an order of its own with the version it read; the
-/// others wait for a later run (`deferred`).
+/// others wait for a later run (`deferred`). The first is written however long the reads took.
 fn write(
     run: &Run,
     phase: Phase,
@@ -462,8 +475,9 @@ fn write(
 ) -> Result<(), String> {
     let places = chosen(phase, cycle, waiting.len());
     c.deferred += waiting.len() - places.len();
+    let mut written = 0;
     for (done, i) in places.iter().enumerate() {
-        if run.spent() {
+        if done > 0 && run.spent() {
             c.deferred += places.len() - done;
             break;
         }
@@ -471,7 +485,7 @@ fn write(
         let Ok(obj) = run.h.get(&w.id) else {
             continue;
         };
-        let p = (w.fresh)(&obj);
+        let p = (w.fresh)(run.h, &obj);
         if p.ops.is_empty() {
             c.foreign += usize::from(p.foreign);
             c.blocked += usize::from(p.blocked);
@@ -481,10 +495,11 @@ fn write(
             c.denied += 1;
             continue;
         }
-        if run.spent() {
+        if written > 0 && run.spent() {
             c.deferred += places.len() - done;
             break;
         }
+        written += 1;
         run.h.order(
             &json!({ "ops": p.ops, "expectVersions": { w.id.as_str(): version_of(&obj) } }),
         )?;
@@ -532,8 +547,18 @@ fn agent_assignee(
     (want, ours)
 }
 
+/// Whether a session has run long enough without the registration of its agent's account: only
+/// then the account is read.
+fn unregistered(s: &Value, now: i64) -> bool {
+    let account = attr_str(s, SESSION, "accountId");
+    attr_str(s, SESSION, "state") == "running"
+        && attr_time(s, SESSION, "stateSince").is_some_and(|t| now - t >= UNREGISTERED_MS)
+        && !account.is_empty()
+        && first_ref(s, "account").as_deref() != Some(account.as_str())
+}
+
 /// What an agent's facts are, from the agent and its session as the carrier reads them.
-fn agent_facts(h: &dyn Host, agent: &Value, session: Option<&Value>) -> AgentFacts {
+fn agent_facts(h: &dyn Host, agent: &Value, session: Option<&Value>, now: i64) -> AgentFacts {
     let mut f = AgentFacts {
         removing: attr_str(agent, AGENT, "state") == "removing",
         account_active: attr(agent, AGENT, "accountActive").and_then(Value::as_bool),
@@ -551,9 +576,18 @@ fn agent_facts(h: &dyn Host, agent: &Value, session: Option<&Value>) -> AgentFac
     if let Some(s) = session {
         f.session_state = attr_str(s, SESSION, "state");
         f.state_since = attr_time(s, SESSION, "stateSince");
-        f.job = job::read(s, Part::Run).map(|j| (j.kind.clone(), j.state, j.times.closed));
+        f.job = job::read(s, Part::Run).map(|j| {
+            // a wipe whose outcome stayed unknown beyond the time for a late report counts as
+            // failed: nobody carries it out any more
+            if j.kind == "wipe" && j.state == JobState::Unknown && closed(j.state, j.times, now) {
+                let since = j.times.claimed.unwrap_or(j.times.requested) + LATE_REPORT_MS;
+                (j.kind, JobState::Failed, Some(since))
+            } else {
+                (j.kind, j.state, j.times.closed)
+            }
+        });
         f.account_id = attr_str(s, SESSION, "accountId");
-        f.account_readable = !f.account_id.is_empty() && h.get(&f.account_id).is_ok();
+        f.account_readable = unregistered(s, now) && h.get(&f.account_id).is_ok();
         f.registered = first_ref(s, "account");
     }
     f
@@ -566,14 +600,19 @@ fn own_account(agent: &Value) -> bool {
         && first_ref(agent, "account").is_some()
 }
 
-/// The subject a run wishes at an agent, from its pieces and the ones it keeps.
+/// The subject a run wishes at an agent, from its pieces and the ones it keeps: both runs give
+/// the same order, else they would rewrite each other's subject.
 fn agent_wish(
     fleet: &str,
     agent: &Value,
     mut pieces: Vec<String>,
     kept: Vec<String>,
 ) -> Option<String> {
-    pieces.extend(kept);
+    let at = pieces
+        .iter()
+        .position(|p| p == PROFILE_ENDED)
+        .unwrap_or(pieces.len());
+    pieces.splice(at..at, kept);
     (!pieces.is_empty()).then(|| subject(fleet, Some(&attr_str(agent, AGENT, "name")), &pieces))
 }
 
@@ -587,6 +626,65 @@ fn kept_pieces(agent: &Value) -> Vec<String> {
         .into_iter()
         .filter(|p| ACCOUNT_PIECES.iter().any(|k| p.starts_with(k)))
         .collect()
+}
+
+/// What a run needs to plan an agent's task, without the reads that tell whom it names.
+struct AgentWork {
+    fleet: String,
+    session: Option<Value>,
+    pieces: Vec<String>,
+    from_session: bool,
+    /// keep the pieces of the hourly run
+    keep: bool,
+}
+
+impl AgentWork {
+    fn wish(&self, agent: &Value) -> Option<String> {
+        let kept = if self.keep {
+            kept_pieces(agent)
+        } else {
+            Vec::new()
+        };
+        agent_wish(&self.fleet, agent, self.pieces.clone(), kept)
+    }
+
+    /// The plan with whom the task names, from single reads of accounts.
+    fn full(&self, h: &dyn Host, agent: &Value) -> Plan {
+        let wish = self.wish(agent);
+        if wish.is_none() || own_task(agent).is_some_and(|t| t != (true, false)) {
+            return plan(agent, wish.as_deref(), None, &[]);
+        }
+        let (want, ours) = agent_assignee(h, agent, self.session.as_ref(), self.from_session);
+        plan(agent, wish.as_deref(), want.as_deref(), &ours)
+    }
+
+    /// Whether the agent waits for a write, with as few reads as possible: accounts are read only
+    /// when nothing but the one assignee of the module's task could change. `None`: that has to
+    /// wait, the time for reading is up.
+    fn quick(&self, run: &Run, agent: &Value) -> Option<Plan> {
+        let wish = self.wish(agent);
+        let p = plan(agent, wish.as_deref(), None, &[]);
+        let settled = !p.ops.is_empty() || p.foreign || p.blocked;
+        if settled || wish.is_none() || refs(agent, "assignees").len() != 1 {
+            return Some(p);
+        }
+        (!run.read_up()).then(|| self.full(run.h, agent))
+    }
+
+    /// Puts the agent among those that wait for a write, if it does.
+    fn enlist(self, run: &Run, agent: &Value, waiting: &mut Vec<Waiting>, c: &mut Counts) {
+        match self.quick(run, agent) {
+            Some(p) => push_waiting(
+                waiting,
+                c,
+                agent,
+                p,
+                // read afresh: the hourly pieces as they stand now
+                Box::new(move |h: &dyn Host, o: &Value| self.full(h, o)),
+            ),
+            None => c.deferred += 1,
+        }
+    }
 }
 
 /// Minutely, as the module's carrier: the tasks of every fleet and agent from the module's own
@@ -604,15 +702,16 @@ pub fn sync_tasks(h: &dyn Host, _p: &Value) -> Result<Value, String> {
     if outdated(h) {
         return Ok(json!({ "phase": phase.name(), "tasksOutdated": true }));
     }
-    let run = Run { h, start };
+    let mut run = Run {
+        h,
+        start,
+        reads_end: start + RUN_BUDGET_MS,
+    };
+    let cycle = n.div_euclid(3);
     let mut c = Counts::default();
-    // in minute 30 the hourly run owns the agents whose accounts the module made
-    let hourly_minute = n.rem_euclid(60) == 30;
     let mut names = BTreeMap::new();
     let mut waiting: Vec<Waiting> = Vec::new();
-    let mut fleets = query_all(h, FLEET, json!({ "references": true, "limit": 500 }))?;
-    // a fixed order, so that the places of the rotation stay put
-    fleets.sort_by_key(id_of);
+    let fleets = query_all(h, FLEET, json!({ "references": true, "limit": 500 }))?;
     for f in &fleets {
         names.insert(id_of(f), attr_str(f, FLEET, "name"));
     }
@@ -639,66 +738,52 @@ pub fn sync_tasks(h: &dyn Host, _p: &Value) -> Result<Value, String> {
             let p = fleet_pieces(&f, now);
             (!p.is_empty()).then(|| subject(&attr_str(&f, FLEET, "name"), None, &p))
         };
-        let bound = Some(attr_str(&f, FLEET, "boundBy"))
-            .filter(|x| !x.is_empty())
-            .filter(|a| h.get(a).is_ok());
-        let p = plan(&f, wish.as_deref(), bound.as_deref(), &[]);
-        let (w2, b2) = (wish.clone(), bound.clone());
+        let bound = attr_str(&f, FLEET, "boundBy");
+        let p = plan(&f, wish.as_deref(), None, &[]);
         push_waiting(
             &mut waiting,
             &mut c,
             &f,
             p,
-            Box::new(move |o: &Value| plan(o, w2.as_deref(), b2.as_deref(), &[])),
-        );
-    }
-    for a in agents {
-        if run.spent() {
-            c.deferred += 1;
-            continue;
-        }
-        if hourly_minute && own_account(&a) {
-            continue;
-        }
-        let fleet = first_ref(&a, "fleet")
-            .and_then(|f| names.get(&f).cloned())
-            .unwrap_or_default();
-        let session = first_ref(&a, "session").and_then(|s| sessions.get(&s).cloned());
-        let facts = agent_facts(h, &a, session.as_ref());
-        let (pieces, from_session) = agent_pieces(&facts, start);
-        let kept = if own_account(&a) {
-            kept_pieces(&a)
-        } else {
-            Vec::new()
-        };
-        let wish = agent_wish(&fleet, &a, pieces.clone(), kept);
-        let (want, ours) = agent_assignee(h, &a, session.as_ref(), from_session);
-        let p = plan(&a, wish.as_deref(), want.as_deref(), &ours);
-        let account = own_account(&a);
-        push_waiting(
-            &mut waiting,
-            &mut c,
-            &a,
-            p,
-            Box::new(move |o: &Value| {
-                // read afresh: the hourly pieces as they stand now
-                let kept = if account { kept_pieces(o) } else { Vec::new() };
-                let wish = agent_wish(&fleet, o, pieces.clone(), kept);
-                plan(o, wish.as_deref(), want.as_deref(), &ours)
+            Box::new(move |h: &dyn Host, o: &Value| {
+                let bound = Some(bound.as_str()).filter(|a| !a.is_empty() && h.get(a).is_ok());
+                plan(o, wish.as_deref(), bound, &[])
             }),
         );
     }
-    write(&run, phase, n.div_euclid(3), waiting, &mut c)?;
+    // single reads take at most half of what is left; the agents that miss them wait, and each
+    // run begins at another agent. Minute 30, in which the hourly run writes the agents whose
+    // accounts the module made, is always an idle one here.
+    let now = h.now_ms()?;
+    run.reads_end = now + (start + RUN_BUDGET_MS - now) / 2;
+    let m = agents.len();
+    for i in 0..m {
+        let a = &agents[(cycle.rem_euclid(m as i64) as usize + i) % m];
+        let session = first_ref(a, "session").and_then(|s| sessions.get(&s).cloned());
+        if session.as_ref().is_some_and(|s| unregistered(s, start)) && run.read_up() {
+            c.deferred += 1;
+            continue;
+        }
+        let facts = agent_facts(h, a, session.as_ref(), start);
+        let (pieces, from_session) = agent_pieces(&facts, start);
+        let work = AgentWork {
+            fleet: first_ref(a, "fleet")
+                .and_then(|f| names.get(&f).cloned())
+                .unwrap_or_default(),
+            session,
+            pieces,
+            from_session,
+            keep: own_account(a),
+        };
+        work.enlist(&run, a, &mut waiting, &mut c);
+    }
+    // a fixed order, so that the places of the rotation stay put
+    waiting.sort_by(|a, b| a.id.cmp(&b.id));
+    write(&run, phase, cycle, waiting, &mut c)?;
     Ok(answer(phase, &c))
 }
 
-fn push_waiting(
-    waiting: &mut Vec<Waiting>,
-    c: &mut Counts,
-    obj: &Value,
-    p: Plan,
-    fresh: Box<dyn Fn(&Value) -> Plan>,
-) {
+fn push_waiting(waiting: &mut Vec<Waiting>, c: &mut Counts, obj: &Value, p: Plan, fresh: Fresh) {
     if p.foreign {
         c.foreign += 1;
     }
@@ -728,13 +813,22 @@ pub fn sync_account_tasks(h: &dyn Host, _p: &Value) -> Result<Value, String> {
     if outdated(h) {
         return Ok(json!({ "phase": phase.name(), "tasksOutdated": true }));
     }
-    let run = Run { h, start };
+    let run = Run {
+        h,
+        start,
+        reads_end: start + ACCOUNT_READS_MS,
+    };
     let cycle = n.div_euclid(3);
     let mut c = Counts::default();
     let names: BTreeMap<String, String> = query_all(h, FLEET, json!({ "limit": 500 }))?
         .iter()
         .map(|f| (id_of(f), attr_str(f, FLEET, "name")))
         .collect();
+    let sessions: BTreeMap<String, Value> =
+        query_all(h, SESSION, json!({ "references": true, "limit": 500 }))?
+            .into_iter()
+            .map(|s| (id_of(&s), s))
+            .collect();
     let mut agents: Vec<Value> = query_all(h, AGENT, json!({ "references": true, "limit": 500 }))?
         .into_iter()
         .filter(own_account)
@@ -747,41 +841,37 @@ pub fn sync_account_tasks(h: &dyn Host, _p: &Value) -> Result<Value, String> {
     } else {
         (10 * cycle).rem_euclid(m as i64) as usize
     };
-    let mut read = Vec::new();
     for i in 0..m {
-        if run.spent() {
+        if run.read_up() {
             c.deferred += m - i;
             break;
         }
         let a = &agents[(first + i) % m];
-        let session = first_ref(a, "session").and_then(|s| h.get(&s).ok());
-        let mut facts = agent_facts(h, a, session.as_ref());
         let Some(account) = first_ref(a, "account") else {
             continue;
         };
-        facts.info = h.account_info(&account).ok();
-        read.push((a.clone(), session, facts));
-    }
-    read.sort_by_key(|(a, _, _)| id_of(a));
-    for (a, session, facts) in read {
-        let fleet = first_ref(&a, "fleet")
-            .and_then(|f| names.get(&f).cloned())
-            .unwrap_or_default();
+        // without the kernel's word on the account nothing is said about it: the task stays as
+        // it is until a run gets an answer
+        let Ok(info) = h.account_info(&account) else {
+            c.deferred += 1;
+            continue;
+        };
+        let session = first_ref(a, "session").and_then(|s| sessions.get(&s).cloned());
+        let mut facts = agent_facts(h, a, session.as_ref(), start);
+        facts.info = Some(info);
         let (pieces, from_session) = agent_pieces(&facts, start);
-        let wish = agent_wish(&fleet, &a, pieces.clone(), Vec::new());
-        let (want, ours) = agent_assignee(h, &a, session.as_ref(), from_session);
-        let p = plan(&a, wish.as_deref(), want.as_deref(), &ours);
-        push_waiting(
-            &mut waiting,
-            &mut c,
-            &a,
-            p,
-            Box::new(move |o: &Value| {
-                let wish = agent_wish(&fleet, o, pieces.clone(), Vec::new());
-                plan(o, wish.as_deref(), want.as_deref(), &ours)
-            }),
-        );
+        let work = AgentWork {
+            fleet: first_ref(a, "fleet")
+                .and_then(|f| names.get(&f).cloned())
+                .unwrap_or_default(),
+            session,
+            pieces,
+            from_session,
+            keep: false,
+        };
+        work.enlist(&run, a, &mut waiting, &mut c);
     }
+    waiting.sort_by(|a, b| a.id.cmp(&b.id));
     write(&run, phase, cycle, waiting, &mut c)?;
     Ok(answer(phase, &c))
 }

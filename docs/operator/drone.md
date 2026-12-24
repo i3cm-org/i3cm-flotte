@@ -163,7 +163,8 @@ after the claim, within the time the module still takes a late report; then it r
 (`removal failed`) until a fleet administrator removes the agent again. A wipe is repeated safely: the pane host removes an agent under the same lock as a
 redemption, so a token a redemption wrote just before is removed with the home, and a redemption
 made earlier is refused afterwards. The drone keeps such wipes only in memory: after a restart the
-job ages in the kernel (`unknown`).
+job ages in the kernel (`unknown`); ten minutes after the claim it counts as failed, becomes the
+same task, and removing the agent again writes a new wipe.
 
 On SIGTERM a running redemption is abandoned: the drone does not wait, the job stays claimed and
 ages in the kernel, and the pane host's enrolment tool still runs to its end (at most 30 s).

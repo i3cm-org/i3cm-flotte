@@ -161,10 +161,18 @@ session's id is called `job` and the number `seq`.
 - **Displaced.** A job another one overwrote has no outcome any more. A later claim or report
   with its number gets `flotte.job_taken` or `flotte.job_closed`, and nothing is written.
 - **`removeAgent` at an agent already being removed:** while the part carries a `wipe` that is
-  open within its time, `claimed`, `unknown` or `done`, the operation answers that job (`job`,
-  `seq`, `state`) and writes nothing, because the drone tries a wipe again for up to 9 minutes
-  and a new one over it would lose its report. Only over a `wipe` that failed, expired or stayed
-  open beyond its time is a new one written.
+  open within its time, `claimed`, `done`, or `unknown` up to 10 minutes after its claim, the
+  operation answers that job (`job`, `seq`, `state`) and writes nothing, because the drone tries
+  a wipe again for up to 9 minutes and a new one over it would lose its report. Over a `wipe` that
+  failed, expired, stayed open beyond its time or stayed `unknown` longer than that, a new one is
+  written.
+- **Nothing is overwritten unseen.** Every order that writes the part `flotte:Job`, those of the
+  schedule `tick` included, names the session's version as read (`expectVersions`). When another
+  job or a report came in between, the whole operation ends with the kernel's `409
+  version.changed`: call it again. Only `showPane` writes its snapshot job without the version: a
+  snapshot asked for twice does no harm.
+- **An input over a running stop:** whoever types through a pane profile gets `rights.denied`
+  there, not `flotte.job_pending`, because the stop ends the pane profiles of the run.
 - **The input of a `keys` job** is on the part only from `sendKeys` until the drone takes it:
   `claimJob` answers it and empties `jobPayload` in the same order, and so does every end of the
   job (`reportJob`, the schedule). `jobInputLength` and `jobInputAt` stay. The code that puts the
@@ -436,18 +444,23 @@ Each run, in this order:
    tasks module does not know `role` (it is too old); the run answers `{phase, tasksOutdated:
    true}` without an order. The probe does not tell a `tasks` that knows `role` from
    0.7.0-alpha.11.
-4. **Reading:** `syncTasks` reads fleets, sessions and agents with one query per type;
-   `syncAccountTasks` reads the active agents whose account the module made
-   (`accountOrigin` `module:flotte`), sorted by id, from the place `(10 · c) mod M` round, each
-   with its session and one `account-info`.
+4. **Reading:** both read fleets, sessions and agents with one query per type.
+   `syncAccountTasks` keeps the active agents whose account the module made (`accountOrigin`
+   `module:flotte`), sorted by id, and asks one `account-info` for each, from the place
+   `(10 · c) mod M` round; an agent the kernel gives no answer for keeps its task as it is.
+   Accounts are read one by one only where the answer depends on them: at a session that runs
+   unregistered, and at a task whose only possible change is its one assignee. Whom a new task
+   names is read when it is written.
 5. **Writing**, one order per object: the object is read again, the plan made from that read,
    `may` asked for the right the order needs (`create@tasks:Task`, `write@tasks:Task` or
    `delete@tasks:Task`; a "no" is counted `denied` and skipped), and the order names the version
    read in `expectVersions`. A run whose write meets a change in between ends with the kernel's
    `version.changed`; the kernel does not count that as a failure and runs the occurrence again.
-6. **Time:** the kernel gives a run ten seconds for all of it. The run checks its clock before
-   each read and each order and stops after six seconds; what is left is counted `deferred` and
-   waits for a later run.
+6. **Time:** the kernel gives a run ten seconds for all of it. The run stops after six seconds;
+   what is left is counted `deferred` and waits for a later run. Single reads that decide what to
+   write end earlier (`syncTasks`: half of what the queries left; `syncAccountTasks`: after five
+   seconds), and the first waiting object is written in any case. So slow reads delay tasks but
+   never keep them away.
 
 A run without a change writes nothing. The answer, in the schedule's trace only:
 `{phase, attached, updated, detached, foreign, blocked, denied, deferred, tasksOutdated}`.
@@ -456,9 +469,10 @@ A run without a change writes nothing. The answer, in the schedule's trace only:
 runs. `syncAccountTasks` builds its whole subject. `syncTasks` does not know the three pieces that
 come from `account-info` (`code retried`, `no token`, `token ends …`): it takes the pieces of the
 task's present subject (the text after the first `: `, split at `; `), keeps those three word for
-word and puts its own in front. A subject someone changed so that it has no `: ` has no pieces;
-such a piece is then missing until the hourly run reads the agent again. In minute 30 of an hour
-`syncTasks` leaves these agents to the hourly run.
+word in their place: after its own, before `profile ended`. Both runs give the pieces the same
+order. A subject someone changed so that it has no `: ` has no pieces;
+such a piece is then missing until the hourly run reads the agent again. Minute 30 of an hour is
+always an idle one for `syncTasks`, so the two never write at the same time.
 
 **In `overview`.** `task` per fleet and agent is the task part as the caller reads it. `health`,
 for callers with the fleet administrator's right: `schedules`, one `{op, id, state, failures}` per
