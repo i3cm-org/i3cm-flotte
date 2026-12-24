@@ -4966,53 +4966,53 @@ impl T {
         self.k.w.borrow().targets(id, "assignees")
     }
 
-    /// Moves the clock to the next minute of the phase (`n mod 3`) given, not minute 30 unless
-    /// asked, and runs `syncTasks` there.
-    fn sync_in(&self, phase: i64, minute_30: bool) -> Value {
-        loop {
-            let n = self.k.now().div_euclid(60_000);
-            if n.rem_euclid(3) == phase && (n.rem_euclid(60) == 30) == minute_30 {
-                break;
-            }
-            self.k.advance(60_000 - self.k.now().rem_euclid(60_000));
+    /// Moves the clock to the next full minute.
+    fn next_minute(&self) {
+        self.k.advance(60_000 - self.k.now().rem_euclid(60_000));
+    }
+
+    /// A run of `syncTasks` in the next minute. A run takes the time its reads took; the next one
+    /// is in another minute.
+    fn sync(&self) -> Value {
+        if self.k.now().rem_euclid(60_000) != 0 {
+            self.next_minute();
         }
         let r = ok(self.k.run_schedule("syncTasks"));
-        // a run takes the time its reads took; the next one is in another minute
-        self.k.advance(60_000 - self.k.now().rem_euclid(60_000));
+        self.next_minute();
         r
     }
 
-    /// A normal run of `syncTasks`.
-    fn sync(&self) -> Value {
-        self.sync_in(1, false)
+    /// The session is gone past the module, with its snapshots.
+    fn forget_session(&self, session: &str) {
+        let mut w = self.k.w.borrow_mut();
+        let mut gone = vec![session.to_string()];
+        gone.extend(
+            w.links
+                .iter()
+                .filter(|l| l.to == session && w.is(&l.from, "flotte:Screen"))
+                .map(|l| l.from.clone()),
+        );
+        w.links
+            .retain(|l| !gone.contains(&l.from) && !gone.contains(&l.to));
+        for id in gone {
+            w.objs.remove(&id);
+        }
     }
 
-    /// A run of `syncAccountTasks` in the next hour of the phase given, at minute 30.
-    fn sync_accounts_in(&self, phase: i64) -> Value {
-        loop {
-            let now = self.k.now();
-            let n = now.div_euclid(3_600_000);
-            if n.rem_euclid(3) == phase && now.rem_euclid(3_600_000) == 30 * 60_000 {
-                break;
-            }
-            let step = (30 * 60_000 - now.rem_euclid(3_600_000)).rem_euclid(3_600_000);
-            self.k.advance(if step == 0 { 3_600_000 } else { step });
-        }
+    /// A run of `syncAccountTasks` at the next minute 30.
+    fn sync_accounts(&self) -> Value {
+        let now = self.k.now();
+        let step = (30 * 60_000 - now.rem_euclid(3_600_000)).rem_euclid(3_600_000);
+        self.k.advance(step);
         let r = ok(self.k.run_schedule("syncAccountTasks"));
-        self.k.advance(60_000 - self.k.now().rem_euclid(60_000));
+        self.next_minute();
         r
     }
 
     /// Moves the clock to a minute `sync` runs in and dates the waiting removal `minutes` back from
     /// there; its new time.
     fn aged(&self, minutes: i64) -> String {
-        loop {
-            let n = self.k.now().div_euclid(60_000);
-            if n.rem_euclid(3) == 1 && n.rem_euclid(60) != 30 {
-                break;
-            }
-            self.k.advance(60_000 - self.k.now().rem_euclid(60_000));
-        }
+        self.next_minute();
         let at = crate::time::iso(self.k.now() - minutes * 60_000);
         let mut w = self.k.w.borrow_mut();
         let o = w.objs.get_mut(&self.session).unwrap();
@@ -5132,7 +5132,7 @@ fn a_session_at_a_prompt_gets_a_task_at_its_agent() {
     let ops = ops_of(&orders[0]);
     assert_eq!(ops.iter().filter(|o| o["op"] == "unlink").count(), 10);
     assert_eq!(ops.last().unwrap()["op"], json!("detach"));
-    assert!(orders[0]["expectVersions"].is_object());
+    assert!(orders[0]["transaction"].is_string(), "{}", orders[0]);
 }
 
 #[test]
@@ -5340,15 +5340,18 @@ fn foreign_and_blocked_tasks_are_left_alone() {
 }
 
 #[test]
-fn a_task_the_module_may_not_create_is_counted_denied() {
+fn a_task_the_tasks_module_refuses_costs_only_itself() {
     let t = T::new();
     t.set(&t.agent, json!({ "wakerStale": true }));
-    // the carrier loses its rights on tasks:Task at this object
     t.k.w.borrow_mut().poison.insert(t.agent.clone());
-    let r = t.k.run_schedule("syncTasks");
-    let _ = r;
-    let (_, failures) = t.k.generator("syncTasks");
-    assert!(failures <= 1);
+    let r = t.sync();
+    assert_eq!(
+        (&r["failed"], &r["attached"]),
+        (&json!(1), &json!(0)),
+        "{r}"
+    );
+    assert!(r["firstError"].is_string());
+    assert_eq!(t.k.generator("syncTasks").1, 0);
 }
 
 #[test]
@@ -5397,34 +5400,33 @@ fn a_task_in_work_or_done_by_hand() {
 }
 
 #[test]
-fn twenty_orders_a_run_the_rest_later() {
+fn as_many_tasks_a_run_as_there_is_time_for() {
     let t = T::new();
     let mut agents = Vec::new();
-    // a fleet with room for 25 more
-    let (f1, f2) = (
-        fleet_with_drone(&t, "big", 20),
-        fleet_with_drone(&t, "big2", 20),
-    );
-    for (i, f) in (0..25).map(|i| (i, if i < 13 { f1.clone() } else { f2.clone() })) {
-        let a = ok(t.k.call(
-            &t.admin,
-            "addAgent",
-            json!({ "fleet": f, "name": format!("a{i}"), "profile": "shell" }),
-            Via::Request,
-        ));
-        agents.push(s(&a, "agent"));
+    for f in 0..3 {
+        let fleet = fleet_with_drone(&t, &format!("big{f}"), 20);
+        for i in 0..20 {
+            let a = ok(t.k.call(
+                &t.admin,
+                "addAgent",
+                json!({ "fleet": fleet, "name": format!("a{i}"), "profile": "shell" }),
+                Via::Request,
+            ));
+            agents.push(s(&a, "agent"));
+        }
     }
     for a in &agents {
         t.set(a, json!({ "wakerStale": true }));
     }
+    // five calls of 20 ms each: 35 units begin in 3.5 s
+    t.k.w.borrow_mut().side_delay = 25;
     let r = t.sync();
-    // the fleets that never started are tasks as well once a day has passed; here not yet
-    assert_eq!(r["attached"], json!(20), "{r}");
-    assert_eq!(r["deferred"], json!(5), "{r}");
-    let r = t.sync_in(2, false);
-    assert_eq!(r["phase"], json!("single"));
-    assert_eq!(r["attached"], json!(1), "{r}");
-    t.sync();
+    let first = r["attached"].as_u64().unwrap();
+    assert!(first > 20 && first < 60, "{r}");
+    assert_eq!(r["deferred"].as_u64().unwrap(), 60 - first, "{r}");
+    assert!(r.get("phase").is_none());
+    let r = t.sync();
+    assert_eq!(r["attached"].as_u64().unwrap(), 60 - first, "{r}");
     assert!(agents.iter().all(|a| t.task(a).is_some()));
 }
 
@@ -5746,7 +5748,7 @@ fn subjects_name_every_piece_and_split_back() {
 }
 
 #[test]
-fn a_slow_run_stops_after_six_seconds_and_keeps_what_it_wrote() {
+fn a_slow_run_stops_in_time_and_keeps_what_it_wrote() {
     let t = T::new();
     let slow = fleet_with_drone(&t, "slow", 20);
     let mut agents = Vec::new();
@@ -5783,12 +5785,18 @@ fn a_slow_run_stops_after_six_seconds_and_keeps_what_it_wrote() {
     }
     assert!(agents.iter().all(|a| t.task(a).is_some()));
     assert!(agents.iter().all(|a| t.assignees(a) == [t.admin.clone()]));
-    // reads so slow that the queries alone take most of the time: still one task a run
+    // reads so slow that the lists alone take most of the time: still one task a run
+    let t = T::new();
+    t.set(&t.agent, json!({ "wakerStale": true }));
+    t.k.w.borrow_mut().read_delay = 1_000;
+    let r = t.sync();
+    assert_eq!(r["attached"], json!(1), "{r}");
+    // slower still: nothing can begin, and the run says so
     let t = T::new();
     t.set(&t.agent, json!({ "wakerStale": true }));
     t.k.w.borrow_mut().read_delay = 1_300;
-    let r = t.sync();
-    assert_eq!(r["attached"], json!(1), "{r}");
+    assert_eq!(eid(t.k.run_schedule("syncTasks")), "flotte.schedule_slow");
+    assert_eq!(t.k.generator("syncTasks").1, 1);
 }
 
 #[test]
@@ -5799,8 +5807,7 @@ fn a_tasks_module_without_role_stops_the_runs_and_is_reported() {
     let from = t.order_count();
     let r = t.sync();
     assert_eq!(r["tasksOutdated"], json!(true), "{r}");
-    let r = t.sync_in(2, false);
-    assert_eq!(r["tasksOutdated"], json!(true), "{r}");
+    assert_eq!(t.sync(), json!({ "tasksOutdated": true }));
     assert!(t.orders_since(from).is_empty());
     assert_eq!(t.k.generator("syncTasks").1, 0);
     let ov = ok(t.k.call(&t.admin, "overview", json!({}), Via::Request));
@@ -5882,47 +5889,27 @@ fn the_overview_tells_fleet_administrators_the_state_of_the_schedules() {
 }
 
 #[test]
-fn phases_idle_normal_single() {
-    let t = T::new();
-    t.set(&t.agent, json!({ "wakerStale": true }));
-    let from = t.order_count();
-    let r = t.sync_in(0, false);
-    assert_eq!(r, json!({ "phase": "idle" }));
-    assert!(t.orders_since(from).is_empty());
-    let r = t.sync_in(2, false);
-    assert_eq!(r["phase"], json!("single"));
-    assert_eq!(r["attached"], json!(1));
-}
-
-#[test]
-fn a_poisoned_object_never_makes_the_schedule_rest() {
-    // the waiting objects, and the minutes of an hour the case begins in
-    let cases: [(usize, &[i64]); 5] = [
-        (2, &[0, 1, 2, 7, 20, 29, 30, 31, 45, 59]),
-        (5, &[0, 1, 2, 7, 20, 29, 30, 31, 45, 59]),
-        (10, &[0, 1, 2]),
-        (21, &[0]),
-        (50, &[1]),
-    ];
-    for (k, begin) in cases
-        .iter()
-        .flat_map(|(k, begins)| begins.iter().map(|b| (*k, *b)))
-    {
+fn a_poisoned_object_holds_up_no_other_and_never_makes_the_schedule_rest() {
+    for k in [1usize, 2, 21] {
         for poison_at in [0, k / 2, k - 1] {
             let t = T::new();
-            let fleets: Vec<String> = (0..k.div_ceil(20))
-                .map(|i| fleet_with_drone(&t, &format!("p{i}"), 20))
-                .collect();
-            while t.k.now().div_euclid(60_000).rem_euclid(60) != begin {
-                t.k.advance(60_000);
-            }
             let mut agents = Vec::new();
-            // the agent `builder` has no occasion; k new ones have
             for i in 0..k {
+                if i % 20 == 0 {
+                    fleet_with_drone(&t, &format!("p{i}"), 20);
+                }
+                let fleets = ok(t.k.call(&t.admin, "overview", json!({}), Via::Request));
+                let fleet = fleets["fleets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|f| f["name"] == format!("p{}", i / 20 * 20))
+                    .unwrap()["id"]
+                    .clone();
                 let a = ok(t.k.call(
                     &t.admin,
                     "addAgent",
-                    json!({ "fleet": fleets[i / 20], "name": format!("p{i}"), "profile": "shell" }),
+                    json!({ "fleet": fleet, "name": format!("p{i}"), "profile": "shell" }),
                     Via::Request,
                 ));
                 agents.push(s(&a, "agent"));
@@ -5930,74 +5917,74 @@ fn a_poisoned_object_never_makes_the_schedule_rest() {
             for a in &agents {
                 t.set(a, json!({ "wakerStale": true }));
             }
-            let mut sorted = agents.clone();
-            sorted.sort();
-            let poison = sorted[poison_at].clone();
+            agents.sort();
+            let poison = agents.remove(poison_at);
             t.k.w.borrow_mut().poison.insert(poison.clone());
-            let minutes = 6 * (k as i64 - 1) + 3;
-            let end = t.k.now() + minutes * 60_000;
-            let mut worst = 0;
-            while t.k.now() < end {
-                let _ = t.k.run_schedule("syncTasks");
-                let (state, f) = t.k.generator("syncTasks");
-                assert_ne!(state, "resting", "k {k}, poison at {poison_at}");
-                worst = worst.max(f);
-                t.k.advance(60_000);
+            for n in 0..15 {
+                let r = t.sync();
+                let first = if n == 0 { k - 1 } else { 0 };
+                assert_eq!(r["attached"], json!(first), "k {k}, {poison_at}: {r}");
+                assert_eq!(r["failed"], json!(1));
+                assert_eq!(t.k.generator("syncTasks"), ("active".to_string(), 0));
             }
-            assert!(worst <= 2, "k {k}: {worst} failures in a row");
-            for a in agents.iter().filter(|a| **a != poison) {
-                assert!(t.task(a).is_some(), "k {k}, poison at {poison_at}: {a}");
-            }
+            assert!(agents.iter().all(|a| t.task(a).is_some()));
+            t.k.w.borrow_mut().poison.clear();
+            assert_eq!(t.sync()["attached"], json!(1));
         }
     }
-    // red counter-check: a single waiting object that is poison, an hour long
-    let t = T::new();
-    t.set(&t.agent, json!({ "wakerStale": true }));
-    t.k.w.borrow_mut().poison.insert(t.agent.clone());
-    for _ in 0..60 {
-        let _ = t.k.run_schedule("syncTasks");
-        assert_ne!(t.k.generator("syncTasks").0, "resting");
-        t.k.advance(60_000);
-    }
 }
 
-/// An object that changes between the run's reading and its order: the kernel refuses the order,
-/// that is no failure of the schedule, and the next run attaches exactly one task.
+/// An object that changes between the run's reading and its lock: planned again as it is then.
 #[test]
-fn a_change_under_a_run_is_no_failure() {
+fn a_change_under_a_run_is_planned_again() {
     let t = T::new();
     t.set(&t.agent, json!({ "wakerStale": true }));
-    while t.k.now().div_euclid(60_000).rem_euclid(3) != 1 {
-        t.k.advance(60_000);
-    }
-    t.k.w.borrow_mut().race = Some(t.agent.clone());
-    assert_eq!(eid(t.k.run_schedule("syncTasks")), "version.changed");
-    assert_eq!(t.k.generator("syncTasks").1, 0);
-    assert!(t.task(&t.agent).is_none());
-    let r = t.sync();
-    assert_eq!(r["attached"], json!(1), "{r}");
+    t.sync();
+    t.set(&t.agent, json!({ "sponsorChanged": true }));
+    // someone finishes the task by hand meanwhile: open again, in the same order
+    t.k.w.borrow_mut().meanwhile = Some((
+        t.agent.clone(),
+        "tasks:Task",
+        json!({ "status": "done", "subject": "by hand" }),
+    ));
+    let from = t.order_count();
+    assert_eq!(t.sync()["updated"], json!(1));
+    assert_eq!(t.orders_since(from).len(), 1);
+    let task = t.task(&t.agent).unwrap();
+    assert_eq!(task["status"], json!("open"));
+    assert!(
+        t.subject(&t.agent)
+            .ends_with("waker stale; sponsor changed")
+    );
 }
 
-/// A passing conflict is no failure of the schedule either: after `order.retry` the kernel runs it
-/// once more at once, and an object that another transaction holds waits for a later run.
+/// Whoever holds an object makes the run neither fail nor run again at once.
 #[test]
 fn a_passing_conflict_is_no_failure() {
     let t = T::new();
     t.set(&t.agent, json!({ "wakerStale": true }));
-    while t.k.now().div_euclid(60_000).rem_euclid(3) != 1 {
-        t.k.advance(60_000);
-    }
-    t.k.w.borrow_mut().retry_next = 2;
-    assert_eq!(eid(t.k.run_schedule("syncTasks")), "order.retry");
-    assert!(t.task(&t.agent).is_none());
-    ok(t.k.hold(std::slice::from_ref(&t.agent), 30));
-    for _ in 0..4 {
-        assert_eq!(eid(t.k.run_schedule("syncTasks")), "lock.held");
-    }
-    assert_eq!(t.k.generator("syncTasks"), ("active".to_string(), 0));
-    t.k.advance(30_000);
-    t.k.w.borrow_mut().retry_next = 1;
-    assert_eq!(ok(t.k.run_schedule("syncTasks"))["attached"], json!(1));
+    ok(t.k.hold(std::slice::from_ref(&t.agent), 600));
+    let runs = |t: &T| {
+        let r = t.sync();
+        assert_eq!(
+            (&r["deferred"], &r["failed"]),
+            (&json!(1), &json!(0)),
+            "{r}"
+        );
+        assert!(t.task(&t.agent).is_none());
+        assert_eq!(t.k.generator("syncTasks"), ("active".to_string(), 0));
+    };
+    (0..4).for_each(|_| runs(&t));
+    t.k.advance(600_000);
+    // a row another order writes: `order.retry` after five seconds, and no second run
+    t.k.w.borrow_mut().busy_rows.insert(t.agent.clone());
+    t.next_minute();
+    let from = t.k.now();
+    ok(t.k.run_schedule("syncTasks"));
+    assert_eq!(t.k.now() - from, 5_000);
+    (0..4).for_each(|_| runs(&t));
+    t.k.w.borrow_mut().busy_rows.clear();
+    assert_eq!(t.sync()["attached"], json!(1));
 }
 
 /// The one assignee the module named follows the occasion; whom a person named stays.
@@ -6124,14 +6111,14 @@ fn a_profile_that_ended_and_the_order_both_runs_keep() {
         }
     }
     t.set(&agent, json!({ "accountAssignment": null }));
-    t.sync_accounts_in(1);
+    t.sync_accounts();
     let subject = t.subject(&agent);
     let pieces = crate::tasks::pieces(&subject).unwrap();
     assert!(pieces[0].starts_with("token ends "), "{subject}");
     assert_eq!(pieces[1..], ["profile ended"]);
     let from = t.order_count();
     t.sync();
-    t.sync_accounts_in(1);
+    t.sync_accounts();
     t.sync();
     assert_eq!(t.subject(&agent), subject);
     assert!(t.orders_since(from).is_empty(), "no run rewrites the other");
@@ -6229,46 +6216,48 @@ fn the_hourly_run_reaches_every_agent_however_slow() {
     let t = T::new();
     let agents = agents_without_token(&t, 40);
     t.k.w.borrow_mut().info_delay = 500;
-    for run in 1..=4 {
-        let r = t.sync_accounts_in(1);
-        assert_eq!(r["attached"], json!(10), "run {run}: {r}");
-        assert_eq!(r["deferred"], json!(30), "run {run}: {r}");
+    let mut runs = 0;
+    while agents.iter().any(|a| t.task(a).is_none()) {
+        let r = t.sync_accounts();
+        let deferred = r["deferred"].as_u64().unwrap();
+        assert!((36..40).contains(&deferred), "four in two seconds: {r}");
+        runs += 1;
+        assert!(runs <= 40, "each agent comes first at some time");
     }
     assert!(agents.iter().all(|a| t.subject(a).ends_with(": no token")));
     assert_eq!(t.k.generator("syncAccountTasks").1, 0);
-    // an account the kernel says nothing about: its task stays as it is
+    // an account the kernel says nothing about: its task stays as it is, and the run says so
     let a = &agents[0];
     let acc = t.k.w.borrow().targets(a, "account")[0].clone();
     t.k.w.borrow_mut().info_delay = 0;
     let origin = t.k.w.borrow().attr(&acc, "origin");
     t.set(&acc, json!({ "origin": "module:elsewhere" }));
     let v = t.version(a);
-    t.sync_accounts_in(1);
+    assert_eq!(t.sync_accounts()["failed"], json!(1));
     assert_eq!(t.version(a), v);
     t.set(&acc, json!({ "origin": origin }));
-    // the single phase writes one order at most, the idle one asks nothing
     for a in &agents {
         t.set(a, json!({ "wakerStale": true }));
     }
-    let r = t.sync_accounts_in(2);
-    assert_eq!((&r["phase"], &r["updated"]), (&json!("single"), &json!(1)));
-    assert_eq!(t.sync_accounts_in(0), json!({ "phase": "idle" }));
+    let r = t.sync_accounts();
+    assert_eq!(
+        (&r["updated"], &r["failed"]),
+        (&json!(40), &json!(0)),
+        "{r}"
+    );
 }
 
 #[test]
 fn a_poisoned_agent_never_makes_the_hourly_run_rest() {
-    for k in [4usize, 10] {
-        let t = T::new();
-        let agents = agents_without_token(&t, k);
-        let poison = agents[k / 2].clone();
-        t.k.w.borrow_mut().poison.insert(poison.clone());
-        for _ in 0..6 * (k as i64 - 1) + 3 {
-            let _ = t.k.run_schedule("syncAccountTasks");
-            assert_ne!(t.k.generator("syncAccountTasks").0, "resting", "k {k}");
-            t.k.advance(3_600_000);
-        }
+    let t = T::new();
+    let agents = agents_without_token(&t, 10);
+    let poison = agents[5].clone();
+    t.k.w.borrow_mut().poison.insert(poison.clone());
+    for _ in 0..12 {
+        assert_eq!(t.sync_accounts()["failed"], json!(1));
+        assert_eq!(t.k.generator("syncAccountTasks").1, 0);
         for a in agents.iter().filter(|a| **a != poison) {
-            assert!(t.task(a).is_some(), "k {k}: {a}");
+            assert!(t.task(a).is_some(), "{a}");
         }
     }
 }
@@ -6285,8 +6274,8 @@ fn the_hourly_run_reads_the_accounts_the_module_made() {
             tok.expires = now + 13 * crate::time::DAY_MS;
         }
     }
-    let r = t.sync_accounts_in(1);
-    assert_eq!(r["phase"], json!("normal"), "{r}");
+    let r = t.sync_accounts();
+    assert_eq!(r["attached"], json!(1), "{r}");
     assert!(
         t.subject(&agent).contains("token ends "),
         "{}",
@@ -6318,11 +6307,8 @@ fn the_hourly_run_reads_the_accounts_the_module_made() {
             tok.expires = now + 15 * crate::time::DAY_MS;
         }
     }
-    t.sync_accounts_in(1);
+    t.sync_accounts();
     assert!(t.task(&agent).is_none(), "{}", t.subject(&agent));
-    // an agent of another module's account: never account-info, but syncTasks makes its tasks
-    let r = t.sync_accounts_in(0);
-    assert_eq!(r, json!({ "phase": "idle" }));
 }
 
 #[test]
@@ -8598,11 +8584,7 @@ fn a_removal_that_is_missing_for_good_is_told() {
     // no session to put it at: said at once, and for good
     let t = T::new();
     t.set(&t.agent, json!({ "state": "removing" }));
-    {
-        let mut w = t.k.w.borrow_mut();
-        w.links.retain(|l| l.from != t.session);
-        w.objs.remove(&t.session);
-    }
+    t.forget_session(&t.session);
     for _ in 0..2 {
         t.sync();
         assert_eq!(t.subject(&t.agent), missing);

@@ -2,7 +2,7 @@
 //! The module's tasks: a part `tasks:Task` with the role `flotte:fleetOperator` at an agent or a
 //! fleet, while something there needs a person. Only the module's carrier writes them, only in two
 //! schedules of its own (`syncTasks` minutely, `syncAccountTasks` hourly): when the tasks module
-//! refuses such a write, just that run is lost. Nobody ticks such a task off; it
+//! refuses such a write, just that one is lost. Nobody ticks such a task off; it
 //! goes when what asked for it is gone.
 //!
 //! A task's subject has a fixed form: a head (`Fleet <fleet>, agent <agent>: ` or
@@ -11,13 +11,9 @@
 //! kernel tells about those accounts); the minutely one keeps those pieces word for word in their
 //! place.
 //!
-//! Each run first checks that the module's carrier runs it (any other caller gets `{}`), then its
-//! phase by the kernel's clock: every third run is idle and does nothing, so that a schedule never
-//! fails three times in a row and never comes to rest; the others write up to 20 orders, or
-//! exactly one, from a place that moves with each run, so that one object the tasks module always
-//! refuses holds up nobody else for long. A run stops after six seconds and leaves the rest to
-//! the next; it ends reading before that, and writes at least one object, so that slow reads delay
-//! tasks but never keep them away.
+//! Each run first checks that the module's carrier runs it (any other caller gets `{}`), then
+//! plans every fleet and agent and writes what waits, each object in a transaction of its own
+//! ([`crate::units`]): one the tasks module refuses holds up nobody else.
 
 use std::collections::BTreeMap;
 
@@ -26,9 +22,10 @@ use serde_json::{Map, Value, json};
 use crate::job::{self, Part};
 use crate::ops::deactivated;
 use crate::rules::JobState;
+use crate::units::{Objects, Run, Step, Unit, Work, first_look, look};
 use crate::{
     AGENT, FLEET, Host, ORIGIN, SESSION, TASK, TASK_ROLE, attr, attr_str, attr_time, first_ref,
-    has_type, id_of, query_all, refs, time, version_of,
+    has_type, id_of, query_all, refs, time,
 };
 
 /// The attributes of `tasks:Task` the module names empty when it attaches a task (all but
@@ -60,12 +57,6 @@ pub const ENDS: [&str; 10] = [
     "escalateTo",
 ];
 
-/// A run stops writing and reading after this long and leaves the rest to the next.
-pub const RUN_BUDGET_MS: i64 = 6_000;
-/// The hourly run reads accounts at most this long: the rest of its time is for writing.
-pub const ACCOUNT_READS_MS: i64 = 5_000;
-/// Orders a normal run writes at most.
-pub const MAX_ORDERS: usize = 20;
 /// Characters of a subject at most.
 pub const SUBJECT_MAX: usize = 200;
 /// A prompt or an ended program counts after this long.
@@ -397,45 +388,6 @@ fn schedule_text(h: &dyn Host, op: &str, key: &str) -> Option<String> {
         .and_then(|g| g.get(key).and_then(Value::as_str).map(String::from))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Phase {
-    Idle,
-    Normal,
-    Single,
-}
-
-impl Phase {
-    pub fn of(n: i64) -> Phase {
-        match n.rem_euclid(3) {
-            0 => Phase::Idle,
-            1 => Phase::Normal,
-            _ => Phase::Single,
-        }
-    }
-    fn name(self) -> &'static str {
-        match self {
-            Phase::Idle => "idle",
-            Phase::Normal => "normal",
-            Phase::Single => "single",
-        }
-    }
-}
-
-/// The places a run writes, of `k` waiting objects: up to [`MAX_ORDERS`] from `c mod k` round,
-/// or the one at `c mod k`.
-pub fn chosen(phase: Phase, c: i64, k: usize) -> Vec<usize> {
-    if k == 0 {
-        return Vec::new();
-    }
-    let start = c.rem_euclid(k as i64) as usize;
-    let n = match phase {
-        Phase::Idle => 0,
-        Phase::Normal => MAX_ORDERS.min(k),
-        Phase::Single => 1,
-    };
-    (0..n).map(|i| (start + i) % k).collect()
-}
-
 /// The counts of a run, as its answer gives them.
 #[derive(Debug, Default)]
 struct Counts {
@@ -445,121 +397,87 @@ struct Counts {
     foreign: usize,
     blocked: usize,
     denied: usize,
-    deferred: usize,
 }
 
-struct Run<'a> {
-    h: &'a dyn Host,
-    start: i64,
-    /// when the reads that decide what to write end; what is left is for writing
-    reads_end: i64,
-}
-
-impl Run<'_> {
-    /// Whether the run's time is up (checked before each read and each order).
-    fn spent(&self) -> bool {
-        self.h
-            .now_ms()
-            .map(|t| t - self.start >= RUN_BUDGET_MS)
-            .unwrap_or(true)
-    }
-    /// Whether the time for reading is up.
-    fn read_up(&self) -> bool {
-        self.h.now_ms().map(|t| t >= self.reads_end).unwrap_or(true)
-    }
-}
-
-type Fresh = Box<dyn Fn(&dyn Host, &Value) -> Plan>;
+type Fresh = Box<dyn Fn(&dyn Host, &Value) -> Result<Plan, String>>;
 
 /// An object that waits for a write.
 struct Waiting {
     id: String,
+    fleet: String,
     /// recomputes the plan from the object read afresh, with whom it names
     fresh: Fresh,
 }
 
-fn answer(phase: Phase, c: &Counts) -> Value {
-    json!({
-        "phase": phase.name(), "attached": c.attached, "updated": c.updated,
-        "detached": c.detached, "foreign": c.foreign, "blocked": c.blocked,
-        "denied": c.denied, "deferred": c.deferred, "tasksOutdated": false,
-    })
+impl Unit for Waiting {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn fleet(&self) -> &str {
+        &self.fleet
+    }
 }
 
-/// Writes the chosen waiting objects, each in an order of its own with the version it read; the
-/// others wait for a later run (`deferred`). The first is written however long the reads took.
-fn write(
-    run: &Run,
-    phase: Phase,
-    cycle: i64,
-    waiting: Vec<Waiting>,
-    c: &mut Counts,
-) -> Result<(), String> {
-    let places = chosen(phase, cycle, waiting.len());
-    c.deferred += waiting.len() - places.len();
-    let mut written = 0;
-    for (done, i) in places.iter().enumerate() {
-        if done > 0 && run.spent() {
-            c.deferred += places.len() - done;
-            break;
+/// What became of one waiting object: nothing, `denied`, or what the order did.
+struct Outcome {
+    what: &'static str,
+    foreign: bool,
+    blocked: bool,
+}
+
+impl Work for Counts {
+    type Unit = Waiting;
+    type Done = Outcome;
+
+    fn objects(&self, w: &Waiting) -> Vec<String> {
+        vec![w.id.clone()]
+    }
+
+    fn plan(
+        &self,
+        h: &dyn Host,
+        w: &Waiting,
+        now: &Objects,
+    ) -> Result<Option<Step<Outcome>>, String> {
+        let mut p = match now.get(&w.id) {
+            Some(o) => (w.fresh)(h, o)?,
+            None => Plan::default(),
+        };
+        if !p.ops.is_empty() && !h.may(&w.id, p.art)? {
+            p.ops.clear();
+            p.what = "denied";
         }
-        match write_one(run, &waiting[*i], written > 0)? {
-            Wrote::Nothing => {}
-            Wrote::Foreign => c.foreign += 1,
-            Wrote::Blocked => c.blocked += 1,
-            Wrote::Denied => c.denied += 1,
-            Wrote::TimeUp => {
-                c.deferred += places.len() - done;
-                break;
-            }
-            Wrote::Order(what) => {
-                written += 1;
-                match what {
-                    "attached" => c.attached += 1,
-                    "updated" => c.updated += 1,
-                    _ => c.detached += 1,
-                }
-            }
+        Ok(Some(Step {
+            ops: p.ops,
+            done: Outcome {
+                what: p.what,
+                foreign: p.foreign,
+                blocked: p.blocked,
+            },
+        }))
+    }
+
+    fn done(&mut self, _: &Waiting, o: Outcome, _: bool) {
+        self.foreign += usize::from(o.foreign);
+        self.blocked += usize::from(o.blocked);
+        match o.what {
+            "attached" => self.attached += 1,
+            "updated" => self.updated += 1,
+            "detached" => self.detached += 1,
+            "denied" => self.denied += 1,
+            _ => {}
         }
     }
-    Ok(())
 }
 
-/// What became of one waiting object.
-enum Wrote {
-    Nothing,
-    Foreign,
-    Blocked,
-    Denied,
-    /// the time was up before its order
-    TimeUp,
-    /// an order: `attached`, `updated` or `detached`
-    Order(&'static str),
-}
-
-/// Writes one waiting object: reads it afresh, plans, asks for the right and orders with the
-/// version it read. `timed`: only while the run has time left.
-fn write_one(run: &Run, w: &Waiting, timed: bool) -> Result<Wrote, String> {
-    let Ok(obj) = run.h.get(&w.id) else {
-        return Ok(Wrote::Nothing);
-    };
-    let p = (w.fresh)(run.h, &obj);
-    if p.ops.is_empty() {
-        return Ok(match (p.foreign, p.blocked) {
-            (true, _) => Wrote::Foreign,
-            (_, true) => Wrote::Blocked,
-            _ => Wrote::Nothing,
-        });
-    }
-    if !run.h.may(&w.id, p.art)? {
-        return Ok(Wrote::Denied);
-    }
-    if timed && run.spent() {
-        return Ok(Wrote::TimeUp);
-    }
-    run.h
-        .order(&json!({ "ops": p.ops, "expectVersions": { w.id.as_str(): version_of(&obj) } }))?;
-    Ok(Wrote::Order(p.what))
+/// Writes what waits, and the answer of the run.
+fn write(mut run: Run, waiting: Vec<Waiting>, mut c: Counts) -> Result<Value, String> {
+    run.write(&mut c, waiting, &Default::default())?;
+    run.verdict(&Default::default())?;
+    Ok(run.answer(json!({
+        "attached": c.attached, "updated": c.updated, "detached": c.detached,
+        "foreign": c.foreign, "blocked": c.blocked, "denied": c.denied, "tasksOutdated": false,
+    })))
 }
 
 /// Whom an agent's task names: while an occasion of its session holds, whoever started the
@@ -572,33 +490,27 @@ fn agent_assignee(
     agent: &Value,
     session: Option<&Value>,
     from_session: bool,
-) -> (Option<String>, Vec<String>) {
+) -> Result<(Option<String>, Vec<String>), String> {
     // an account the carrier reads, with what it reads
-    let read = |id: String| h.get(&id).ok().map(|o| (id, o));
+    let read = |id: Option<String>| -> Result<Option<(String, Value)>, String> {
+        match id.filter(|x| !x.is_empty()) {
+            Some(id) => Ok(look(h, &id)?.map(|o| (id, o))),
+            None => Ok(None),
+        }
+    };
     let active = |x: &Option<(String, Value)>| {
         x.as_ref()
             .filter(|(_, o)| !deactivated(o))
             .map(|(id, _)| id.clone())
     };
-    let started = session
-        .map(|s| attr_str(s, SESSION, "starter"))
-        .filter(|x| !x.is_empty())
-        .and_then(read);
+    let started = read(session.map(|s| attr_str(s, SESSION, "starter")))?;
     let starter = started
         .clone()
         .filter(|(_, o)| has_type(o, "base:PersonAccount"));
-    let account = first_ref(agent, "account").or_else(|| {
-        session
-            .map(|s| attr_str(s, SESSION, "accountId"))
-            .filter(|x| !x.is_empty())
-    });
-    let sponsor = account
-        .and_then(|a| h.get(&a).ok())
-        .and_then(|a| first_ref(&a, "sponsor"))
-        .and_then(read);
-    let linker = Some(attr_str(agent, AGENT, "linkedBy"))
-        .filter(|x| !x.is_empty())
-        .and_then(read);
+    let account =
+        first_ref(agent, "account").or_else(|| session.map(|s| attr_str(s, SESSION, "accountId")));
+    let sponsor = read(read(account)?.and_then(|(_, a)| first_ref(&a, "sponsor")))?;
+    let linker = read(Some(attr_str(agent, AGENT, "linkedBy")))?;
     let godparent = active(&sponsor).or_else(|| active(&linker));
     let want = if from_session {
         active(&starter).or(godparent)
@@ -611,7 +523,7 @@ fn agent_assignee(
         .flatten()
         .map(|(a, _)| a)
         .collect();
-    (want, ours)
+    Ok((want, ours))
 }
 
 /// Whether a session has run long enough without the registration of its agent's account: only
@@ -625,7 +537,12 @@ fn unregistered(s: &Value, now: i64) -> bool {
 }
 
 /// What an agent's facts are, from the agent and its session as the carrier reads them.
-fn agent_facts(h: &dyn Host, agent: &Value, session: Option<&Value>, now: i64) -> AgentFacts {
+fn agent_facts(
+    h: &dyn Host,
+    agent: &Value,
+    session: Option<&Value>,
+    now: i64,
+) -> Result<AgentFacts, String> {
     let mut f = AgentFacts {
         removing: attr_str(agent, AGENT, "state") == "removing",
         account_active: attr(agent, AGENT, "accountActive").and_then(Value::as_bool),
@@ -658,10 +575,10 @@ fn agent_facts(h: &dyn Host, agent: &Value, session: Option<&Value>, now: i64) -
         f.job = job::read(s, Part::Run).map(|j| (j.kind, j.state, j.times.closed));
         f.wipe = job::wipe(s);
         f.account_id = attr_str(s, SESSION, "accountId");
-        f.account_readable = unregistered(s, now) && h.get(&f.account_id).is_ok();
+        f.account_readable = unregistered(s, now) && look(h, &f.account_id)?.is_some();
         f.registered = first_ref(s, "account");
     }
-    f
+    Ok(f)
 }
 
 /// Whether an agent's account was made by this module (and the agent is active).
@@ -720,133 +637,122 @@ impl AgentWork {
     }
 
     /// The plan with whom the task names, from single reads of accounts.
-    fn full(&self, h: &dyn Host, agent: &Value) -> Plan {
+    fn full(&self, h: &dyn Host, agent: &Value) -> Result<Plan, String> {
         let wish = self.wish(agent);
         if wish.is_none() || own_task(agent).is_some_and(|t| t != (true, false)) {
-            return plan(agent, wish.as_deref(), None, &[]);
+            return Ok(plan(agent, wish.as_deref(), None, &[]));
         }
-        let (want, ours) = agent_assignee(h, agent, self.session.as_ref(), self.from_session);
-        plan(agent, wish.as_deref(), want.as_deref(), &ours)
+        let (want, ours) = agent_assignee(h, agent, self.session.as_ref(), self.from_session)?;
+        Ok(plan(agent, wish.as_deref(), want.as_deref(), &ours))
     }
 
     /// Whether the agent waits for a write, with as few reads as possible: accounts are read only
     /// when nothing but the one assignee of the module's task could change. `None`: that has to
     /// wait, the time for reading is up.
-    fn quick(&self, run: &Run, agent: &Value) -> Option<Plan> {
+    fn quick(&self, run: &mut Run, agent: &Value) -> Result<Option<Plan>, String> {
         let wish = self.wish(agent);
         let p = plan(agent, wish.as_deref(), None, &[]);
         let settled = !p.ops.is_empty() || p.foreign || p.blocked;
         if settled || wish.is_none() || refs(agent, "assignees").len() != 1 {
-            return Some(p);
+            return Ok(Some(p));
         }
-        (!run.read_up()).then(|| self.full(run.h, agent))
+        if !run.may_look() {
+            return Ok(None);
+        }
+        self.full(run.h, agent).map(Some)
     }
 
     /// Puts the agent among those that wait for a write, if it does.
-    fn enlist(self, run: &Run, agent: &Value, waiting: &mut Vec<Waiting>, c: &mut Counts) {
+    fn enlist(self, run: &mut Run, agent: &Value, waiting: &mut Vec<Waiting>, c: &mut Counts) {
+        let (id, fleet) = (id_of(agent), first_ref(agent, "fleet").unwrap_or_default());
         match self.quick(run, agent) {
-            Some(p) => push_waiting(
-                waiting,
-                c,
-                agent,
-                p,
+            Ok(Some(p)) => {
                 // read afresh: the hourly pieces as they stand now
-                Box::new(move |h: &dyn Host, o: &Value| self.full(h, o)),
-            ),
-            None => c.deferred += 1,
+                let fresh = Box::new(move |h: &dyn Host, o: &Value| self.full(h, o));
+                push_waiting(run, waiting, c, Waiting { id, fleet, fresh }, &p);
+            }
+            Ok(None) => run.later(&id),
+            Err(e) => run.error(&id, &fleet, &e),
         }
     }
 }
 
 /// Minutely, as the module's carrier: the tasks of every fleet and agent from the module's own
 /// attributes.
-pub fn sync_tasks(h: &dyn Host, _p: &Value) -> Result<Value, String> {
+pub fn sync_tasks(h: &dyn Host, p: &Value) -> Result<Value, String> {
     if !carrier_runs(h, "syncTasks") {
         return Ok(json!({}));
     }
-    let start = h.now_ms()?;
-    let n = start.div_euclid(60_000);
-    let phase = Phase::of(n);
-    if phase == Phase::Idle {
-        return Ok(json!({ "phase": "idle" }));
-    }
     if outdated(h) {
-        return Ok(json!({ "phase": phase.name(), "tasksOutdated": true }));
+        return Ok(json!({ "tasksOutdated": true }));
     }
-    let mut run = Run {
-        h,
-        start,
-        reads_end: start + RUN_BUDGET_MS,
-    };
-    let cycle = n.div_euclid(3);
+    let mut run = Run::new(h, "syncTasks", 60_000, p)?;
+    let (fleets, sessions, mut agents) = lists(h)?;
+    let names = names(&fleets);
     let mut c = Counts::default();
-    let mut names = BTreeMap::new();
     let mut waiting: Vec<Waiting> = Vec::new();
-    let fleets = query_all(h, FLEET, json!({ "references": true, "limit": 500 }))?;
     for f in &fleets {
-        names.insert(id_of(f), attr_str(f, FLEET, "name"));
+        plan_fleet(&mut run, f, &mut waiting, &mut c);
     }
-    if run.spent() {
-        return Ok(
-            json!({ "phase": phase.name(), "deferred": fleets.len(), "tasksOutdated": false }),
-        );
-    }
-    let sessions: BTreeMap<String, Value> =
-        query_all(h, SESSION, json!({ "references": true, "limit": 500 }))?
-            .into_iter()
-            .map(|s| (id_of(&s), s))
-            .collect();
-    if run.spent() {
-        return Ok(
-            json!({ "phase": phase.name(), "deferred": fleets.len(), "tasksOutdated": false }),
-        );
-    }
-    let mut agents = query_all(h, AGENT, json!({ "references": true, "limit": 500 }))?;
-    agents.sort_by_key(id_of);
-    for f in fleets {
-        plan_fleet(&f, start, &mut waiting, &mut c);
-    }
-    // single reads take at most half of what is left; the agents that miss them wait, and each
-    // run begins at another agent. Minute 30, in which the hourly run writes the agents whose
-    // accounts the module made, is always an idle one here.
-    let now = h.now_ms()?;
-    run.reads_end = now + (start + RUN_BUDGET_MS - now) / 2;
-    let m = agents.len();
-    for i in 0..m {
-        let a = &agents[(cycle.rem_euclid(m as i64) as usize + i) % m];
+    let at = first_look(run.n, agents.len());
+    agents.rotate_left(at);
+    for a in &agents {
         let session = first_ref(a, "session").and_then(|s| sessions.get(&s).cloned());
-        if session.as_ref().is_some_and(|s| unregistered(s, start)) && run.read_up() {
-            c.deferred += 1;
+        let reads = session.as_ref().is_some_and(|s| unregistered(s, run.start));
+        if reads && !run.may_look() {
+            run.later(&id_of(a));
             continue;
         }
-        let work = plan_agent(h, a, session, &names, None, start);
-        work.enlist(&run, a, &mut waiting, &mut c);
+        match plan_agent(h, a, session, &names, None, run.start) {
+            Ok(work) => work.enlist(&mut run, a, &mut waiting, &mut c),
+            Err(e) => run.error(&id_of(a), &first_ref(a, "fleet").unwrap_or_default(), &e),
+        }
     }
-    // a fixed order, so that the places of the rotation stay put
-    waiting.sort_by(|a, b| a.id.cmp(&b.id));
-    write(&run, phase, cycle, waiting, &mut c)?;
-    Ok(answer(phase, &c))
+    write(run, waiting, c)
+}
+
+/// All fleets, sessions (by id) and agents (in the order of their ids), read to the end.
+type Lists = (Vec<Value>, BTreeMap<String, Value>, Vec<Value>);
+
+fn lists(h: &dyn Host) -> Result<Lists, String> {
+    let all = |t: &str| query_all(h, t, json!({ "references": true, "limit": 500 }));
+    let fleets = all(FLEET)?;
+    let sessions = all(SESSION)?.into_iter().map(|s| (id_of(&s), s)).collect();
+    let mut agents = all(AGENT)?;
+    agents.sort_by_key(id_of);
+    Ok((fleets, sessions, agents))
+}
+
+/// The names of the fleets by their ids.
+fn names(fleets: &[Value]) -> BTreeMap<String, String> {
+    fleets
+        .iter()
+        .map(|f| (id_of(f), attr_str(f, FLEET, "name")))
+        .collect()
 }
 
 /// One fleet: puts it among those that wait for a write, if its task is not in step.
-fn plan_fleet(f: &Value, now: i64, waiting: &mut Vec<Waiting>, c: &mut Counts) {
-    let wish = {
+fn plan_fleet(run: &mut Run, f: &Value, waiting: &mut Vec<Waiting>, c: &mut Counts) {
+    let now = run.start;
+    let wish = move |f: &Value| {
         let p = fleet_pieces(f, now);
         (!p.is_empty()).then(|| subject(&attr_str(f, FLEET, "name"), None, &p))
     };
-    let bound = attr_str(f, FLEET, "boundBy");
-    let p = plan(f, wish.as_deref(), None, &[]);
-    push_waiting(
-        waiting,
-        c,
-        f,
-        p,
-        Box::new(move |h: &dyn Host, o: &Value| {
-            let bound = Some(bound.as_str())
-                .filter(|a| !a.is_empty() && h.get(a).is_ok_and(|x| !deactivated(&x)));
-            plan(o, wish.as_deref(), bound, &[])
-        }),
-    );
+    let p = plan(f, wish(f).as_deref(), None, &[]);
+    let fresh = move |h: &dyn Host, o: &Value| {
+        let bound = Some(attr_str(o, FLEET, "boundBy")).filter(|a| !a.is_empty());
+        let bound = match bound {
+            Some(a) => look(h, &a)?.filter(|x| !deactivated(x)).map(|_| a),
+            None => None,
+        };
+        Ok(plan(o, wish(o).as_deref(), bound.as_deref(), &[]))
+    };
+    let w = Waiting {
+        id: id_of(f),
+        fleet: id_of(f),
+        fresh: Box::new(fresh),
+    };
+    push_waiting(run, waiting, c, w, &p);
 }
 
 /// One agent: what is to be said about it now. `info`: what the kernel tells about its account
@@ -858,12 +764,12 @@ fn plan_agent(
     names: &BTreeMap<String, String>,
     info: Option<Value>,
     now: i64,
-) -> AgentWork {
+) -> Result<AgentWork, String> {
     let keep = info.is_none() && own_account(a);
-    let mut facts = agent_facts(h, a, session.as_ref(), now);
+    let mut facts = agent_facts(h, a, session.as_ref(), now)?;
     facts.info = info;
     let (pieces, from_session) = agent_pieces(&facts, now);
-    AgentWork {
+    Ok(AgentWork {
         fleet: first_ref(a, "fleet")
             .and_then(|f| names.get(&f).cloned())
             .unwrap_or_default(),
@@ -871,89 +777,54 @@ fn plan_agent(
         pieces,
         from_session,
         keep,
-    }
+    })
 }
 
-fn push_waiting(waiting: &mut Vec<Waiting>, c: &mut Counts, obj: &Value, p: Plan, fresh: Fresh) {
-    if p.foreign {
-        c.foreign += 1;
-    }
-    if p.blocked {
-        c.blocked += 1;
-    }
+/// Counts what the first look found at an object, and puts it among those that wait for a write.
+fn push_waiting(run: &mut Run, waiting: &mut Vec<Waiting>, c: &mut Counts, w: Waiting, p: &Plan) {
     if !p.ops.is_empty() {
-        waiting.push(Waiting {
-            id: id_of(obj),
-            fresh,
-        });
+        waiting.push(w);
+        return;
     }
+    c.foreign += usize::from(p.foreign);
+    c.blocked += usize::from(p.blocked);
+    run.fine(&w.id);
 }
 
 /// Hourly at minute 30, as the module's carrier: the whole subject of every active agent whose
 /// account the module made, with what the kernel tells about the account (`account-info`).
-pub fn sync_account_tasks(h: &dyn Host, _p: &Value) -> Result<Value, String> {
+pub fn sync_account_tasks(h: &dyn Host, p: &Value) -> Result<Value, String> {
     if !carrier_runs(h, "syncAccountTasks") {
         return Ok(json!({}));
     }
-    let start = h.now_ms()?;
-    let n = start.div_euclid(3_600_000);
-    let phase = Phase::of(n);
-    if phase == Phase::Idle {
-        return Ok(json!({ "phase": "idle" }));
-    }
     if outdated(h) {
-        return Ok(json!({ "phase": phase.name(), "tasksOutdated": true }));
+        return Ok(json!({ "tasksOutdated": true }));
     }
-    let run = Run {
-        h,
-        start,
-        reads_end: start + ACCOUNT_READS_MS,
-    };
-    let cycle = n.div_euclid(3);
+    let mut run = Run::new(h, "syncAccountTasks", 3_600_000, p)?;
+    let (fleets, sessions, mut agents) = lists(h)?;
+    let names = names(&fleets);
+    agents.retain(own_account);
     let mut c = Counts::default();
-    let names: BTreeMap<String, String> = query_all(h, FLEET, json!({ "limit": 500 }))?
-        .iter()
-        .map(|f| (id_of(f), attr_str(f, FLEET, "name")))
-        .collect();
-    let sessions: BTreeMap<String, Value> =
-        query_all(h, SESSION, json!({ "references": true, "limit": 500 }))?
-            .into_iter()
-            .map(|s| (id_of(&s), s))
-            .collect();
-    let mut agents: Vec<Value> = query_all(h, AGENT, json!({ "references": true, "limit": 500 }))?
-        .into_iter()
-        .filter(own_account)
-        .collect();
-    agents.sort_by_key(id_of);
-    let m = agents.len();
     let mut waiting: Vec<Waiting> = Vec::new();
-    let first = if m == 0 {
-        0
-    } else {
-        (10 * cycle).rem_euclid(m as i64) as usize
-    };
-    for i in 0..m {
-        if run.read_up() {
-            c.deferred += m - i;
-            break;
-        }
-        let a = &agents[(first + i) % m];
-        let Some(account) = first_ref(a, "account") else {
+    let at = first_look(run.n, agents.len());
+    agents.rotate_left(at);
+    for a in &agents {
+        if !run.may_look() {
+            run.later(&id_of(a));
             continue;
-        };
+        }
+        let session = first_ref(a, "session").and_then(|s| sessions.get(&s).cloned());
         // without the kernel's word on the account nothing is said about it: the task stays as
         // it is until a run gets an answer
-        let Ok(info) = h.account_info(&account) else {
-            c.deferred += 1;
-            continue;
-        };
-        let session = first_ref(a, "session").and_then(|s| sessions.get(&s).cloned());
-        let work = plan_agent(h, a, session, &names, Some(info), start);
-        work.enlist(&run, a, &mut waiting, &mut c);
+        let work = h
+            .account_info(&first_ref(a, "account").unwrap_or_default())
+            .and_then(|info| plan_agent(h, a, session, &names, Some(info), run.start));
+        match work {
+            Ok(work) => work.enlist(&mut run, a, &mut waiting, &mut c),
+            Err(e) => run.error(&id_of(a), &first_ref(a, "fleet").unwrap_or_default(), &e),
+        }
     }
-    waiting.sort_by(|a, b| a.id.cmp(&b.id));
-    write(&run, phase, cycle, waiting, &mut c)?;
-    Ok(answer(phase, &c))
+    write(run, waiting, c)
 }
 
 #[cfg(test)]
@@ -1008,18 +879,5 @@ mod tests {
             subject("build", None, &["not started".into()]),
             "Fleet build: not started"
         );
-    }
-
-    #[test]
-    fn phases_and_places() {
-        assert_eq!(Phase::of(0), Phase::Idle);
-        assert_eq!(Phase::of(4), Phase::Normal);
-        assert_eq!(Phase::of(5), Phase::Single);
-        assert_eq!(chosen(Phase::Normal, 7, 30).len(), 20);
-        assert_eq!(chosen(Phase::Normal, 7, 30)[0], 7);
-        assert_eq!(chosen(Phase::Normal, 35, 30)[0], 5);
-        assert_eq!(chosen(Phase::Single, 35, 30), vec![5]);
-        assert!(chosen(Phase::Idle, 1, 3).is_empty());
-        assert!(chosen(Phase::Normal, 1, 0).is_empty());
     }
 }
