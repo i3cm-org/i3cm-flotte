@@ -72,10 +72,23 @@ PROFILES = {
                          " tab\\there end\\n'; exec sleep 600"],
                 "description": "prints colours, a link, a clipboard write and titles"},
 }
+PROFILES["stubborn"] = {
+    "argv": ["/bin/sh", "-c",
+             "trap '' HUP TERM; echo $$ > \"$HOME/pid.new\"; mv \"$HOME/pid.new\" \"$HOME/pid\"; while :; do sleep 1; done"],
+    "description": "ends only when killed"}
 PROFILES.update({name: {"argv": _show(text), "description": "fixed screen"} for name, (text, _) in SCREENS.items()})
 
 SGR_RE = re.compile(r"\x1b\[[0-9;:]*m")
 NOT_PRINTABLE_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f]")
+
+
+def runs(pid: str) -> bool:
+    """Whether the process runs (one that ended and that nobody reaped does not)."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            return bool(fh.read())
+    except (FileNotFoundError, ProcessLookupError):
+        return False
 
 
 def wait_for(fn, timeout=8.0, step=0.1):
@@ -363,6 +376,47 @@ class SlotRegistry(Base):
         self.assertEqual(self.ph.call("DELETE", "/v1/agents/stray")[0], 200)
         self.assertFalse(os.path.exists(os.path.join(self.ph.homes, "stray")))
         self.ph.start("stray", 0, "idle")
+
+
+class HomeDeletedBeside(Base):
+    """Somebody deleted an agent's home without the pane host: the agent can still be removed."""
+
+    def lose_home(self, agent, slot):
+        self.ph.start(agent, slot, "stubborn")
+        note = os.path.join(self.ph.home(agent), "pid")
+        self.assertTrue(wait_for(lambda: os.path.exists(note)))
+        with open(note, encoding="ascii") as fh:
+            pid = fh.read().strip()
+        shutil.rmtree(self.ph.home(agent))
+        return pid
+
+    def test_the_removal_ends_its_processes_and_frees_the_slot(self):
+        other = self.ph.start("beta", 1, "idle")
+        pid = self.lose_home("alpha", 0)
+        self.assertTrue(runs(pid), "tmux and the program run on without the home")
+        status, out = self.ph.call("DELETE", "/v1/agents/alpha")
+        self.assertEqual((status, out), (200, {"ok": True}))
+        self.assertFalse(runs(pid), "ended before the slot is free")
+        self.assertEqual(self.ph.call("DELETE", "/v1/agents/alpha")[0], 404)
+        self.ph.start("gamma", 0, "idle")
+        self.assertEqual(self.ph.session("beta")["paneRef"], other, "another agent's session goes on")
+
+    def test_without_a_session(self):
+        self.ph.start("alpha", 0, "idle")
+        self.assertEqual(self.ph.call("DELETE", "/v1/sessions/alpha")[0], 200)
+        shutil.rmtree(self.ph.home("alpha"))
+        self.assertEqual(self.ph.call("DELETE", "/v1/agents/alpha")[0], 200)
+        self.assertIsNone(self.ph.session("alpha"))
+
+    def test_a_program_that_ignores_the_end_of_its_terminal_is_ended_too(self):
+        self.ph.start("alpha", 0, "stubborn")
+        note = os.path.join(self.ph.home("alpha"), "pid")
+        self.assertTrue(wait_for(lambda: os.path.exists(note)))
+        with open(note, encoding="ascii") as fh:
+            pid = fh.read().strip()
+        self.assertEqual(self.ph.call("DELETE", "/v1/agents/alpha")[0], 200)
+        self.assertFalse(runs(pid))
+        self.assertFalse(os.path.exists(self.ph.home("alpha")))
 
 
 class HangingServer(Base):

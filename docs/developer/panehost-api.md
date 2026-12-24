@@ -97,7 +97,7 @@ Success is status 200. Errors are a JSON object:
 | POST | `/v1/panes/{pane}/key` | `{"agent": "alpha", "key": "Enter", "paneRef": "…"}` | `{"ok": true}` |
 | PUT | `/v1/agents/{agent}/redeem-code` | `{"slot": 0, "account": "…", "code": "…", "via": "kernel", "issuedAt": 1767225600000, "notAfter": 1767225610000}` | `{"exit": 0}`, and `joined` when the enrolment tool reports it — makes the home and slot if needed and redeems the code in the agent's home (below). |
 | POST | `/v1/agents/{agent}/wake` | — | `{"ok": true}` — creates the wake file in the agent's home. |
-| DELETE | `/v1/agents/{agent}` | — | `{"ok": true}` — ends the agent's tmux server, deletes the home, frees the slot. Also removes a home left without a slot. If a step fails: 502, and the slot stays taken. Runs under the agent's lock, so never beside a redemption, and notes the time of the removal (also on 404), which later refuses a redemption made before it. |
+| DELETE | `/v1/agents/{agent}` | — | `{"ok": true}` — ends the agent's tmux server and every process still running for the agent, deletes the home, frees the slot. Also removes a home left without a slot, and frees the slot of an agent whose home somebody deleted beside the pane host. If a step fails: 502, and the slot stays taken. Runs under the agent's lock, so never beside a redemption, and notes the time of the removal (also on 404), which later refuses a redemption made before it. |
 
 ### Starting a session
 

@@ -439,7 +439,9 @@ class PaneHost:
     def remove(self, agent: str) -> dict:
         """Remove the agent: its tmux server, home and slot. Under the agent's lock, so it never
         overlaps a redemption; the time is noted first, also for an agent without a home, so a
-        redemption made earlier is refused afterwards."""
+        redemption made earlier is refused afterwards. A home that somebody deleted beside the pane
+        host is no obstacle: tmux cannot be asked then (it runs in the home), so the agent's
+        processes are looked up and ended before the slot is free."""
         check_agent(agent)
         with self._agent_lock(agent):
             self._note_removal(agent)
@@ -447,10 +449,17 @@ class PaneHost:
                 if agent not in self._slots and agent not in self._leftovers:
                     raise Rejected(404, "not_found", f"no agent {agent}")
             home = self._home(agent)
-            self._end_server(self._tmux(agent))
+            there = os.path.lexists(home)
+            if there:
+                self._end_server(self._tmux(agent))
             try:
-                AsAgent(home).wipe()
-                os.rmdir(home)
+                AsAgent(home).end_processes()
+            except (AgentFileError, OSError):
+                raise TmuxError("a process of the agent did not end; the slot stays taken") from None
+            try:
+                if there:
+                    AsAgent(home).wipe()
+                    os.rmdir(home)
             except OSError:
                 raise TmuxError("the home could not be removed; the slot stays taken") from None
             with self._lock:

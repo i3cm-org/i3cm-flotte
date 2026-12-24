@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import stat
 import subprocess
+import time
 
 STATE_DIR = ".i3cm-flotte"
 WAKE_FILE = "wake"
@@ -70,6 +72,50 @@ class AsAgent:
             raise AgentFileError("the wake file cannot be created") from None
         finally:
             os.close(dirfd)
+
+    def _processes(self) -> set[int]:
+        """The agent's processes: ``HOME`` is its home, or they stand in it, or one of these started
+        them. This also finds them once the home is deleted."""
+        home = os.fsencode(os.path.realpath(self.home))
+        homes = {b"HOME=" + os.fsencode(self.home), b"HOME=" + home}
+        found, children = set(), {}
+        for name in os.listdir("/proc"):
+            if not name.isdigit() or int(name) == os.getpid():
+                continue
+            try:
+                with open(f"/proc/{name}/stat", "rb") as fh:
+                    # the name in parentheses may hold anything; the state and the parent follow it
+                    state, parent = fh.read().rpartition(b")")[2].split()[:2]
+                if state in (b"Z", b"X"):
+                    continue
+                children.setdefault(int(parent), set()).add(int(name))
+                with open(f"/proc/{name}/environ", "rb") as fh:
+                    environ = fh.read().split(b"\0")
+                cwd = os.readlink(os.fsencode(f"/proc/{name}/cwd"))
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue  # ended meanwhile, or not of this account
+            if homes.intersection(environ) or (cwd + b"/").startswith(home + b"/") or cwd == home + b" (deleted)":
+                found.add(int(name))
+        more = list(found)
+        while more:
+            new = children.get(more.pop(), set()) - found
+            found |= new
+            more.extend(new)
+        return found
+
+    def end_processes(self, timeout: float = 5.0, grace: float = 1.0) -> None:
+        """End whatever still runs for the agent: asked first, killed after ``grace`` seconds."""
+        start = time.monotonic()
+        while pids := self._processes():
+            passed = time.monotonic() - start
+            if passed > timeout:
+                raise AgentFileError("a process of the agent did not end")
+            for pid in pids:
+                try:
+                    os.kill(pid, signal.SIGTERM if passed < grace else signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            time.sleep(0.1)
 
     def wipe(self) -> None:
         """Delete everything inside the home, never following links out of it."""
