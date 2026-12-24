@@ -41,7 +41,8 @@
 //!     the operation `op` (through `POST /v1/modules/flotte/ops/{op}`), the actions run in turn:
 //!     `{"run": op, "as": account, "params"}` an operation, `{"pane": account, "as": account,
 //!     "body"}` the pane keys route, `{"write": [ops]}` an order as the module's carrier,
-//!     `{"mute": bool}` event delivery off or on. `times: 0` clears the hooks of `op`.
+//!     `{"mute": bool}` event delivery off or on, `{"advance": ms}` the clock moved forward.
+//!     `times: 0` clears the hooks of `op`.
 //!   - `POST /mock/fail-ops {"op", "error_id", "status", "times"}`: the next calls of `op` are
 //!     refused with that error, without running.
 //!   - `POST /mock/delay-ops {"op", "ms", "times"}`: the next calls of `op` wait that long before
@@ -158,6 +159,10 @@ fn run_actions(s: &mut State, actions: &[Value]) -> Vec<Value> {
         let r = if let Some(on) = a.get("mute").and_then(Value::as_bool) {
             s.mute_events = on;
             Ok(json!({ "mute": on }))
+        } else if let Some(ms) = a.get("advance").and_then(Value::as_i64) {
+            s.offset += ms.max(0);
+            s.sync_clock();
+            Ok(json!({ "advance": ms }))
         } else if let Some(account) = a.get("pane").and_then(Value::as_str) {
             s.k.pane_keys(&who, account, a.get("body").unwrap_or(&empty))
         } else if let Some(op) = a.get("run").and_then(Value::as_str) {

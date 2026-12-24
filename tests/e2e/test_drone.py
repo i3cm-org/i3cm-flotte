@@ -520,12 +520,15 @@ class JobProtocolTests(World):
         s = r["session"]
         p.send_signal(signal.SIGTERM)
         self.assertEqual(p.wait(5), 0, self.output(p))
-        first = self.keys("first-input")
-        second = self.keys("second-input")
-        self.assertGreater(second["seq"], first["seq"])
+        first = self.keys("never-typed")
+        # a second input would be refused while the first waits; a stop displaces it
+        second = self.ok(self.op, "stopSession", {"agent": r["agent"]})
+        self.assertEqual(second["seq"], first["seq"] + 1)
         p = self.start_drone()
-        self.assertTrue(wait_for(lambda: self.job_done(s, second["seq"]), timeout=10), self.output(p))
+        self.wait_state(self.op, s, "stopped", timeout=10)
         self.assertEqual(self.claims(s, first["seq"]), [(second["seq"], 200, None)])
+        self.assertTrue(wait_for(lambda: self.run_reports(s, first["seq"]) == [(second["seq"], 200, None)],
+                                 timeout=5), self.run_reports(s, first["seq"]))
 
     def test_resume_reads_both_filters(self):
         """Work ordered while the drone is down, a job and a snapshot, is found at its start."""
@@ -584,8 +587,8 @@ class JobProtocolTests(World):
     def test_the_drone_reads_a_session_again_at_most_five_times_in_a_row(self):
         p, r = self.started()
         s, acct = r["session"], self.agent_account["id"]
-        # before every claim a new input replaces the job; events stop
-        self.before("claimJob", [{"mute": True},
+        # before every claim the input has expired (30 s) and a new one replaces it; events stop
+        self.before("claimJob", [{"mute": True}, {"advance": 31_000},
                                  {"pane": acct, "as": self.op["id"], "body": {"keys": "again", "enter": False}}],
                     times=20)
         v = self.keys("first")
@@ -612,8 +615,10 @@ class JobProtocolTests(World):
         s = r["session"]
         self.ctl("mute-events", {"on": True})
         time.sleep(1)
-        v = self.keys("found-by-reconcile")
-        self.assertTrue(wait_for(lambda: self.job_done(s, v["seq"]), timeout=75, step=1.0), self.output(p))
+        # a stop, not an input: an input expires after 30 s, before the reconcile may come
+        v = self.ok(self.op, "stopSession", {"agent": r["agent"]})
+        self.wait_state(self.op, s, "stopped", timeout=75)
+        self.assertEqual(self.claims(s, v["seq"]), [(v["seq"], 200, None)])
 
     def test_a_job_in_hand_is_not_taken_twice(self):
         """The drone's claim waits in the kernel while reconciles read the job as open."""
@@ -1077,8 +1082,8 @@ class EnrolmentProtocolTests(World):
 
     def test_two_enrolments_at_one_session_stay_apart(self):
         """One enrolment takes the turn; the next agent's first enrolment (seq n) waits for its
-        turn and is replaced by a second one (seq n+1) meanwhile: the first drops without a
-        claim or report, the second is carried out and reported with its own number."""
+        turn, is closed meanwhile and followed by a second one (seq n+1): the first drops without
+        a claim or report, the second is carried out and reported with its own number."""
         self.drone_proc = self.running_drone()
         key = self.seal_key()
         ra, _, code_a = self.new_agent("phi")
@@ -1091,7 +1096,14 @@ class EnrolmentProtocolTests(World):
         first = self.drone_job(rb["session"])
         self.assertEqual((first.get("jobKind"), first.get("jobState")), ("enroll", "open"), first)
         time.sleep(1)
+        # while the first is open, a second delivery is refused
+        status, v = self.call(self.admin, "deliverCode",
+                              {"agent": rb["agent"], "sealed": seal(key, rb["agent"], code_b)})
+        self.assertEqual((status, v.get("error_id")), (409, "flotte.enroll_pending"), v)
+        # the first is closed by the module's carrier (as linkAccount does for another account);
         # a new code, delivered again: the session's enrolment moves on
+        self.ctl("write", {"ops": [{"op": "update", "id": rb["session"], "types": {
+            "flotte:Job": {"jobState": "failed", "jobError": "rejected"}}}]})
         code_b2 = self.ok(self.admin, "issueCode", {"agent": rb["agent"]})["code"]
         self.ok(self.admin, "deliverCode", {"agent": rb["agent"], "sealed": seal(key, rb["agent"], code_b2)})
         second = self.drone_job(rb["session"])
