@@ -2502,10 +2502,26 @@ fn registers_own_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> bool {
         && attr_str(&ctx.agent, AGENT, "state") == "active"
 }
 
+/// Whether a hook event is an `update` that names `tasks:Task` and nothing else. The kernel runs
+/// the `update` hooks of every type an object carries, whatever types the operation names, so
+/// `guard` also sees people working on a task at an agent or fleet. Whether they may is for the
+/// kernel's rights and the hooks of the tasks module; no value of this module is written.
+fn writes_only_the_task(p: &Value) -> bool {
+    p.get("on").and_then(Value::as_str) == Some("update")
+        && p.pointer("/op/op").and_then(Value::as_str) == Some("update")
+        && p.pointer("/op/types")
+            .and_then(Value::as_object)
+            .is_some_and(|t| t.len() == 1 && t.contains_key(crate::TASK))
+}
+
 /// Refuses every write to the module's objects that its carrier does not make, and every object
-/// of a marker type. One exception: the agent registers its own pane (`registers_own_pane`).
+/// of a marker type. Two exceptions: the agent registers its own pane (`registers_own_pane`), and
+/// an update of the task an object carries is not the module's to refuse (`writes_only_the_task`).
 pub fn guard(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
     let t = p.get("type").and_then(Value::as_str).unwrap_or_default();
+    if writes_only_the_task(p) {
+        return Ok(json!({}));
+    }
     if MARKERS.contains(&t) || (caller.me() != sys.me() && !registers_own_pane(caller, sys, p)) {
         return Err(error(
             "flotte.managed",
@@ -2618,7 +2634,7 @@ pub fn tick(h: &dyn Host, _p: &Value) -> Result<Value, String> {
                         continue;
                     }
                     detached += 1;
-                    ops.extend(job::detach(&sid, &s, part));
+                    ops.extend(job::detach(&sid, part));
                 }
             }
         }

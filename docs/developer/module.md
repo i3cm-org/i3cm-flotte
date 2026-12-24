@@ -44,6 +44,12 @@ profile `system` holds every right of these profiles, `create` on the markers `S
 it, for the carrier too. The carrier never assigns `viewer` or `fleetAdmin`; a tenant
 administrator does.
 
+**`guard` and tasks.** The kernel runs the `update` hooks of every type an object carries, whatever
+types the operation names. So `guard` also runs when someone works on the `tasks:Task` of an agent
+or a fleet; it lets an `update` pass that names `tasks:Task` and no other type, and leaves the
+decision to the kernel's rights and the hooks of the tasks module. An `update` that names a type of
+this module, or any other type beside the task, gets `422 flotte.managed`.
+
 No reference of the module's types to an account or a person is required: when the kernel deletes
 an account, the references to it end with it (the module's hooks do not run for that), and no
 fleet, agent, session or job stops the deletion.
@@ -178,11 +184,12 @@ session's id is called `job` and the number `seq`.
   job (`reportJob`, the schedule). `jobInputLength` and `jobInputAt` stay. The code that puts the
   input on the part and takes it off is kept behind three functions in `ops/logic/src/job.rs`, so
   that the way an input reaches the drone can change without touching the operations. The input
-  still stays in earlier versions of the session and in the kernel's audit trail
+  still stays in earlier versions of the session, in the kernel's audit trail and in the answer of
+  `claimJob` that the kernel stores under its `Idempotency-Key`
   ([../tenant-admin/module.md](../tenant-admin/module.md#what-is-kept-of-an-input)).
 - **An ended part stays attached** with its outcome: the caller reads the result there, and a
   failed start or wipe is the reason of a task. The schedule takes it off a day after it ended
-  (the end `…RequestedBy` unlinked first, then `detach`), unless a new job overwrote it before. A
+  (the end `…RequestedBy` unlinked first, seen or not, then `detach`), unless a new job overwrote it before. A
   `wipe` that ended on an agent being removed is not taken off.
 
 **Rights and `guard`.** The kernel's input route (`POST /v1/agents/{account}/pane/keys`) asks
@@ -443,7 +450,9 @@ Each run, in this order:
 3. **Probe:** `query("tasks:Task", {"where": "role.exists()", "limit": 1})`. An error means the
    tasks module does not know `role` (it is too old); the run answers `{phase, tasksOutdated:
    true}` without an order. The probe does not tell a `tasks` that knows `role` from
-   0.7.0-alpha.11.
+   0.7.0-alpha.11. It is a second line only: with such a `tasks` the kernel already refuses to
+   install the module, because the filter `flotte:fleetTasks` names `role`
+   (`path.unknown_attribute`).
 4. **Reading:** both read fleets, sessions and agents with one query per type.
    `syncAccountTasks` keeps the active agents whose account the module made (`accountOrigin`
    `module:flotte`), sorted by id, and asks one `account-info` for each, from the place

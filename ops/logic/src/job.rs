@@ -178,9 +178,9 @@ pub fn write(
     let seq = match read(session, part) {
         Some(old) => {
             let seq = old.seq.max(0) + 1;
-            if first_ref(session, &part.requested_by()).is_some() {
-                ops.push(json!({ "op": "unlink", "id": session_id, "end": part.requested_by() }));
-            }
+            // always: the end may name an account this handle does not read, and unlinking an
+            // empty end does nothing
+            ops.push(json!({ "op": "unlink", "id": session_id, "end": part.requested_by() }));
             ops.push(json!({ "op": "update", "id": session_id, "types": { t: fresh(part, kind, seq, now, pane_ref, &extra) } }));
             seq
         }
@@ -204,14 +204,13 @@ pub fn update(session_id: &str, part: Part, attrs: Value) -> Value {
     json!({ "op": "update", "id": session_id, "types": { part.ty(): a } })
 }
 
-/// Order operations that take a part off the session: the end that names the caller first.
-pub fn detach(session_id: &str, session: &Value, part: Part) -> Vec<Value> {
-    let mut ops = Vec::new();
-    if first_ref(session, &part.requested_by()).is_some() {
-        ops.push(json!({ "op": "unlink", "id": session_id, "end": part.requested_by() }));
-    }
-    ops.push(json!({ "op": "detach", "id": session_id, "type": part.ty() }));
-    ops
+/// Order operations that take a part off the session: the end that names the caller first
+/// (always unlinked: it may name an account this handle does not read).
+pub fn detach(session_id: &str, part: Part) -> Vec<Value> {
+    vec![
+        json!({ "op": "unlink", "id": session_id, "end": part.requested_by() }),
+        json!({ "op": "detach", "id": session_id, "type": part.ty() }),
+    ]
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -92,6 +92,8 @@ secrets: input is kept in object versions and the audit trail."
   versions. The kernel shows a part's attributes in earlier versions only to whoever reads the
   part type (`flotte:Job`) and also holds `history` on it. No profile of the module gives
   `history` there; a tenant administrator with every right has it.
+- **Stored answers.** The answer of `claimJob` hands the input to the drone, and the kernel stores
+  that answer under the call's `Idempotency-Key`, so that a repeated call gets it again.
 - **Where there is another way, use it:** a redemption code goes sealed through "Deliver"
   ([Delivering a code](#delivering-a-code)), never through the pane.
 - **Who sees that something was typed.** Everyone who reads a session can wait on the module's
@@ -206,9 +208,11 @@ removed agents are not deleted; while a task schedule rests, tasks neither appea
 - **Resuming it:** a tenant administrator calls `POST /v1/generators/<id>/resume`, after the
   cause is removed (for example the module's account was switched off).
 
-**"tasks too old".** The page "Manage fleets" shows `tasks too old: tasks 0.7.0-alpha.11 or newer
-is required` when the installed module `tasks` does not know the attribute `role`. The task
-schedules then write nothing; everything else works. Install `tasks` 0.7.0-alpha.11 or newer. A
+**"tasks too old".** The module installs only next to a `tasks` that knows the attribute `role`: with
+an older one, such as the 0.6.0 bundled with kernel 0.12.8, the kernel refuses the package with
+`path.unknown_attribute` and keeps the version of flotte it has. Should an older `tasks` come back
+later, the page "Manage fleets" shows `tasks too old: tasks 0.7.0-alpha.11 or newer
+is required`. The task schedules then write nothing; everything else works. Install `tasks` 0.7.0-alpha.11 or newer. A
 `tasks` that knows `role` but is older than that is not detected.
 
 ## Pages

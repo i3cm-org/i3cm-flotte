@@ -1027,9 +1027,19 @@ impl World {
                     .map(|o| vec![o.types[0].clone()])
                     .unwrap_or_default(),
             };
+            // the types whose hooks run: for `update` and `delete` every type of the object, as in
+            // the kernel, not only those the operation names
+            let hooked: Vec<String> = match kind.as_str() {
+                "update" | "delete" => self
+                    .objs
+                    .get(&id)
+                    .map(|o| o.types.clone())
+                    .unwrap_or_default(),
+                _ => written.clone(),
+            };
             // the module's `before` hook runs for every write of its types by another account
             if account != self.carrier {
-                for t in written.iter().filter(|t| t.starts_with("flotte:")) {
+                for t in hooked.iter().filter(|t| t.starts_with("flotte:")) {
                     self.hook(account, op, t)?;
                 }
                 if written

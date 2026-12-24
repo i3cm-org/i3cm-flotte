@@ -5,8 +5,9 @@
 
 use serde_json::{Value, json};
 
+use crate::job::Part;
 use crate::sim::{Handle, Kernel, Via};
-use crate::{Host, OPERATIONS, error_id, screen};
+use crate::{Host, OPERATIONS, error_id, job, screen};
 
 fn eid(r: Result<Value, String>) -> String {
     match r {
@@ -5365,6 +5366,85 @@ fn bind_drone_writes_who_bound_and_the_overview_shows_tasks_to_their_readers() {
         )
         .unwrap();
     assert_eq!(l.len(), 1);
+}
+
+/// The kernel runs the `update` hooks of every type an object carries: `guard` lets the update of
+/// the task through, and nothing else with it.
+#[test]
+fn people_work_on_the_task_and_write_nothing_of_the_module_with_it() {
+    let t = T::new();
+    t.set(&t.agent, json!({ "wakerStale": true }));
+    t.set(
+        &t.fleet,
+        json!({ "droneSilentSince": crate::time::iso(t.k.now()) }),
+    );
+    t.sync();
+    let fo = t.k.person("fleet-operator");
+    t.k.assign("flotte:fleetOperator", &fo, &t.fleet_room);
+    for id in [&t.agent, &t.fleet] {
+        assert!(t.task(id).is_some(), "a task at {id}");
+        for (who, status) in [(&fo, "in_progress"), (&t.admin, "waiting")] {
+            ok(t.k.patch(who, id, "tasks:Task", json!({ "status": status })));
+            assert_eq!(t.task(id).unwrap()["status"], json!(status));
+        }
+        // the tasks module still refuses to tick it off
+        assert_eq!(
+            eid(t
+                .k
+                .patch(&fo, id, "tasks:Task", json!({ "status": "done" }))),
+            "tasks.status_reserved"
+        );
+    }
+    let tenant_admin = t.k.person("tenant-admin");
+    t.k.assign("test:tenantAdmin", &tenant_admin, "root");
+    let task = json!({ "status": "open" });
+    for types in [
+        json!({ "flotte:Agent": { "wakerStale": false } }),
+        json!({ "tasks:Task": task, "flotte:Agent": { "wakerStale": false } }),
+        json!({ "tasks:Task": task, "base:Object": {} }),
+        json!({ "other:Part": {} }),
+        json!({}),
+    ] {
+        let p = json!({ "phase": "before", "on": "update", "type": "flotte:Agent", "id": t.agent,
+            "op": { "op": "update", "id": t.agent, "types": types } });
+        assert_eq!(
+            guard_says(&t, &tenant_admin, p),
+            "flotte.managed",
+            "{types}"
+        );
+    }
+    // only the event `update` passes, and only with the operation it names
+    let types = json!({ "tasks:Task": task });
+    for (on, op) in [
+        ("create", "attach"),
+        ("delete", "update"),
+        ("update", "create"),
+        ("text", "update"),
+    ] {
+        let p = json!({ "phase": "before", "on": on, "type": "flotte:Agent", "id": t.agent,
+            "op": { "op": op, "id": t.agent, "types": types } });
+        assert_eq!(guard_says(&t, &t.admin, p), "flotte.managed", "{on} {op}");
+    }
+}
+
+/// The end that names who asked for a job may name an account the carrier does not read; its
+/// handle then shows no end. The orders unlink it all the same.
+#[test]
+fn the_requester_of_a_job_is_unlinked_unseen() {
+    let session = json!({ "id": "s", "types": ["flotte:Session", "flotte:Job", "flotte:ScreenJob"],
+        "parts": [
+            { "type": "flotte:Job", "attributes": { "jobKind": "keys", "jobState": "done", "jobSeq": 3 } },
+            { "type": "flotte:ScreenJob", "attributes": { "screenState": "done", "screenSeq": 3 } },
+        ] });
+    for (part, end) in [
+        (Part::Run, "jobRequestedBy"),
+        (Part::Screen, "screenRequestedBy"),
+    ] {
+        let unlink = json!({ "op": "unlink", "id": "s", "end": end });
+        let (ops, seq) = job::write("s", &session, part, "stop", "p", 0, Default::default());
+        assert_eq!((ops[0].clone(), seq), (unlink.clone(), 4));
+        assert_eq!(job::detach("s", part)[0], unlink);
+    }
 }
 
 #[test]
