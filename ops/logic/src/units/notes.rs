@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 
-use super::{Fate, NOTE_LAST_MS, NOTE_START_MS, Run, Step, Tried, in_transaction, lock};
+use super::{Fate, NOTE_LAST_MS, NOTE_START_MS, Planned, Run, Step, Tried, in_transaction, lock};
 use crate::{FLEET, Host, attr_str, id_of, time};
 
 /// Places per schedule at one fleet, so that none takes another's.
@@ -112,6 +112,7 @@ impl Run<'_> {
                         seen.insert(fleet.clone());
                     }
                 }
+                Tried::Gone => {}
                 _ => self.note_failed += 1,
             }
         }
@@ -122,7 +123,9 @@ impl Run<'_> {
     fn write_note(&self, notes: &Notes, fleet: &String) -> Tried<()> {
         in_transaction(self.h, |tx| {
             let h: &dyn Host = self.h;
-            let now = lock(h, tx, std::slice::from_ref(fleet))?;
+            let Some(now) = lock(h, tx, std::slice::from_ref(fleet))? else {
+                return Ok(Planned::Gone);
+            };
             let mut ops = Vec::new();
             if let Some(f) = now.get(fleet) {
                 let old = stored(f);
@@ -133,7 +136,7 @@ impl Run<'_> {
                         "types": { FLEET: { "scheduleErrors": text } } }));
                 }
             }
-            Ok(Some(Step { ops, done: () }))
+            Ok(Planned::Order(Step { ops, done: () }))
         })
     }
 

@@ -108,9 +108,20 @@ pub enum Fate {
     Failed(String),
 }
 
+/// What a unit's transaction comes to, from its objects under the lock.
+enum Planned<D> {
+    Order(Step<D>),
+    /// not in this run
+    Later,
+    /// an object of it is no more
+    Gone,
+}
+
 enum Tried<D> {
     /// `true`: with an order
     Done(D, bool),
+    /// deleted since the run read it: nothing left to do
+    Gone,
     Later,
     Failed(String),
     /// not even a transaction
@@ -243,6 +254,8 @@ impl<'a> Run<'a> {
                     self.fine(u.id());
                     work.done(&u, d, wrote);
                 }
+                // no failure, and no sign that writing works either
+                Tried::Gone => self.fine(u.id()),
                 Tried::Later => self.later(u.id()),
                 Tried::Failed(e) => {
                     self.full = class(&e) == Class::Full;
@@ -265,8 +278,11 @@ impl<'a> Run<'a> {
             let mut ids = work.objects(u);
             ids.sort();
             ids.dedup();
-            let now = lock(self.h, tx, &ids)?;
-            work.plan(self.h, u, &now)
+            let Some(now) = lock(self.h, tx, &ids)? else {
+                return Ok(Planned::Gone);
+            };
+            let step = work.plan(self.h, u, &now)?;
+            Ok(step.map_or(Planned::Later, Planned::Order))
         })
     }
 
@@ -333,31 +349,50 @@ impl<'a> Run<'a> {
     }
 }
 
-/// Locks objects for the transaction and reads them.
-fn lock(h: &dyn Host, tx: &str, ids: &[String]) -> Result<Objects, String> {
-    h.transaction_lock(tx, &json!({ "objects": ids, "mode": "write" }))?;
+/// Whether a refused lock means that the object it names was deleted since the run read it. The
+/// kernel refuses that with the same `rights.denied` as a missing right. What tells them apart: the
+/// run has just read the object, so one that can still be read lacks the right, and one that cannot
+/// is gone (or gone from the module's rooms, and then no later run lists it either). Without a clear
+/// answer it is an error.
+fn gone(h: &dyn Host, e: &str) -> bool {
+    if !matches!(error_id(e).as_str(), "rights.denied" | "object.not_found") {
+        return false;
+    }
+    let e: Value = serde_json::from_str(e).unwrap_or_default();
+    e.pointer("/params/id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| matches!(look(h, id), Ok(None)))
+}
+
+/// Locks objects for the transaction and reads them; `None`: one of them is gone.
+fn lock(h: &dyn Host, tx: &str, ids: &[String]) -> Result<Option<Objects>, String> {
+    if let Err(e) = h.transaction_lock(tx, &json!({ "objects": ids, "mode": "write" })) {
+        return if gone(h, &e) { Ok(None) } else { Err(e) };
+    }
     let mut now = Objects::new();
     for id in ids {
         if let Some(o) = look(h, id)? {
             now.insert(id.clone(), o);
         }
     }
-    Ok(now)
+    Ok(Some(now))
 }
 
 /// Runs `plan` in a transaction and orders what it says; without an order, and after an error, the
 /// transaction is rolled back.
 fn in_transaction<D>(
     h: &dyn Host,
-    plan: impl FnOnce(&str) -> Result<Option<Step<D>>, String>,
+    plan: impl FnOnce(&str) -> Result<Planned<D>, String>,
 ) -> Tried<D> {
     let tx = match h.begin_transaction(&json!({ "ttl": TTL_S })) {
         Ok(t) => crate::id_of(&t),
         Err(e) => return Tried::NoBegin(e),
     };
     let r = plan(&tx).and_then(|step| {
-        let Some(Step { ops, done }) = step else {
-            return Ok(Tried::Later);
+        let Step { ops, done } = match step {
+            Planned::Order(s) => s,
+            Planned::Later => return Ok(Tried::Later),
+            Planned::Gone => return Ok(Tried::Gone),
         };
         if ops.is_empty() {
             return Ok(Tried::Done(done, false));

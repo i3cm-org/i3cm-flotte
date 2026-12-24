@@ -250,6 +250,45 @@ fn an_error_costs_its_unit_alone() {
     assert_eq!(f.open(), 0);
 }
 
+/// An object deleted between the list and its lock is done with. A right the carrier lacks at one
+/// that is there is a failure, though the kernel refuses the lock with the same words.
+#[test]
+fn a_deleted_object_is_no_failure_and_a_missing_right_is_one() {
+    let f = f(3);
+    let r = f.k.module_code(&f.me, |_, h| {
+        let tx = id_of(&h.begin_transaction(&json!({}))?);
+        let lock = |id: &str| h.transaction_lock(&tx, &json!({ "objects": [id] }));
+        let e = lock("0190a0b0-0000-7000-8000-0000000000ff").unwrap_err();
+        assert_eq!(error_id(&e), "rights.denied");
+        h.rollback_transaction(&tx)
+    });
+    r.unwrap();
+    f.k.w.borrow_mut().objs.remove(&f.ids[1]);
+    let v = json!({ "deferred": 0, "failed": 0, "firstError": null, "noteFailed": 0 });
+    let r = f.run();
+    assert_eq!(r.r, Ok(v));
+    assert_eq!(r.tried.len(), 3, "it was tried");
+    assert!(r.done.iter().all(|(id, _)| *id != f.ids[1]), "not counted");
+    assert_eq!(f.open(), 0);
+    // there, readable, and outside the rooms where the carrier writes
+    {
+        let mut w = f.k.w.borrow_mut();
+        let root = w.root.clone();
+        w.objs.get_mut(&f.ids[2]).unwrap().rooms = vec![root];
+    }
+    let v = f.run().r.unwrap();
+    assert_eq!(
+        (&v["failed"], &v["firstError"]),
+        (&json!(1), &json!("rights.denied"))
+    );
+    // no clear answer whether it is there: a failure
+    f.k.w
+        .borrow_mut()
+        .unreadable
+        .insert(f.ids[2].clone(), "some.error".into());
+    assert_eq!(f.run().r.unwrap()["failed"], json!(1));
+}
+
 #[test]
 fn a_run_fails_only_when_nobody_sees_that_nothing_works() {
     let refuse = |f: &F| {
