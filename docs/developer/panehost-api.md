@@ -116,8 +116,9 @@ server.
 The body may carry `session` and `account`, the kernel's ids of the agent's
 session and of its account (both or neither; ids only, never a secret). With
 them the pane host runs `i3cm-flotte-register` for the agent before the
-program starts (at most 10 s): it links the session to the account with the
-token in the agent's home. The program starts either way. The answer says how
+program starts (the start waits at most 10 s): it links the session to the account with the
+token in the agent's home. While someone else holds the session it tries again, for about two
+minutes, beside the program. The program starts either way. The answer says how
 it went:
 
 ```json
@@ -125,8 +126,8 @@ it went:
 ```
 
 `reason` is `no_account` (no ids given), `no_token` (no token file),
-`unreachable` (no kernel address, or the kernel did not answer) or `refused`
-(the kernel refused the link). The token never appears in an answer or a log.
+`unreachable` (no kernel address, or the kernel did not answer), `refused`
+(the kernel refused the link) or `pending` (not done after 10 s; it goes on). The token never appears in an answer or a log.
 
 ### Session record
 

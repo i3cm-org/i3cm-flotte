@@ -100,6 +100,15 @@ token comes from a secret file.
    - An enrolment waiting for its turn is kept by session, part and number. Before the drone takes
      it up it reads the session, and drops the job without a report when the part carries another
      one by then.
+   - **An object someone holds.** When the kernel answers `lock.held` or `order.retry`, someone else
+     holds the session, the agent or the fleet this moment, the module's schedule for example. The
+     drone goes on with other jobs and makes the same call again, with the same key, after 1, 2 and
+     4 s, then every 5 s. A claim: while the job is open, an input for 20 s at most (the kernel may
+     take 10 s to answer, and an input lives 30 s). A report: for 150 s; then the log says `given
+     up`, and the job ends as `unknown` **although it was carried out: look into the pane before you
+     repeat it**. After a report that came late the drone reports the session's state anew. For
+     `order.retry` the drone's client repeats a call up to three times by itself first, which can
+     take over half a minute and holds up the jobs of that event stream.
    - **A lost answer to a claim.** The kernel does not keep the answer of `claimJob` (it carries
      the input or the sealed code). When the answer gets lost on its way, the repeated claim gets
      `idempotency.secret_result`: the drone carries out a start or a stop all the same (a start only
@@ -169,6 +178,9 @@ while the round lasts, the drone refreshes all locks it holds every 4 minutes). 
 
 - **It has the pane host remove** the agent's tmux server, home and slot. An agent the pane host does
   not know counts as removed. Then it tells the module, which deletes the session and the agent.
+- **When someone else holds the agent** as the drone reports the removal, it keeps its lock and reports
+  again after 1, 2, 4 and 8 s. Then it leaves the removal to a later round; this counts as no failed
+  attempt.
 - **When that fails** it reports the attempt to the kernel and lets go; it does not try again by
   itself. The kernel gives the removal out again after 60, 120, 240 and 480 s. After the fifth failed
   attempt, about 15 minutes, or at once when the pane host refuses the request as invalid, the
@@ -212,14 +224,15 @@ pane host that knows no such agents, ends them.
 > agents' tokens in them. Do this only when the old host is gone for good, or remove the homes there
 > by hand. End the tokens of accounts the module did not make: those accounts stay active.
 
-On SIGTERM a running redemption is abandoned: the drone does not wait, the job stays claimed and
+On SIGTERM the drone first makes the reports it still remembers, for 5 seconds at most together with
+the locks it gives back. A running redemption is abandoned: the drone does not wait, the job stays claimed and
 ages in the kernel, and the pane host's enrolment tool still runs to its end (at most 30 s).
 
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
-| 0 | ended by SIGTERM or SIGINT (a container stop): at once, but for the locks of removals it left for a later round, which it gives back (5 seconds at most); a job it claimed and did not report ages in the kernel |
+| 0 | ended by SIGTERM or SIGINT (a container stop): at once, but for the locks of removals it left for a later round, which it gives back, and the reports it still remembers (5 seconds at most); a job it claimed and did not report ages in the kernel |
 | 2 | wrong arguments |
 | 3 | no fleet: the account is bound to none (or to several and `I3CM_FLOTTE_FLEET` is missing), the fleet is bound to another drone, or it is retired (also while running) |
 | 4 | no token accepted: missing or unreadable file, a file others can read, an account that is not a drone, or a token the kernel refuses (also while running, when reading the token file again brings no accepted token) |
@@ -239,7 +252,8 @@ docker build -f image/Dockerfile.drone --target test .   # tests only
 
 When the drone starts a session it passes the pane host the ids of the session and of the agent's
 account (from the job it claimed; ids, no secrets). The pane host lets the agent register its pane
-with its own token before the program starts; a start takes up to 25 s for that. If the agent is
+with its own token before the program starts; a start takes up to 25 s for that. While someone holds the
+session the reason is `pending`: the registration goes on beside the program for about two minutes. If the agent is
 not registered, the session runs anyway and the drone writes one line to its log (`not registered`
 with the reason); the page shows "not registered". Give the pane host `--kernel` (or
 `I3CM_FLOTTE_KERNEL`) and enrol each agent as described in [panehost.md](panehost.md). In the

@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -70,7 +71,8 @@ ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 SERVER_RE = re.compile(r"https?://[!-~]{1,200}")
 TENANT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 REGISTER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "register.py")
-REGISTER_TIMEOUT = 10.0
+REGISTER_TIMEOUT = 10.0        # how long the start of the agent's program waits for the registration
+REGISTER_LIVES = 300.0         # it goes on beside the program, while the session is held, for so long
 ENROLL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "enroll.py")
 ENROLL_TIMEOUT = 30.0
 ENROLL_KILLED = 124            # the enroller did not end within its time: the outcome is open, not a refusal
@@ -224,18 +226,33 @@ class PaneHost:
         return env
 
     def _register(self, tm: AgentTmux, session, account) -> tuple[bool, str | None]:
-        """Let the agent register its pane (see ``register.py``). Never raises; never sees the token."""
+        """Let the agent register its pane (see ``register.py``). Never raises; never sees the token.
+        A registration that has to wait longer than the start may, because someone holds the session,
+        is ``pending``: it goes on by itself, and ends with the agent."""
         if session is None or account is None:
             return False, "no_account"
         if not self.kernel:
             return False, "unreachable"
         argv = [sys.executable, "-I", "-B", REGISTER, "--session", session, "--account", account]
+        answers: queue.SimpleQueue = queue.SimpleQueue()
+
+        def run():
+            try:
+                answers.put(self._registered(tm.agent.run(argv, tm.env(), REGISTER_LIVES).stdout))
+            except (subprocess.TimeoutExpired, OSError):
+                answers.put((False, "unreachable"))
+
+        threading.Thread(target=run, daemon=True).start()
         try:
-            proc = tm.agent.run(argv, tm.env(), REGISTER_TIMEOUT)
-        except (subprocess.TimeoutExpired, OSError):
-            return False, "unreachable"
+            return answers.get(timeout=REGISTER_TIMEOUT)
+        except queue.Empty:
+            return False, "pending"
+
+    @staticmethod
+    def _registered(printed: bytes) -> tuple[bool, str | None]:
+        """What ``register.py`` printed."""
         try:
-            answer = json.loads(proc.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
+            answer = json.loads(printed.decode("utf-8", "replace").strip().splitlines()[-1])
         except (ValueError, IndexError):
             return False, "unreachable"
         if not isinstance(answer, dict):

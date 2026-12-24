@@ -24,7 +24,8 @@ fn usage() -> ! {
     std::process::exit(EXIT_USAGE)
 }
 
-/// The drone, once it is registered: whoever ends the process gives its locks free first.
+/// The drone, once it is registered: whoever ends the process gives its locks free and makes its
+/// remembered reports first.
 static DRONE: OnceLock<Arc<Drone>> = OnceLock::new();
 /// How long the end waits for that.
 const LET_GO: Duration = Duration::from_secs(5);
@@ -34,7 +35,8 @@ fn end(stop: Stop) -> ! {
     exit(stop.code())
 }
 
-/// Gives the removals the drone left alone free, for at most [`LET_GO`], and ends the process.
+/// Gives the removals the drone left alone free and makes the remembered reports, for at most
+/// [`LET_GO`], and ends the process.
 fn exit(code: i32) -> ! {
     if let Some(drone) = DRONE.get() {
         let (done, wait) = channel();
@@ -47,7 +49,8 @@ fn exit(code: i32) -> ! {
     std::process::exit(code)
 }
 
-/// SIGTERM and SIGINT end the drone with exit code 0, at once but for locks it gives back. As PID 1 of a container a process
+/// SIGTERM and SIGINT end the drone with exit code 0, at once but for locks it gives back
+/// and reports it still remembers. As PID 1 of a container a process
 /// gets no default action for these signals, so without this a stop would wait for SIGKILL. The
 /// signals are blocked in every thread and taken by one thread with `sigwait`; the drone keeps
 /// nothing else that needs saving (a job it claimed and did not report ages in the kernel; a code being
@@ -163,6 +166,15 @@ fn main() {
         loop {
             std::thread::sleep(DEFERRED_EVERY);
             pacer.retry_deferred();
+            pacer.retry_claims();
+        }
+    });
+    // reports of jobs whose objects were held; not behind a job that is being carried out
+    let reporter = drone.clone();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(DEFERRED_EVERY);
+            reporter.retry_reports();
         }
     });
     // the safety net: both filters read whole, the fleet looked at, and the removals of agents

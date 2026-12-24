@@ -826,6 +826,7 @@ class FakeKernel:
     def __init__(self):
         self.requests: list[tuple[str, str, dict, object]] = []
         self.status = 200
+        self.held = 0  # so many links are refused because someone holds the session
         self.redeem: tuple[int, dict] = (401, {"error_id": "invitation.unknown"})
         self.on_redeem = None
         self.broken = False
@@ -841,6 +842,9 @@ class FakeKernel:
                 kernel.requests.append((self.command, self.path, {k.lower(): v for k, v in self.headers.items()}, body))
                 if self.path == "/v1/objects/batch":
                     status, out = 200, {"objects": [{"id": SESSION_ID, "references": {}}]}
+                elif self.path == "/v1/orders" and kernel.held > 0:
+                    kernel.held -= 1
+                    status, out = 409, {"error_id": ("lock.held", "order.retry")[kernel.held % 2]}
                 elif self.path == "/v1/orders":
                     status, out = kernel.status, ({"created": []} if kernel.status == 200
                                                   else {"error_id": "flotte.managed"})
@@ -935,6 +939,42 @@ class Registration(unittest.TestCase):
         self.assertEqual(env["I3CM_TENANT"], "acme")
         self.assertEqual(env["I3CM_TOKEN_FILE"], os.path.join(self.ph.home("alpha"), ".config", "i3cm", "token"))
         self.assertNotIn(CANARY, "".join(env.values()))
+
+    def orders(self) -> int:
+        return len([r for r in self.kernel.requests if r[1] == "/v1/orders"])
+
+    def test_a_held_session_is_waited_for(self):
+        self.create()
+        _write_token(self.ph.home("alpha"), CANARY)
+        self.kernel.held = 2
+        out = self.restart(session=SESSION_ID, account=ACCOUNT_ID)
+        self.assertEqual(out["registered"], True, out)
+        self.assertEqual(self.orders(), 3)
+
+    def test_a_session_held_for_longer_does_not_hold_up_the_program(self):
+        self.create()
+        _write_token(self.ph.home("alpha"), CANARY)
+        self.kernel.held = 4
+        began = time.monotonic()
+        out = self.restart(session=SESSION_ID, account=ACCOUNT_ID)
+        self.assertEqual((out["registered"], out["reason"]), (False, "pending"))
+        self.assertLess(time.monotonic() - began, 13)
+        self.assertTrue(out["paneRef"])
+        self.assertTrue(wait_for(lambda: self.orders() == 5, 12), "it goes on beside the program")
+        # the last one was taken: no other follows
+        time.sleep(1.5)
+        self.assertEqual(self.orders(), 5)
+
+    def test_a_waiting_registration_ends_with_the_agent(self):
+        self.create()
+        _write_token(self.ph.home("alpha"), CANARY)
+        self.kernel.held = 100
+        out = self.restart(session=SESSION_ID, account=ACCOUNT_ID)
+        self.assertEqual(out["reason"], "pending")
+        self.assertEqual(self.ph.call("DELETE", "/v1/agents/alpha")[0], 200)
+        before = self.orders()
+        time.sleep(7)  # the next try was due 15 s after the first one
+        self.assertEqual(self.orders(), before)
 
     def test_refused_and_unreachable(self):
         self.create()

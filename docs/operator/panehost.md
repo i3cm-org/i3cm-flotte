@@ -180,7 +180,7 @@ Each agent has a token of its own in `~/.config/i3cm/token` in its home (directo
 `i3cm-flotte-register` in the agent's home with the agent's environment; it links the agent's
 session to the agent's own account with that token. Then the kernel shows the pane. The result is
 in the answer to the start (`registered`, and `reason`: `no_account`, `no_token`, `unreachable`,
-`refused`), never the token. The agent's program gets `I3CM_SERVER`, `I3CM_TENANT` and
+`refused`, or `pending` while it still waits for a session someone holds), never the token. The agent's program gets `I3CM_SERVER`, `I3CM_TENANT` and
 `I3CM_TOKEN_FILE` (the path, not the token).
 
 There are two ways to give an agent its token: a code delivered on the page "Manage fleets",

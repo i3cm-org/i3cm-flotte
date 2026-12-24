@@ -81,8 +81,19 @@ pub const KEYS_SETTLE: Duration = Duration::from_secs(1);
 pub const RETRY_MAX: Duration = Duration::from_secs(30);
 /// At most one enrolment job is taken per this time (the gateway counts redemptions per address).
 pub const ENROLL_EVERY: Duration = Duration::from_secs(15);
-/// How often deferred enrolment jobs are looked at again.
+/// How often deferred enrolment jobs, and calls put off, are looked at again.
 pub const DEFERRED_EVERY: Duration = Duration::from_secs(1);
+/// A claim or report that met an object someone else holds is made again after 1, 2 and 4 s, then
+/// every so many seconds.
+pub const PUT_OFF_S: [u32; 4] = [1, 2, 4, 5];
+/// An input is claimed again up to this time after the first try. The kernel answers after about
+/// 10 s at the latest when it waits for a row, and the module takes an input within 30 s.
+pub const KEYS_PUT_OFF_S: u32 = 20;
+/// A report is made again up to this time after the first try: longer than a run of the module's
+/// schedule that was cut off keeps its locks, and well before the module takes no report any more.
+pub const REPORT_PUT_OFF_S: u32 = 150;
+/// A report of a removal is made again after so many seconds each, while the drone holds the lock.
+pub const WIPE_REPORT_S: [u32; 4] = [1, 2, 4, 8];
 /// The filter of sessions whose agent is to be removed, as the lock names it.
 pub const WIPES_FILTER: &str = "@flotte:wipes";
 /// Removals carried out per reconcile, one after the other.
@@ -392,6 +403,58 @@ pub const SECRET_RESULT: &str = "idempotency.secret_result";
 /// The outcome of a job whose claim's answer got lost: this drone carried nothing out.
 pub const NOT_DELIVERED: &str = "not_delivered";
 
+/// Whether the call met an object someone else holds or is writing this moment: it did nothing, the
+/// kernel keeps no answer for its key, and the same call goes through a little later. The client
+/// repeats `order.retry` itself a few times and then gives it as trouble of the infrastructure.
+fn passing(e: &Error) -> bool {
+    match e {
+        Error::Infra(m) => m.starts_with("HTTP 409 order.retry"),
+        e => e.error_id() == "lock.held",
+    }
+}
+
+/// The object an answer `lock.held` names.
+fn held_object(e: &Error) -> Option<&str> {
+    match e {
+        Error::Refused { params, .. } => params.get("id").and_then(Value::as_str),
+        _ => None,
+    }
+}
+
+/// A call that met a held object, to be made again.
+#[derive(Debug)]
+struct PutOff {
+    requested_at: String,
+    first: Instant,
+    due: Instant,
+    tries: usize,
+}
+
+impl PutOff {
+    fn new(key: &JobKey, now: Instant) -> PutOff {
+        PutOff {
+            requested_at: key.requested_at.clone(),
+            first: now,
+            due: now,
+            tries: 0,
+        }
+    }
+
+    fn again(&mut self, second: Duration) {
+        let n = self.tries.min(PUT_OFF_S.len() - 1);
+        self.due = Instant::now() + second * PUT_OFF_S[n];
+        self.tries += 1;
+    }
+}
+
+/// A report that met a held object: its outcome, and whether a thread is making it now.
+#[derive(Debug)]
+struct Remembered {
+    put_off: PutOff,
+    outcome: Value,
+    in_call: bool,
+}
+
 /// Whether an error says that the job was replaced under the drone.
 pub fn is_conflict(error_id: &str) -> bool {
     matches!(error_id, "flotte.job_taken" | "flotte.job_closed")
@@ -502,6 +565,8 @@ enum Answer {
     /// an earlier call with the same key went through, and its answer is not given again
     Lost,
     Conflict,
+    /// someone else holds an object the call needs: later, with the same key
+    Held,
     Failed,
 }
 
@@ -747,6 +812,12 @@ pub struct Drone {
     held: Mutex<HeldLocks>,
     /// how long a removal's lock is held before it is refreshed
     wipe_refresh: Duration,
+    /// claims that met a held object
+    claims: Mutex<BTreeMap<Slot, PutOff>>,
+    /// reports that met a held object
+    reports: Mutex<BTreeMap<Slot, Remembered>>,
+    /// one second of the waits for held objects (shorter in tests)
+    second: Duration,
 }
 
 /// Lists the ids of a type's objects, page by page.
@@ -925,6 +996,9 @@ impl Drone {
             enrolments_in: Mutex::new(Some(enrolments_in)),
             held: Mutex::new(HeldLocks::default()),
             wipe_refresh: WIPE_REFRESH_EVERY,
+            claims: Mutex::new(BTreeMap::new()),
+            reports: Mutex::new(BTreeMap::new()),
+            second: Duration::from_secs(1),
         })
     }
 
@@ -1156,6 +1230,10 @@ impl Drone {
                     lock(&self.book).succeeded(&key.session);
                     return Answer::Lost;
                 }
+                Err(e) if passing(&e) => {
+                    log(&format!("{op} {key}: {}; later", e.error_id()));
+                    return Answer::Held;
+                }
                 Err(e) if e.error_id() == "version.changed" => {
                     let read = self
                         .read_session(&key.session)
@@ -1189,7 +1267,20 @@ impl Drone {
     /// the answer got lost on its way. The kernel never gives it again (it carries the input or
     /// the sealed code), so nothing is typed and nothing redeemed.
     fn claim(&self, key: &JobKey) -> Result<Option<Value>, Next> {
-        match self.job_call("claimJob", key, key.claim_body(), &key.claim_key()) {
+        let first = Instant::now();
+        let answer = self.job_call("claimJob", key, key.claim_body(), &key.claim_key());
+        {
+            let mut claims = lock(&self.claims);
+            if matches!(answer, Answer::Held) {
+                claims
+                    .entry(key.slot())
+                    .or_insert_with(|| PutOff::new(key, first))
+                    .again(self.second);
+                return Err(Next::Done);
+            }
+            claims.remove(&key.slot());
+        }
+        match answer {
             Answer::Ok(v) => {
                 lock(&self.book).taken(key);
                 Ok(Some(v))
@@ -1199,30 +1290,131 @@ impl Drone {
                 Ok(None)
             }
             Answer::Conflict => Err(Next::Reread),
-            Answer::Failed => Err(Next::Done),
+            Answer::Held | Answer::Failed => Err(Next::Done),
         }
     }
 
-    fn report(&self, key: &JobKey, outcome: Value) -> Next {
-        let done = outcome
-            .get("outcome")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        match self.job_call(
-            "reportJob",
-            key,
-            key.report_body(outcome),
-            &key.report_key(&done),
-        ) {
-            Answer::Ok(_) => {
-                if key.part == Part::Screen {
-                    lock(&self.book).taken(key);
-                }
-                Next::Done
+    /// Claims again what met a held object, once it is due and while the session still carries the
+    /// job open, and carries it out; an input only within [`KEYS_PUT_OFF_S`].
+    pub fn retry_claims(&self) {
+        let now = Instant::now();
+        let keys: Vec<JobKey> = lock(&self.claims)
+            .iter()
+            .filter(|(_, p)| p.due <= now)
+            .map(|((session, part, seq), p)| JobKey {
+                session: session.clone(),
+                part: *part,
+                seq: *seq,
+                requested_at: p.requested_at.clone(),
+            })
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        let Some(sessions) = self.read_sessions(&keys) else {
+            return;
+        };
+        let (keep, mut dropped) = sift(&keys, &sessions, &["open"]);
+        let (late, keep): (Vec<PartView>, Vec<PartView>) = keep.into_iter().partition(|v| {
+            v.kind == "keys"
+                && lock(&self.claims)
+                    .get(&v.key.slot())
+                    .is_some_and(|p| p.first.elapsed() >= self.second * KEYS_PUT_OFF_S)
+        });
+        dropped.extend(late.into_iter().map(|v| v.key));
+        for k in dropped {
+            log(&format!("claimJob {k}: given up; nothing was carried out"));
+            lock(&self.claims).remove(&k.slot());
+        }
+        for v in keep {
+            if self.handle_part(&v) == Next::Reread {
+                self.after_conflict(&v.key.session);
             }
+        }
+    }
+
+    /// Reports a job's outcome. When the module's objects are held just now, the report is
+    /// remembered and made again ([`Drone::retry_reports`]): what was done must not end as
+    /// "unknown", or somebody types it twice.
+    fn report(&self, key: &JobKey, outcome: Value) -> Next {
+        let first = Instant::now();
+        match self.report_once(key, &outcome) {
+            Answer::Ok(_) => Next::Done,
             Answer::Conflict => Next::Reread,
             Answer::Lost | Answer::Failed => Next::Done,
+            Answer::Held => {
+                // a snapshot stays open until it is reported: not taken a second time
+                lock(&self.book).taken(key);
+                let mut put_off = PutOff::new(key, first);
+                put_off.again(self.second);
+                let r = Remembered {
+                    put_off,
+                    outcome,
+                    in_call: false,
+                };
+                lock(&self.reports).insert(key.slot(), r);
+                Next::Done
+            }
+        }
+    }
+
+    fn report_once(&self, key: &JobKey, outcome: &Value) -> Answer {
+        let done = outcome.get("outcome").and_then(Value::as_str).unwrap_or("");
+        let answer = self.job_call(
+            "reportJob",
+            key,
+            key.report_body(outcome.clone()),
+            &key.report_key(done),
+        );
+        if key.part == Part::Screen && matches!(answer, Answer::Ok(_)) {
+            lock(&self.book).taken(key);
+        }
+        answer
+    }
+
+    /// Makes the remembered reports that are due again, each with its own key; when the drone
+    /// ends, all of them.
+    pub fn retry_reports(&self) {
+        let all = lock(&self.held).ending;
+        let due: Vec<(JobKey, Value)> = lock(&self.reports)
+            .iter_mut()
+            .filter(|(_, r)| !r.in_call && (all || r.put_off.due <= Instant::now()))
+            .map(|((session, part, seq), r)| {
+                r.in_call = true;
+                let key = JobKey {
+                    session: session.clone(),
+                    part: *part,
+                    seq: *seq,
+                    requested_at: r.put_off.requested_at.clone(),
+                };
+                (key, r.outcome.clone())
+            })
+            .collect();
+        for (key, outcome) in due {
+            let answer = self.report_once(&key, &outcome);
+            let mut reports = lock(&self.reports);
+            if matches!(answer, Answer::Held)
+                && let Some(r) = reports.get_mut(&key.slot())
+                && r.put_off.first.elapsed() < self.second * REPORT_PUT_OFF_S
+            {
+                r.in_call = false;
+                r.put_off.again(self.second);
+                continue;
+            }
+            reports.remove(&key.slot());
+            drop(reports);
+            match answer {
+                Answer::Ok(_) => {
+                    log(&format!("reportJob {key}: taken late"));
+                    // what the listing saw meanwhile may have been refused or overtaken: the next
+                    // one reports the state anew
+                    if let Some(a) = lock(&self.agents).get_mut(&key.session) {
+                        a.debounce = Debounce::default();
+                    }
+                }
+                Answer::Conflict => self.after_conflict(&key.session),
+                _ => log(&format!("reportJob {key}: given up")),
+            }
         }
     }
 
@@ -1665,11 +1857,16 @@ impl Drone {
         }
     }
 
-    /// Before the drone ends: gives the removals it left alone free and takes no more. The lock of
-    /// the removal it is at stays: nobody knows how far that one came.
+    /// Before the drone ends: gives the removals it left alone free and takes no more, then makes
+    /// the remembered reports until each is answered; whoever calls it waits only so long. The lock
+    /// of the removal it is at stays: nobody knows how far that one came.
     pub fn let_go(&self) {
         lock(&self.held).ending = true;
         self.release_left();
+        while !lock(&self.reports).is_empty() {
+            self.retry_reports();
+            std::thread::sleep(self.second / 2);
+        }
     }
 
     /// One removal under its lock: has the pane host remove the agent's home and reports it to
@@ -1709,12 +1906,25 @@ impl Drone {
             return Wiped::Settled;
         }
         let key = idempotency_key(&["flotte", "reportWipe", session, &requested_at]);
-        let r = self.op_with(
-            "reportWipe",
-            json!({ "session": session }),
-            &key,
-            Some(&g.lock),
-        );
+        let report = || {
+            self.op_with(
+                "reportWipe",
+                json!({ "session": session }),
+                &key,
+                Some(&g.lock),
+            )
+        };
+        // someone else holds the agent, the fleet or its account: the home is gone, the drone's own
+        // lock stands (refreshed meanwhile), and the report goes through a little later
+        let others = |e: &Error| passing(e) && held_object(e) != Some(session.as_str());
+        let mut r = report();
+        for s in WIPE_REPORT_S {
+            if !r.as_ref().is_err_and(others) {
+                break;
+            }
+            std::thread::sleep(self.second * s);
+            r = report();
+        }
         let e = match r {
             Ok(_) => {
                 log(&format!("removal {session}: done"));
@@ -1727,8 +1937,10 @@ impl Drone {
         match e.error_id() {
             // no removal hangs there any more
             "flotte.job_closed" => return Wiped::LeftAlone,
-            // the lock ran out and someone else holds the session
-            "lock.held" => {}
+            // still held: a later round removes the home, which is gone, and reports again
+            _ if others(&e) => return Wiped::LeftAlone,
+            // the drone's own lock ran out, which the kernel counted
+            "lock.held" | "lock.expired" => {}
             // reported already, or a refusal the kernel hides: the session tells which
             _ if status_of(&e) == Some(404) => match self.read_session(session) {
                 Ok(None) => {
@@ -2442,8 +2654,15 @@ mod tests {
         jobs_closed: bool,
         /// the kernel does not give the answer to a claim again
         claims_lost: bool,
-        /// the next answers of `reportWipe`; then success
+        /// the next answers of `reportWipe`; then success. A word after the error id is the
+        /// object it names
         reports: Vec<(u16, &'static str)>,
+        /// the next answers of `claimJob` and `reportJob`, by session; then success
+        jobs: Vec<(&'static str, &'static str, u16, &'static str)>,
+        /// what a claim is answered with, when given
+        claim: Value,
+        /// the session as it is read, when given
+        objects: Option<Value>,
         /// the next answers of `fail`; then a counted attempt
         fails: Vec<(u16, &'static str)>,
         /// sessions cannot be read once a report came
@@ -2453,7 +2672,14 @@ mod tests {
 
     impl Script {
         fn answer(&mut self, r: Seen) -> (u16, Value) {
-            let refused = |status: u16, id: &str| (status, json!({ "error_id": id }));
+            let refused = |status: u16, text: &str| {
+                let (id, object) = text.split_once(' ').unwrap_or((text, ""));
+                let mut e = json!({ "error_id": id });
+                if !object.is_empty() {
+                    e["params"] = json!({ "id": object });
+                }
+                (status, e)
+            };
             let line = r.line.clone();
             let body = r.body.clone();
             self.seen.push(r);
@@ -2472,6 +2698,13 @@ mod tests {
                     200,
                     json!({ "lock": lock, "mode": "write", "objects": [s], "expires": "t" }),
                 );
+            }
+            if let Some(o) = self
+                .objects
+                .as_ref()
+                .filter(|_| line == "POST /v1/objects/batch")
+            {
+                return (200, json!({ "objects": [o], "missing": [] }));
             }
             if line == "POST /v1/objects/batch" {
                 let reported = self.seen.iter().any(|s| s.line.ends_with("/reportWipe"));
@@ -2502,6 +2735,17 @@ mod tests {
             if let Some(s) = line.strip_prefix("DELETE /v1/locks/lk-") {
                 self.held.remove(s);
                 return (200, json!({}));
+            }
+            if let Some(i) = self
+                .jobs
+                .iter()
+                .position(|(op, s, _, _)| line.ends_with(op) && body["job"] == json!(s))
+            {
+                let (_, _, status, id) = self.jobs.remove(i);
+                return refused(status, id);
+            }
+            if line.ends_with("/ops/claimJob") && !self.claim.is_null() {
+                return (200, self.claim.clone());
             }
             if line.ends_with("/ops/claimJob") && self.claims_lost {
                 return refused(409, SECRET_RESULT);
@@ -2657,6 +2901,9 @@ mod tests {
             enrolments_in: Mutex::new(Some(enrolments_in)),
             held: Mutex::new(HeldLocks::default()),
             wipe_refresh: WIPE_REFRESH_EVERY,
+            claims: Mutex::new(BTreeMap::new()),
+            reports: Mutex::new(BTreeMap::new()),
+            second: Duration::from_secs(1),
         }
     }
 
@@ -2783,7 +3030,13 @@ mod tests {
             ),
             (
                 "the lock is someone else's",
-                (409, "lock.held"),
+                (409, "lock.held s1"),
+                false,
+                vec![LOCKS, REPORT, LOCKS],
+            ),
+            (
+                "the drone's lock ran out",
+                (409, "lock.expired"),
                 false,
                 vec![LOCKS, REPORT, LOCKS],
             ),
@@ -3071,5 +3324,203 @@ mod tests {
         t.done();
         assert!(!t.ready(t0 + Duration::from_secs(14)));
         assert!(t.ready(t0 + ENROLL_EVERY));
+    }
+
+    /// A drone whose waits are short: a second takes 10 ms.
+    fn quick(base: &str, socket: &std::path::Path, sessions: &[&str]) -> Drone {
+        let mut d = drone_at(base, socket, sessions);
+        d.client.backoff = Duration::ZERO;
+        d.second = Duration::from_millis(10);
+        d
+    }
+
+    fn calls(shared: &Mutex<Script>, op: &str) -> Vec<Seen> {
+        let seen = &lock(shared).seen;
+        let of = |s: &&Seen| s.line.ends_with(op);
+        seen.iter().filter(of).cloned().collect()
+    }
+
+    /// Runs the pace the drone's threads keep, until `done` or five seconds have passed.
+    fn pace(d: &Drone, done: impl Fn() -> bool) {
+        let began = Instant::now();
+        while !done() && began.elapsed() < Duration::from_secs(5) {
+            d.retry_claims();
+            d.retry_reports();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// While someone else holds the agent the home stays removed, the drone keeps its lock and
+    /// reports again with the same key; nothing counts as a failed attempt.
+    #[test]
+    fn a_removal_waits_for_an_agent_someone_else_holds() {
+        for held in ["lock.held a1", "lock.held", "order.retry"] {
+            let (socket, asked) = pane_host(vec![(200, "")], Duration::ZERO);
+            // the client repeats `order.retry` itself, several times a call
+            let n = if held == "order.retry" { 9 } else { 2 };
+            let (base, shared) = kernel(Script {
+                reports: vec![(409, held); n],
+                ..due(&["s1"])
+            });
+            quick(&base, &socket, &["s1"]).run_wipes();
+            let reports = calls(&shared, "/ops/reportWipe");
+            assert_eq!(reports.len(), n + 1, "{held}");
+            for r in &reports {
+                assert_eq!(r.headers["i3cm-lock"], "lk-s1");
+                assert_eq!(
+                    r.headers["idempotency-key"],
+                    reports[0].headers["idempotency-key"]
+                );
+            }
+            assert!(calls(&shared, "/fail").is_empty(), "{held}");
+            assert_eq!(lock(&asked).len(), 1);
+        }
+        // held for longer: left alone, its lock given back at the end, and still no attempt counted
+        let (socket, _) = pane_host(vec![(200, "")], Duration::ZERO);
+        let (base, shared) = kernel(Script {
+            reports: vec![(409, "lock.held a1"); 20],
+            ..due(&["s1"])
+        });
+        let d = quick(&base, &socket, &["s1"]);
+        d.run_wipes();
+        assert_eq!(calls(&shared, "/ops/reportWipe").len(), 5);
+        assert!(calls(&shared, "/fail").is_empty());
+        assert_eq!(calls(&shared, "DELETE /v1/locks/lk-s1").len(), 1);
+        assert!(
+            lock(&d.agents).contains_key("s1"),
+            "the agent is still there"
+        );
+    }
+
+    /// A report that meets a held session is made again with the same key and body, while the
+    /// drone goes on with other agents; the agent's state is then reported anew.
+    #[test]
+    fn a_report_waits_for_a_held_session_and_holds_up_nobody() {
+        const REPORT_JOB: &str = "/ops/reportJob";
+        let (socket, asked) = pane_host(vec![(404, "not_found"); 3], Duration::ZERO);
+        let (base, shared) = kernel(Script {
+            jobs: vec![(REPORT_JOB, S, 409, "lock.held x"); 6],
+            ..Script::default()
+        });
+        let d = quick(&base, &socket, &[S, "s2"]);
+        let stop = |id: &str| {
+            let mut s = session(Some((1, "open", "stop", "t")), None);
+            s["id"] = json!(id);
+            s
+        };
+        d.handle_session(&stop(S), &[Part::Run]);
+        assert_eq!(calls(&shared, REPORT_JOB).len(), 1, "it did not wait");
+        d.handle_session(&stop("s2"), &[Part::Run]);
+        assert_eq!(calls(&shared, REPORT_JOB).len(), 2, "the other is served");
+        // read as open once more, late: not carried out again
+        d.handle_session(&stop(S), &[Part::Run]);
+        pace(&d, || lock(&d.reports).is_empty());
+        let all: Vec<Seen> = calls(&shared, REPORT_JOB)
+            .into_iter()
+            .filter(|r| r.body["job"] == json!(S))
+            .collect();
+        assert_eq!(all.len(), 7);
+        for r in &all {
+            assert_eq!(r.body, all[0].body);
+            assert_eq!(
+                r.headers["idempotency-key"],
+                all[0].headers["idempotency-key"]
+            );
+        }
+        assert_eq!(lock(&asked).len(), 2, "each stopped once");
+        assert_eq!(lock(&d.agents)[S].debounce.reported, None);
+        assert!(lock(&d.agents)["s2"].debounce.reported.is_some());
+    }
+
+    /// It ends: a report that never goes through is given up, and one answered otherwise too.
+    #[test]
+    fn a_report_is_not_made_for_ever() {
+        let (socket, _) = pane_host(Vec::new(), Duration::ZERO);
+        for (answers, most) in [
+            (vec![("/ops/reportJob", S, 409, "lock.held x"); 500], 60),
+            (
+                vec![
+                    ("/ops/reportJob", S, 409, "lock.held x"),
+                    ("/ops/reportJob", S, 400, "flotte.bad_report"),
+                ],
+                2,
+            ),
+        ] {
+            let (base, shared) = kernel(Script {
+                jobs: answers,
+                ..Script::default()
+            });
+            let d = quick(&base, &socket, &[S]);
+            d.handle_session(&session(Some((1, "open", "stop", "t")), None), &[Part::Run]);
+            pace(&d, || lock(&d.reports).is_empty());
+            assert!(lock(&d.reports).is_empty());
+            let n = calls(&shared, "/ops/reportJob").len();
+            assert!((2..=most).contains(&n), "{n}");
+        }
+    }
+
+    /// An orderly end makes the remembered reports at once.
+    #[test]
+    fn a_drone_that_ends_makes_its_remembered_reports() {
+        let (socket, _) = pane_host(Vec::new(), Duration::ZERO);
+        let (base, shared) = kernel(Script {
+            jobs: vec![("/ops/reportJob", S, 409, "lock.held x"); 2],
+            ..Script::default()
+        });
+        let mut d = quick(&base, &socket, &[S]);
+        d.second = Duration::from_millis(200);
+        d.handle_session(&session(Some((1, "open", "stop", "t")), None), &[Part::Run]);
+        d.let_go();
+        assert_eq!(calls(&shared, "/ops/reportJob").len(), 3);
+        assert!(lock(&d.reports).is_empty());
+    }
+
+    /// An input whose claim meets a held session is claimed again with the same key and typed
+    /// once; after its time, or when it is no longer open, not at all.
+    #[test]
+    fn an_input_waits_for_a_held_session_only_so_long() {
+        let keys = |state: &str| session(Some((1, state, "keys", "t")), None);
+        let script = |n: usize, state: &str| Script {
+            jobs: vec![("/ops/claimJob", S, 409, "lock.held x"); n],
+            claim: json!({ "payload": "ls", "enter": false, "paneRef": "%1" }),
+            objects: Some(keys(state)),
+            ..Script::default()
+        };
+        // held for a moment
+        let (socket, asked) = pane_host(vec![(200, "")], Duration::ZERO);
+        let (base, shared) = kernel(script(2, "open"));
+        let d = quick(&base, &socket, &[S]);
+        d.handle_session(&keys("open"), &[Part::Run]);
+        assert!(lock(&asked).is_empty());
+        pace(&d, || lock(&d.claims).is_empty());
+        let claims = calls(&shared, "/ops/claimJob");
+        assert_eq!(claims.len(), 3);
+        assert!(claims.iter().all(|c| c.headers["idempotency-key"]
+            == claims[0].headers["idempotency-key"]
+            && c.body == claims[0].body));
+        let typed = |asked: &Mutex<Vec<String>>| {
+            let lines = lock(asked);
+            lines.iter().filter(|l| l.contains("/text")).count()
+        };
+        assert_eq!(typed(&asked), 1);
+        // held for longer than an input lives
+        let (socket, asked) = pane_host(Vec::new(), Duration::ZERO);
+        let (base, shared) = kernel(script(500, "open"));
+        let d = quick(&base, &socket, &[S]);
+        d.handle_session(&keys("open"), &[Part::Run]);
+        pace(&d, || lock(&d.claims).is_empty());
+        let n = calls(&shared, "/ops/claimJob").len();
+        assert!((3..=8).contains(&n), "{n}");
+        std::thread::sleep(Duration::from_millis(100));
+        d.retry_claims();
+        assert_eq!(calls(&shared, "/ops/claimJob").len(), n);
+        assert_eq!(typed(&asked), 0);
+        // the module closed it meanwhile
+        let (base, shared) = kernel(script(500, "expired"));
+        let d = quick(&base, &socket, &[S]);
+        d.handle_session(&keys("open"), &[Part::Run]);
+        pace(&d, || lock(&d.claims).is_empty());
+        assert_eq!(calls(&shared, "/ops/claimJob").len(), 1);
+        assert_eq!(typed(&asked), 0);
     }
 }
