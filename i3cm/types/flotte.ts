@@ -131,7 +131,7 @@ export class Screen {
  * by their bare name. The attributes without the prefix and the ends `session` and `requestedBy`
  * are what jobs were before 0.5.0 (objects of their own): still declared for now so that
  * the upgrade can read and delete them, never written. */
-@ns("flotte") @requires(Session)
+@ns("flotte") @requires(Session) @noFreeze
 export class Job {
   @indexed jobKind!: Enum<"start" | "stop" | "keys" | "enroll" | "wipe">;
   @indexed jobState!: Enum<"open" | "claimed" | "done" | "failed" | "expired" | "unknown">;
@@ -171,7 +171,7 @@ export class Job {
 /** The snapshot job of a session: a part beside `flotte:Job`, so that a snapshot never waits for
  * an input or a start. Written by `showPane`, reported by the drone without a claim. The day's
  * count of snapshots of the session stays on it (`screenDay`, `screenCount`). */
-@ns("flotte") @requires(Session)
+@ns("flotte") @requires(Session) @noFreeze
 export class ScreenJob {
   @indexed screenState!: Enum<"open" | "done" | "failed">;
   screenSeq!: Int;
