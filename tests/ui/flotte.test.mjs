@@ -373,6 +373,28 @@ test("manage fleets: removing asks first, and a refused deletion of the account 
   assert.doesNotMatch(en, /curl/);
 });
 
+test("manage fleets: where a removal stands, and who can try a failed one again", async () => {
+  const shown = async (extra) => {
+    const { p } = fleetsPage({ "POST /v1/modules/flotte/ops/overview": { body: overview(agent({ state: "removing", account: null, ...extra })) } });
+    await settle(); await settle();
+    const row = find(p, "data-agent", A1);
+    assert.equal(find(row, "data-do", "remove"), null);
+    return row;
+  };
+  const wipe = { requestedAt: "2026-12-07T09:58:00.000Z", waiting: false, failed: null };
+  let row = await shown({ wipe });
+  assert.match(find(row, "data-removal", "running").textContent, /flotte-ui-removal-since 2 min/);
+  row = await shown({ wipe: { ...wipe, requestedAt: "2026-12-07T09:20:00.000Z", waiting: true } });
+  assert.match(find(row, "data-removal", "waiting").textContent, /flotte-ui-removal-since 40 min.*flotte-ui-removal-stuck/);
+  row = await shown({ wipe: { ...wipe, failed: { failedAt: "2026-12-07T09:59:00.000Z", attempts: 5, message: "pane host unreachable" } } });
+  const box = find(row, "data-removal", "failed");
+  assert.match(box.textContent, /flotte-ui-removal-failed pane host unreachable/);
+  assert.match(box.textContent, /flotte-ui-removal-retry/);
+  assert.equal(box.querySelector("button"), null, "resolved in the kernel's failure list only");
+  row = await shown({ wipe: null });
+  assert.equal(row.querySelector(".flotte-removal"), null);
+});
+
 test("manage fleets: a missing right or any other refusal shows no way out", async () => {
   globalThis.confirm = () => true;
   for (const [op, status, body] of [

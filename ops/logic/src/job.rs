@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The jobs of a session as parts of it. A session carries at most one `flotte:Job` (start, stop,
-//! keys, enroll, wipe) and at most one `flotte:ScreenJob` (snapshots). A new job overwrites a part
+//! keys, enroll) and at most one `flotte:ScreenJob` (snapshots). A new job overwrites a part
 //! whose job ended and counts its number (`jobSeq`, `screenSeq`) up; while the part stays
 //! attached, a job is the pair of session and number, and over time the triple with its
 //! `requestedAt`. Every attribute of a part carries its prefix (`job`, `screen`): filters on the
@@ -10,7 +10,8 @@ use serde_json::{Map, Value, json};
 
 use crate::rules::{self, JobState, JobTimes, Standing};
 use crate::{
-    JOB, SCREEN_JOB, SESSION, attr, attr_i64, attr_str, attr_time, first_ref, has_type, time,
+    JOB, SCREEN_JOB, SESSION, WIPE_FAILURE, WIPE_JOB, attr, attr_i64, attr_str, attr_time,
+    first_ref, has_type, time,
 };
 
 /// Which part of a session a job lives in.
@@ -260,6 +261,72 @@ pub fn references_to_text(session_id: &str, session: &Value, unseen: bool) -> (V
     }
     ops.extend(unlinks);
     (ops, moved)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The removal of an agent (`flotte:WipeJob`). While the part hangs at the session, the agent's home
+// still has to be removed; the kernel counts the attempts and attaches `flotte:WipeJobFailure` when
+// they are used up.
+
+/// A removal waiting at a session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Wipe {
+    /// `wipeRequestedAt` as written, for the drone's retry keys
+    pub requested_at: String,
+    pub requested: i64,
+    /// the open failure, when the removal failed for good
+    pub failed: Option<WipeFailure>,
+}
+
+/// What the kernel noted when it gave a removal up.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WipeFailure {
+    pub failed_at: String,
+    pub attempts: i64,
+    pub message: String,
+}
+
+impl Wipe {
+    /// Whether the removal does not get on: it has been open for longer than a working drone needs
+    /// for all its attempts, and it has not failed for good.
+    pub fn waiting(&self, now: i64) -> bool {
+        self.failed.is_none() && now - self.requested > rules::WIPE_WAITS_MS
+    }
+}
+
+/// The removal waiting at the session, as the handle reads it.
+pub fn wipe(session: &Value) -> Option<Wipe> {
+    if !has_type(session, WIPE_JOB) {
+        return None;
+    }
+    Some(Wipe {
+        requested_at: attr_str(session, WIPE_JOB, "wipeRequestedAt"),
+        requested: attr_time(session, WIPE_JOB, "wipeRequestedAt").unwrap_or(0),
+        failed: has_type(session, WIPE_FAILURE).then(|| WipeFailure {
+            failed_at: attr_str(session, WIPE_FAILURE, "failedAt"),
+            attempts: attr_i64(session, WIPE_FAILURE, "attempts").unwrap_or(0),
+            message: attr_str(session, WIPE_FAILURE, "message"),
+        }),
+    })
+}
+
+/// The operation that puts a removal at a session that has none: asked for at `at`, by the account
+/// `requester` if one is known.
+pub fn ask_wipe(session_id: &str, at: &str, requester: Option<&str>) -> Value {
+    json!({ "op": "attach", "id": session_id, "type": WIPE_JOB,
+        "values": { "wipeRequestedAt": at, "wipeRequester": requester } })
+}
+
+/// The operation that ends the job of a session whose agent is being removed, if it has not ended:
+/// the drone does nothing for it any more, and a late report comes too late.
+pub fn end_run(session_id: &str, session: &Value, now: i64) -> Option<Value> {
+    read(session, Part::Run).filter(|j| !rules::closed(j.state, j.times, now))?;
+    let mut end = json!({ "state": "expired", "closedAt": time::iso(now), "error": null });
+    // the account an enrolment was for is no input, but nobody needs it any more either
+    if let Some(m) = end.as_object_mut() {
+        m.extend(input_taken());
+    }
+    Some(update(session_id, Part::Run, end))
 }
 
 // ---------------------------------------------------------------------------------------------

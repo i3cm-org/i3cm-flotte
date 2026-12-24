@@ -187,6 +187,9 @@ pub const CLAIM_TIMEOUT_MS: i64 = 2 * 60_000;
 pub const LATE_REPORT_MS: i64 = 10 * 60_000;
 /// A job that ended stays on its session this long, then the schedule detaches it.
 pub const KEEP_MS: i64 = time::DAY_MS;
+/// A removal open this long without a failure does not get on: a working drone uses up all its
+/// attempts in about 15 minutes, and the kernel then says so itself.
+pub const WIPE_WAITS_MS: i64 = 30 * 60_000;
 /// A session `starting` this long without a start under way is set `stopped`.
 pub const STARTING_ORPHAN_MS: i64 = OPEN_TIMEOUT_MS + CLAIM_TIMEOUT_MS;
 

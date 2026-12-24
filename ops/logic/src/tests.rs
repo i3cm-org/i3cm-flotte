@@ -44,6 +44,29 @@ fn register(k: &Kernel, account: &str, session: &str) -> Result<Value, String> {
     )
 }
 
+/// The drone's lock on one waiting removal: (lock, session), or nothing.
+fn lock_wipe(k: &Kernel, drone: &str) -> Option<(String, String)> {
+    let r = ok(k.lock_by_filter(drone, "@flotte:wipes", 1, 300));
+    Some((
+        r["lock"].as_str()?.to_string(),
+        r["objects"][0].as_str()?.to_string(),
+    ))
+}
+
+fn report_wipe(k: &Kernel, drone: &str, lock: &str, session: &str) -> Result<Value, String> {
+    k.call_locked(drone, "reportWipe", json!({ "session": session }), lock)
+}
+
+/// The drone removes every home that waits, and reports it.
+fn wipe_all(k: &Kernel, drone: &str) -> usize {
+    let mut n = 0;
+    while let Some((lock, session)) = lock_wipe(k, drone) {
+        ok(report_wipe(k, drone, &lock, &session));
+        n += 1;
+    }
+    n
+}
+
 /// A job as the answers name it: the session and the job's number.
 type J = (String, i64);
 
@@ -252,6 +275,38 @@ impl T {
             .pane_keys(who, &self.account, &json!({ "keys": text, "enter": true }))
     }
 
+    fn remove(&self) -> Value {
+        ok(self.k.call(
+            &self.admin,
+            "removeAgent",
+            json!({ "agent": self.agent }),
+            Via::Request,
+        ))
+    }
+
+    /// The attributes of a part of the session, or `null`.
+    fn part(&self, t: &str) -> Value {
+        self.k
+            .w
+            .borrow()
+            .objs
+            .get(&self.session)
+            .and_then(|o| o.of(t).cloned())
+            .map_or(Value::Null, Value::Object)
+    }
+
+    /// One attempt of the drone that fails: it locks the session, reports and lets go.
+    fn wipe_fails(&self, is_final: bool) -> Value {
+        let (lock, session) = lock_wipe(&self.k, &self.drone).expect("a removal is due");
+        let r = ok(self.k.fail(
+            &self.drone,
+            &session,
+            &json!({ "type": "flotte:WipeJob", "message": "pane host unreachable", "final": is_final }),
+        ));
+        ok(self.k.release_lock(&self.drone, &lock));
+        r
+    }
+
     fn version(&self, id: &str) -> u64 {
         self.k.w.borrow().objs[id].version
     }
@@ -308,7 +363,7 @@ fn simulated_profiles_match_module_ts() {
         assert_eq!(&sim, rights, "{name}");
         checked += 1;
     }
-    assert_eq!(checked, 10);
+    assert_eq!(checked, 11);
 }
 
 /// The operations as `i3cm/module.ts` declares them match the table the code dispatches on, and
@@ -375,12 +430,12 @@ fn declarations_match_the_code() {
         .map(|o| format!("operation.grants_without_human {}", o.name))
         .collect();
     assert_eq!(expected, derived);
-    assert_eq!(derived.len(), 8);
+    assert_eq!(derived.len(), 9);
 }
 
 /// Only the module's own account deletes, and of the kernel's types only agent accounts, only in
-/// the room `flotte` (and so below it, in every fleet's `_accounts`). No other profile of the
-/// module carries `delete`.
+/// the room `flotte` (and so below it, in every fleet's `_accounts`). The one other profile of the
+/// module with `delete` resolves failures: it names nothing but the generated failure type.
 #[test]
 fn only_the_carrier_deletes_agent_accounts() {
     let ts = include_str!("../../../i3cm/module.ts");
@@ -395,6 +450,13 @@ fn only_the_carrier_deletes_agent_accounts() {
             profile = line[i + 9..].split('"').next().unwrap().to_string();
         }
         if !line.contains("sign: \"+\"") || !line.contains("\"delete\"") {
+            continue;
+        }
+        if profile == "failureAdmin" {
+            assert_eq!(
+                line.trim(),
+                "{ sign: \"+\", art: [\"read\", \"delete\"], types: [\"flotte:WipeJobFailure\"], room: \"root\" },"
+            );
             continue;
         }
         assert_eq!(profile, "system", "only the carrier deletes: {line}");
@@ -592,27 +654,24 @@ fn slots() {
         )),
         "flotte.unknown_profile"
     );
-    // removing a0: the slot is free once the drone has wiped the home and the schedule ran
-    let rm = ok(t.k.call(
+    // removing a0: the slot is free once the drone has removed the home and said so
+    ok(t.k.call(
         &t.admin,
         "removeAgent",
         json!({ "agent": s(&a0, "agent") }),
         Via::Request,
     ));
-    let job = jid(&rm);
-    ok(t.k.call(
-        &d,
-        "claimJob",
-        json!({ "job": job.0, "seq": job.1 }),
-        Via::Request,
-    ));
-    ok(t.k.call(
-        &d,
-        "reportJob",
-        json!({ "job": job.0, "seq": job.1, "outcome": "done" }),
-        Via::Request,
-    ));
     ok(t.k.schedule());
+    assert_eq!(
+        eid(t.k.call(
+            &t.admin,
+            "addAgent",
+            json!({ "fleet": f, "name": "a2", "profile": "shell" }),
+            Via::Request
+        )),
+        "flotte.no_slot"
+    );
+    assert_eq!(wipe_all(&t.k, &d), 1);
     let r = ok(t.k.call(
         &t.admin,
         "addAgent",
@@ -1362,20 +1421,8 @@ fn stop_ends_rights_exit_keeps_them() {
 #[test]
 fn failed_wipe_keeps_the_slot() {
     let t = T::new();
-    let rm = ok(t.k.call(
-        &t.admin,
-        "removeAgent",
-        json!({ "agent": t.agent }),
-        Via::Request,
-    ));
-    let job = jid(&rm);
-    ok(t.claim(&job));
-    ok(t.k.call(
-        &t.drone,
-        "reportJob",
-        json!({ "job": job.0, "seq": job.1, "outcome": "failed", "error": "rejected" }),
-        Via::Request,
-    ));
+    t.remove();
+    t.wipe_fails(true);
     ok(t.k.schedule());
     assert!(
         t.k.w.borrow().objs.contains_key(&t.agent),
@@ -1388,14 +1435,10 @@ fn failed_wipe_keeps_the_slot() {
         Via::Request,
     ));
     assert_eq!(r["slot"], json!(1), "slot 0 is not given out again");
-    // a second removal tries the wipe again
-    let rm2 = ok(t.k.call(
-        &t.admin,
-        "removeAgent",
-        json!({ "agent": t.agent }),
-        Via::Request,
-    ));
-    assert_eq!(jid(&rm2), (job.0.clone(), job.1 + 1));
+    // a second removal is no second way to try again
+    let from = t.order_count();
+    assert_eq!(t.remove()["state"], json!("failed"));
+    assert!(t.orders_since(from).is_empty());
 }
 
 #[test]
@@ -1952,8 +1995,7 @@ fn accounts_of_the_module() {
         "the account is deleted, not switched off"
     );
     assert!(!audited(&t.k, "agent.deactivate"));
-    t.drone_does("wipe", "", None);
-    ok(t.k.schedule());
+    assert_eq!(wipe_all(&t.k, &t.drone), 1);
     let w = t.k.w.borrow();
     assert!(
         !w.objs.contains_key(&session),
@@ -2155,7 +2197,7 @@ fn every_hook_of_module_ts_refuses_all_but_the_registration() {
             "flotte:Agent" => json!(t.agent),
             "flotte:Session" => json!(t.session),
             "flotte:Screen" => json!(screen),
-            "flotte:Job" | "flotte:ScreenJob" => json!(job),
+            "flotte:Job" | "flotte:ScreenJob" | "flotte:WipeJob" => json!(job),
             _ => Value::Null,
         }
     };
@@ -2172,7 +2214,12 @@ fn every_hook_of_module_ts_refuses_all_but_the_registration() {
                 && ty == "flotte:Session"
                 && on == "link"
                 && end.as_deref() == Some("account");
-            let want = if registration { "ok" } else { "flotte.managed" };
+            // taking the removal off has an answer of its own
+            let want = match (registration, ty.as_str(), on.as_str()) {
+                (true, _, _) => "ok",
+                (_, "flotte:WipeJob", "delete") => "flotte.wipe_required",
+                _ => "flotte.managed",
+            };
             assert_eq!(guard_says(&t, who, p), want, "{who}: {ty} {on} {end:?}");
             if registration {
                 passed += 1;
@@ -2209,6 +2256,7 @@ fn every_hook_of_module_ts_refuses_all_but_the_registration() {
         "flotte:Screen",
         "flotte:Job",
         "flotte:ScreenJob",
+        "flotte:WipeJob",
     ] {
         for on in ["create", "update", "delete"] {
             assert!(
@@ -3295,12 +3343,22 @@ fn one_place_deletes_an_account() {
             "id_of(&j)",
             "a job object of the earlier versions",
         ),
-        ("ops.rs", "tick", "s", "the screen of a wiped session"),
-        ("ops.rs", "tick", "ctx.session_id", "the wiped session"),
-        ("ops.rs", "tick", "ctx.agent_id", "the removed agent"),
         (
             "ops.rs",
-            "tick",
+            "delete_agent",
+            "s",
+            "the screen of an agent whose home is gone",
+        ),
+        ("ops.rs", "delete_agent", "ctx.session_id", "its session"),
+        (
+            "ops.rs",
+            "delete_agent",
+            "ctx.agent_id",
+            "the removed agent",
+        ),
+        (
+            "ops.rs",
+            "delete_agent",
             "ctx.agent_room",
             "the removed agent's room",
         ),
@@ -4378,11 +4436,16 @@ fn removing_during_an_enrolment() {
         json!({ "agent": f.agent }),
         Via::Request,
     ));
-    // the open delivery is displaced by the wipe
-    assert_eq!(jid(&r), (job.0.clone(), job.1 + 1));
-    assert_eq!(f.t.job_attr(&job.0, "state"), json!("open"));
+    // the open delivery ends, and the removal waits beside it
+    assert_eq!(
+        (r["job"].clone(), r["seq"].clone(), r["state"].clone()),
+        (json!(job.0), Value::Null, json!("wiping"))
+    );
+    assert_eq!(f.t.job_attr(&job.0, "kind"), json!("enroll"));
+    assert_eq!(f.t.job_attr(&job.0, "state"), json!("expired"));
+    assert_eq!(f.t.job_attr(&job.0, "payload"), Value::Null);
     assert_eq!(f.attr("sealedCode"), Value::Null);
-    assert_eq!(f.t.job_attr(&job.0, "kind"), json!("wipe"));
+    assert!(f.t.k.w.borrow().is(&job.0, "flotte:WipeJob"));
 }
 
 #[test]
@@ -4644,7 +4707,8 @@ fn declared_fields() -> Vec<(String, String, bool)> {
 
 /// Every type of the module some profile other than `system` may write has the hooks `create`,
 /// `update` and `delete`, and one `link` and one `unlink` per end it declares, all on `guard`;
-/// the job parts and the session among them (the pane holders write all three).
+/// the job parts and the session among them (the pane holders write three, the drone may write
+/// the removal).
 #[test]
 fn every_written_type_has_its_hooks() {
     let hooks = declared_hooks();
@@ -4654,8 +4718,16 @@ fn every_written_type_has_its_hooks() {
         .filter(|(p, a, t)| p != "system" && a == "write" && t.starts_with("flotte:"))
         .map(|(_, _, t)| t)
         .collect();
-    for t in ["flotte:Session", "flotte:Job", "flotte:ScreenJob"] {
-        assert!(written.contains(t), "{t} is written by a pane holder");
+    for t in [
+        "flotte:Session",
+        "flotte:Job",
+        "flotte:ScreenJob",
+        "flotte:WipeJob",
+    ] {
+        assert!(
+            written.contains(t),
+            "{t} is written by a pane holder or a drone"
+        );
     }
     let has = |t: &str, on: &str, end: Option<&str>| {
         hooks
@@ -4740,13 +4812,19 @@ fn the_names_of_the_job_parts_do_not_collide() {
         .map(|s| s.to_string())
         .collect();
     task.extend(["subject", "status", "role", "description"].map(String::from));
-    for (t, prefix, other) in [
-        ("flotte:Job", "job", "flotte:ScreenJob"),
-        ("flotte:ScreenJob", "screen", "flotte:Job"),
-    ] {
+    let parts = [
+        ("flotte:Job", "job", 6),
+        ("flotte:ScreenJob", "screen", 6),
+        ("flotte:WipeJob", "wipe", 2),
+    ];
+    for (t, prefix, least) in parts {
         let own = names(t);
-        assert!(own.len() > 5, "{t}: {own:?}");
-        let others = names(other);
+        assert!(own.len() >= least, "{t}: {own:?}");
+        let others: Vec<String> = parts
+            .iter()
+            .filter(|(o, _, _)| *o != t)
+            .flat_map(|(o, _, _)| names(o))
+            .collect();
         for n in own
             .iter()
             .filter(|n| !(t == "flotte:Job" && LEGACY.contains(&n.as_str())))
@@ -4756,7 +4834,7 @@ fn the_names_of_the_job_parts_do_not_collide() {
                 "{t}.{n} without the prefix {prefix}"
             );
             assert!(!session.contains(n), "{t}.{n} is a name of the session");
-            assert!(!others.contains(n), "{t}.{n} is a name of {other}");
+            assert!(!others.contains(n), "{t}.{n} is a name of another part");
             assert!(!task.contains(n), "{t}.{n} is a name of tasks:Task");
         }
     }
@@ -4885,6 +4963,33 @@ impl T {
         let r = ok(self.k.run_schedule("syncAccountTasks"));
         self.k.advance(60_000 - self.k.now().rem_euclid(60_000));
         r
+    }
+
+    /// Moves the clock to a minute `sync` runs in and dates the waiting removal `minutes` back from
+    /// there; its new time.
+    fn aged(&self, minutes: i64) -> String {
+        loop {
+            let n = self.k.now().div_euclid(60_000);
+            if n.rem_euclid(3) == 1 && n.rem_euclid(60) != 30 {
+                break;
+            }
+            self.k.advance(60_000 - self.k.now().rem_euclid(60_000));
+        }
+        let at = crate::time::iso(self.k.now() - minutes * 60_000);
+        let mut w = self.k.w.borrow_mut();
+        let o = w.objs.get_mut(&self.session).unwrap();
+        o.parts
+            .get_mut("flotte:WipeJob")
+            .unwrap()
+            .insert("wipeRequestedAt".into(), json!(at));
+        at
+    }
+
+    /// A person with `flotte:failureAdmin` at the root room.
+    fn failure_admin(&self) -> String {
+        let p = self.k.person("failure-admin");
+        self.k.assign("flotte:failureAdmin", &p, "root");
+        p
     }
 
     fn orders_since(&self, from: usize) -> Vec<Value> {
@@ -5304,42 +5409,77 @@ fn the_subject_never_carries_a_secret_and_stays_short() {
 }
 
 #[test]
-fn a_removed_agent_and_a_retired_fleet_have_no_occasions_but_a_failed_removal() {
+fn a_removed_agent_has_no_occasion_but_a_removal_that_does_not_get_on() {
     let t = T::new();
     t.set(&t.agent, json!({ "wakerStale": true }));
     t.sync();
     assert!(t.task(&t.agent).is_some());
-    let rm = jid(&ok(t.k.call(
-        &t.admin,
-        "removeAgent",
-        json!({ "agent": t.agent }),
-        Via::Request,
-    )));
+    t.remove();
     t.sync();
     assert!(t.task(&t.agent).is_none(), "removed: the task goes");
-    // a removal that failed is one
-    ok(t.claim(&rm));
-    ok(t.report(&rm, json!({ "outcome": "failed", "error": "rejected" })));
+    let silent = t.k.w.borrow().attr(&t.fleet, "droneSilentSince");
+    // 29 minutes: a working drone may still be at it
+    t.aged(29);
     t.sync();
-    assert!(
-        t.subject(&t.agent).contains("removal failed"),
-        "{}",
-        t.subject(&t.agent)
+    assert!(t.task(&t.agent).is_none(), "29 minutes");
+    let asked = t.aged(31);
+    t.sync();
+    assert_eq!(
+        t.subject(&t.agent),
+        format!(
+            "Fleet alpha, agent builder: removal waiting since {}Z",
+            &asked[..16]
+        )
     );
-    // tick keeps that part beyond a day
-    t.k.advance(2 * crate::time::DAY_MS);
-    ok(t.k.schedule());
-    assert_eq!(t.job_attr(&t.session, "kind"), json!("wipe"));
-    // a new removal overwrites the part, and the task goes
-    let rm2 = jid(&ok(t.k.call(
-        &t.admin,
-        "removeAgent",
-        json!({ "agent": t.agent }),
-        Via::Request,
-    )));
-    assert_eq!(rm2.1, rm.1 + 1);
+    assert_eq!(
+        t.k.w.borrow().attr(&t.fleet, "droneSilentSince"),
+        silent,
+        "the drone's silence is another matter"
+    );
+    // once the kernel gave the removal up, the case stands in its failure list, not here
+    t.wipe_fails(true);
     t.sync();
-    assert!(t.task(&t.agent).is_none());
+    assert!(t.task(&t.agent).is_none(), "failed for good: no task");
+    // tried again, it is old and has no failure: the task is back
+    let admin = t.failure_admin();
+    ok(t.k.resolve_failure(&admin, &t.session, "flotte:WipeJob", false));
+    t.sync();
+    assert!(t.subject(&t.agent).contains("removal waiting since"));
+    // and goes with the agent
+    assert_eq!(wipe_all(&t.k, &t.drone), 1);
+    t.sync();
+    assert!(!t.k.w.borrow().objs.contains_key(&t.agent));
+}
+
+/// A task of 0.6.0 (`removal failed`) is taken off, or gets the new subject when the removal does
+/// not get on.
+#[test]
+fn a_task_of_the_earlier_failed_removal_goes_or_is_rewritten() {
+    for (minutes, stays) in [(1, false), (31, true)] {
+        let t = T::new();
+        t.set(&t.agent, json!({ "wakerStale": true }));
+        t.sync();
+        t.remove();
+        t.k.w
+            .borrow_mut()
+            .objs
+            .get_mut(&t.agent)
+            .unwrap()
+            .parts
+            .get_mut("tasks:Task")
+            .unwrap()
+            .insert(
+                "subject".into(),
+                json!("Fleet alpha, agent builder: removal failed 2026-12-20T10:15Z"),
+            );
+        t.aged(minutes);
+        t.sync();
+        assert_eq!(t.task(&t.agent).is_some(), stays, "{minutes} minutes");
+        if stays {
+            assert!(!t.subject(&t.agent).contains("removal failed"));
+            assert!(t.subject(&t.agent).contains("removal waiting since"));
+        }
+    }
 }
 
 #[test]
@@ -6392,7 +6532,7 @@ fn claims_need_the_right_number() {
 }
 
 #[test]
-fn a_code_waits_for_a_start_and_a_wipe_displaces_an_open_enrolment() {
+fn a_code_waits_for_a_start() {
     let f = F::new();
     ok(f.link(&f.t.admin, json!({})));
     f.with_seal_key();
@@ -6525,11 +6665,11 @@ fn an_older_drone_is_refused() {
     assert_eq!(t.version(&t.fleet), v);
 }
 
-/// A drone that speaks the protocol registers though it is older than the module, and the upgrade
-/// leaves its fleet and what runs there alone; a drone of 0.4 is refused, and its fleet stops.
+/// The protocol decides whether a drone registers, not the module's version: one that speaks it
+/// registers, and the upgrade leaves its fleet and what runs there alone; one of 0.4 is refused, and
+/// its fleet stops until a newer one comes.
 #[test]
 fn the_protocol_not_the_version_decides_about_a_drone() {
-    assert_ne!(crate::VERSION, "0.5.0");
     let t = T::new();
     let register = |version: &str| {
         t.k.call(
@@ -6539,9 +6679,9 @@ fn the_protocol_not_the_version_decides_about_a_drone() {
             Via::Request,
         )
     };
-    ok(register("0.5.0"));
+    ok(register("0.7.0"));
     t.start(&t.op, REF1);
-    let r = ok(t.k.upgrade_from("0.5.0"));
+    let r = ok(t.k.upgrade_from("0.7.0"));
     assert_eq!(r["fleetsStopped"], json!(0), "{r}");
     assert_eq!(t.k.w.borrow().attr(&t.fleet, "state"), json!("running"));
     assert_eq!(t.state(), "running", "the session goes on");
@@ -6621,62 +6761,20 @@ fn a_hovering_enrolment() {
 }
 
 #[test]
-fn removing_twice_returns_the_same_wipe() {
+fn removing_twice_writes_nothing_more() {
     let t = T::new();
-    let rm = jid(&ok(t.k.call(
-        &t.admin,
-        "removeAgent",
-        json!({ "agent": t.agent }),
-        Via::Request,
-    )));
-    let again = |t: &T| {
-        jid(&ok(t.k.call(
-            &t.admin,
-            "removeAgent",
-            json!({ "agent": t.agent }),
-            Via::Request,
-        )))
-    };
-    let v = t.version(&t.session);
-    assert_eq!(again(&t), rm, "open");
-    ok(t.claim(&rm));
-    let v2 = t.version(&t.session);
-    assert!(v2 > v);
-    assert_eq!(again(&t), rm, "claimed");
-    assert_eq!(t.version(&t.session), v2, "nothing written");
-    ok(t.report(&rm, json!({ "outcome": "failed", "error": "rejected" })));
-    let rm2 = again(&t);
-    assert_eq!(rm2.1, rm.1 + 1, "over a failed wipe: a new one");
-}
-
-/// The drone took the wipe and never reported: for ten minutes a late report may come, then it
-/// counts as failed, asks for help and can be repeated.
-#[test]
-fn a_wipe_of_unknown_outcome_can_be_repeated() {
-    let t = T::new();
-    let remove = || {
-        jid(&ok(t.k.call(
-            &t.admin,
-            "removeAgent",
-            json!({ "agent": t.agent }),
-            Via::Request,
-        )))
-    };
-    let rm = remove();
-    ok(t.claim(&rm));
-    t.k.advance(crate::rules::CLAIM_TIMEOUT_MS + 1_000);
-    ok(t.k.schedule());
-    assert_eq!(t.job_attr(&rm.0, "state"), json!("unknown"));
-    assert_eq!(remove(), rm, "a late report may still come");
-    t.sync();
-    assert!(t.task(&t.agent).is_none());
-    t.k.advance(crate::rules::LATE_REPORT_MS);
-    t.sync();
-    assert!(t.subject(&t.agent).contains(": removal failed 20"));
-    let rm2 = remove();
-    assert_eq!(rm2.1, rm.1 + 1);
-    t.sync();
-    assert!(t.task(&t.agent).is_none());
+    let first = t.remove();
+    assert_eq!(
+        first,
+        json!({ "agent": t.agent, "job": t.session, "seq": null, "state": "wiping", "foreignAccount": null })
+    );
+    let from = t.order_count();
+    assert_eq!(t.remove(), first);
+    // also while the drone holds the session
+    let (lock, _) = lock_wipe(&t.k, &t.drone).unwrap();
+    assert_eq!(t.remove(), first);
+    ok(t.k.release_lock(&t.drone, &lock));
+    assert!(t.orders_since(from).is_empty(), "nothing written");
 }
 
 /// A job written between an operation's reading and its order is never overwritten unseen.
@@ -7047,8 +7145,13 @@ fn the_upgrade_from_the_earlier_versions() {
     t.set(&t.fleet, json!({ "droneVersion": "0.4.3" }));
     assert_eq!(t.k.w.borrow().attr(&t.fleet, "state"), json!("running"));
     let r = ok(t.k.upgrade());
-    // the answer counts the last section only (sections of ten orders)
-    assert!(r.get("more").is_none(), "{r}");
+    // the counts add up over the sections of ten orders
+    assert_eq!(
+        r,
+        json!({ "deletedJobs": 12, "sessionsStopped": 1, "enrolmentsFailed": 1, "agentsRemoved": 0,
+            "wipesMoved": 0, "wipesAdded": 1, "fleetsStopped": 1, "accountIdsMoved": 0,
+            "removingWithoutSession": 0 })
+    );
     {
         let w = t.k.w.borrow();
         for j in &old_jobs {
@@ -7068,8 +7171,10 @@ fn the_upgrade_from_the_earlier_versions() {
         json!("drone_timeout")
     );
     assert_eq!(t.k.w.borrow().attr(&t.agent, "sealedCode"), Value::Null);
-    assert_eq!(t.job_attr(&session2, "kind"), json!("wipe"));
-    assert_eq!(t.job_attr(&session2, "seq"), json!(1));
+    {
+        let w = t.k.w.borrow();
+        assert!(w.is(&session2, "flotte:WipeJob") && !w.is(&session2, "flotte:Job"));
+    }
     assert_eq!(t.k.w.borrow().attr(&t.fleet, "state"), json!("stopped"));
     // a second run changes no data: it only ends the ends of the sessions again, unseen
     let from = t.order_count();
@@ -7489,4 +7594,635 @@ fn a_switched_off_account_is_no_assignee_at_a_fleet() {
         let want = if off { vec![] } else { vec![t.admin.clone()] };
         assert_eq!(t.assignees(&t.fleet), want, "switched off: {off}");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The removal of an agent as work the kernel counts (0.7.0)
+
+const WIPE: &str = "flotte:WipeJob";
+const FAILURE: &str = "flotte:WipeJobFailure";
+
+/// The decorators of each class of `i3cm/types/flotte.ts`, as (type, the line above the class).
+fn decorators() -> std::collections::BTreeMap<String, String> {
+    let lines: Vec<&str> = include_str!("../../../i3cm/types/flotte.ts")
+        .lines()
+        .collect();
+    lines
+        .windows(2)
+        .filter_map(|w| {
+            let class = w[1].strip_prefix("export class ")?;
+            let name = class.split_whitespace().next()?;
+            Some((format!("flotte:{name}"), w[0].to_string()))
+        })
+        .collect()
+}
+
+/// The three job parts show open work (`@noFreeze`); only the removal is work the kernel counts.
+/// The simulated kernel knows the same processing types.
+#[test]
+fn only_the_removal_is_a_processing_type() {
+    let d = decorators();
+    for t in ["flotte:Job", "flotte:ScreenJob", WIPE] {
+        assert!(
+            d[t].contains("@requires(Session)") && d[t].contains("@noFreeze"),
+            "{t}: {}",
+            d[t]
+        );
+    }
+    let counted: Vec<&String> = d
+        .iter()
+        .filter(|(_, l)| l.contains("@retries") || l.contains("@failureContext"))
+        .map(|(t, _)| t)
+        .collect();
+    assert_eq!(counted, [WIPE]);
+    assert!(d[WIPE].contains("@retries(5) @failureContext(\"jobs\")"));
+    assert_eq!(crate::sim::RETRIES, &[(WIPE, 5, "flotte:jobs")]);
+    assert_eq!(crate::sim::failure_type(WIPE), crate::WIPE_FAILURE);
+    // the filter the drone locks by is one on that type, or an expired lock would not count
+    let ts = include_str!("../../../i3cm/module.ts");
+    assert!(
+        ts.contains("wipes: { type: \"flotte:WipeJob\", where: \"wipeRequestedAt.exists()\" },")
+    );
+    assert!(crate::sim::FILTERS.contains(&("flotte:wipes", WIPE, "wipeRequestedAt.exists()")));
+    assert!(ts.contains("minKernel: \"0.13.0\""));
+    assert!(ts.contains(&format!("version: \"{}\"", crate::VERSION)));
+}
+
+/// Who holds what on the removal and its failure: nobody but the carrier makes or takes off the
+/// part; the failure type is deleted by the carrier (in the module's room) and resolved by
+/// `failureAdmin` (at the root), which names no other type.
+#[test]
+fn the_rights_on_the_removal() {
+    let rights = declared_rights();
+    let who = |art: &str, t: &str| -> Vec<&str> {
+        rights
+            .iter()
+            .filter(|(_, a, x)| a == art && x == t)
+            .map(|(p, _, _)| p.as_str())
+            .collect()
+    };
+    assert_eq!(who("create", WIPE), ["system"]);
+    assert_eq!(who("delete", WIPE), ["system"]);
+    assert_eq!(who("write", WIPE), ["drone", "system"]);
+    assert_eq!(who("read", WIPE), ["fleetAdmin", "drone", "system"]);
+    assert_eq!(who("delete", FAILURE), ["failureAdmin", "system"]);
+    assert_eq!(
+        who("read", FAILURE),
+        ["fleetAdmin", "failureAdmin", "system"]
+    );
+    assert!(who("write", FAILURE).is_empty() && who("create", FAILURE).is_empty());
+    let types: std::collections::BTreeSet<&str> = rights
+        .iter()
+        .filter(|(p, _, _)| p == "failureAdmin")
+        .map(|(_, _, t)| t.as_str())
+        .collect();
+    assert_eq!(types.into_iter().collect::<Vec<_>>(), [FAILURE]);
+}
+
+/// Removing an agent whose start is under way is one order: the job ends, the removal hangs, the
+/// agent is `removing`.
+#[test]
+fn removing_ends_the_job_under_way_in_the_same_order() {
+    let t = T::new();
+    ok(t.k.call(
+        &t.op,
+        "startSession",
+        json!({ "agent": t.agent }),
+        Via::Request,
+    ));
+    let job = t.current(&t.session);
+    ok(t.claim(&job));
+    let from = t.order_count();
+    t.remove();
+    let orders = t.orders_since(from);
+    assert_eq!(orders.len(), 1, "{orders:?}");
+    assert_eq!(t.job_attr(&t.session, "state"), json!("expired"));
+    assert_eq!(t.job_attr(&t.session, "kind"), json!("start"));
+    assert_eq!(
+        t.part(WIPE),
+        json!({ "wipeRequestedAt": crate::time::iso(t.k.now()), "wipeRequester": t.admin })
+    );
+    assert_eq!(t.k.w.borrow().attr(&t.agent, "state"), json!("removing"));
+    // the drone hears of the ended job by its number and state, as of any other
+    assert_eq!(eid(t.claim(&job)), "flotte.job_expired");
+    assert_eq!(
+        eid(t.report(&job, json!({ "outcome": "done" }))),
+        "flotte.job_closed"
+    );
+    // an input that waited is gone from the part
+    let t = T::new();
+    t.start(&t.op, REF1);
+    ok(t.keys(&t.op, "typed"));
+    t.remove();
+    assert_eq!(t.job_attr(&t.session, "payload"), Value::Null);
+    assert_eq!(t.job_attr(&t.session, "state"), json!("expired"));
+}
+
+/// The drone's report deletes snapshot, session, agent and room at once, and only the drone of
+/// that fleet may give it, only for a removal that waits.
+#[test]
+fn the_report_of_a_removal_deletes_the_agent() {
+    let t = T::new();
+    let (session, room) = (t.session.clone(), t.agent_room());
+    let screen = t.k.w.borrow().targets(&session, "screen")[0].clone();
+    let report = |who: &str, session: &str| {
+        t.k.call(
+            who,
+            "reportWipe",
+            json!({ "session": session }),
+            Via::Request,
+        )
+    };
+    let from = t.order_count();
+    assert_eq!(
+        eid(report(&t.drone, &session)),
+        "flotte.job_closed",
+        "an active agent"
+    );
+    t.set(&t.agent, json!({ "state": "removing" }));
+    assert_eq!(
+        eid(report(&t.drone, &session)),
+        "flotte.job_closed",
+        "no removal waits"
+    );
+    t.set(&t.agent, json!({ "state": "active" }));
+    assert!(t.orders_since(from).is_empty());
+    t.remove();
+    fleet_with_drone(&t, "beta", 2);
+    let beta = {
+        let w = t.k.w.borrow();
+        w.of_type("base:DroneAccount")
+            .into_iter()
+            .find(|d| *d != t.drone)
+            .unwrap()
+    };
+    let from = t.order_count();
+    for who in [&beta, &t.admin, &t.op, &t.account] {
+        let e = eid(report(who, &session));
+        assert!(
+            ["rights.denied", "flotte.not_found", "object.not_found"].contains(&e.as_str()),
+            "{who}: {e}"
+        );
+    }
+    assert!(t.orders_since(from).is_empty(), "nothing written");
+    let (lock, locked) = lock_wipe(&t.k, &t.drone).unwrap();
+    assert_eq!(locked, session);
+    // without the lock even its holder is refused
+    assert_eq!(eid(report(&t.drone, &session)), "lock.held");
+    assert_eq!(
+        ok(report_wipe(&t.k, &t.drone, &lock, &session)),
+        json!({ "agent": t.agent, "removed": true })
+    );
+    {
+        let w = t.k.w.borrow();
+        for id in [&session, &screen, &t.agent, &room] {
+            assert!(!w.objs.contains_key(id), "{id} is gone");
+        }
+        assert!(w.locks.is_empty() && w.attempts.is_empty());
+    }
+    // reported again: the session is no longer there
+    let e = report(&t.drone, &session).unwrap_err();
+    assert_eq!(
+        serde_json::from_str::<Value>(&e).unwrap()["status"],
+        json!(404)
+    );
+    let r = ok(t.k.call(
+        &t.admin,
+        "addAgent",
+        json!({ "fleet": t.fleet, "name": "next", "profile": "shell" }),
+        Via::Request,
+    ));
+    assert_eq!(r["slot"], json!(0), "the slot is free");
+}
+
+/// A failure that hangs at the session does not hold up a report that comes after all.
+#[test]
+fn a_removal_is_reported_with_the_failure_at_the_session() {
+    let t = T::new();
+    t.remove();
+    let (lock, session) = lock_wipe(&t.k, &t.drone).unwrap();
+    ok(t.k.fail(
+        &t.drone,
+        &session,
+        &json!({ "type": WIPE, "message": "pane host refused the removal", "final": true }),
+    ));
+    assert!(t.k.w.borrow().is(&session, FAILURE));
+    ok(report_wipe(&t.k, &t.drone, &lock, &session));
+    assert!(!t.k.w.borrow().objs.contains_key(&t.agent));
+}
+
+/// Five attempts, the kernel's waiting times between them, then the failure; a lock that expires
+/// is an attempt too; tried again, the count starts anew.
+#[test]
+fn the_kernel_counts_the_attempts_of_a_removal() {
+    let t = T::new();
+    t.remove();
+    for (n, wait) in [(1, 60), (2, 120), (3, 240), (4, 480)] {
+        let r = if n == 2 {
+            // the drone died: its lock runs out
+            lock_wipe(&t.k, &t.drone).unwrap();
+            t.k.advance(301_000);
+            assert!(lock_wipe(&t.k, &t.drone).is_none(), "waiting");
+            json!({ "attempts": 2, "failed": false })
+        } else {
+            t.wipe_fails(false)
+        };
+        assert_eq!((&r["attempts"], &r["failed"]), (&json!(n), &json!(false)));
+        t.k.advance(wait * 1000 - 1_000);
+        assert!(lock_wipe(&t.k, &t.drone).is_none(), "attempt {n} waits");
+        t.k.advance(1_000);
+    }
+    let r = t.wipe_fails(false);
+    assert_eq!((&r["attempts"], &r["failed"]), (&json!(5), &json!(true)));
+    assert!(lock_wipe(&t.k, &t.drone).is_none(), "failed for good");
+    assert_eq!(t.part(FAILURE)["context"], json!("flotte:jobs"));
+    let admin = t.failure_admin();
+    ok(t.k.resolve_failure(&admin, &t.session, WIPE, false));
+    assert_eq!(t.part(FAILURE), Value::Null);
+    assert_eq!(t.wipe_fails(false)["attempts"], json!(1));
+    // a paused drone finds nothing
+    t.k.advance(61_000);
+    t.k.w.borrow_mut().paused.insert(t.drone.clone());
+    assert!(lock_wipe(&t.k, &t.drone).is_none());
+}
+
+/// Trying a failed removal again passes `guard`, discarding it does not; and nobody but the kernel
+/// writes the failure type.
+#[test]
+fn a_failed_removal_is_tried_again_and_never_discarded() {
+    let t = T::new();
+    t.remove();
+    t.wipe_fails(true);
+    let admin = t.failure_admin();
+    let before = t.part(FAILURE);
+    assert_eq!(
+        eid(t.k.resolve_failure(&admin, &t.session, WIPE, true)),
+        "flotte.wipe_required"
+    );
+    assert_eq!(t.part(FAILURE), before, "the failure stays in the list");
+    assert!(t.k.w.borrow().is(&t.session, WIPE));
+    ok(t.k.resolve_failure(&admin, &t.session, WIPE, false));
+    assert!(lock_wipe(&t.k, &t.drone).is_some(), "the drone finds it");
+}
+
+/// The exception of `guard`: an update that names the failure type alone passes at every type of
+/// the session; with a second type, at another object or as another event it does not.
+#[test]
+fn guard_lets_only_the_kernels_note_on_a_failure_pass() {
+    let t = T::new();
+    t.remove();
+    let event = |ty: &str, on: &str, types: Value| {
+        json!({ "phase": "before", "on": on, "type": ty, "id": t.session,
+            "op": { "op": on, "id": t.session, "types": types } })
+    };
+    let who = crate::sim::KERNEL;
+    let note = json!({ FAILURE: { "resolution": "retried" } });
+    for ty in ["flotte:Session", "flotte:Job", "flotte:ScreenJob", WIPE] {
+        assert_eq!(guard_says(&t, who, event(ty, "update", note.clone())), "ok");
+        for second in ["flotte:Session", WIPE, "tasks:Task"] {
+            let mut two = note.clone();
+            two[second] = json!({});
+            assert_eq!(
+                guard_says(&t, who, event(ty, "update", two)),
+                "flotte.managed",
+                "{ty} with {second}"
+            );
+        }
+        assert_eq!(
+            guard_says(&t, who, event(ty, "create", note.clone())),
+            "flotte.managed"
+        );
+    }
+    for ty in ["flotte:Agent", "flotte:Fleet", "flotte:Screen"] {
+        assert_eq!(
+            guard_says(&t, who, event(ty, "update", note.clone())),
+            "flotte.managed"
+        );
+    }
+    // the part itself: refused for the drone, the fleet administrator and a tenant administrator
+    let tenant_admin = t.k.person("tenant-admin");
+    t.k.assign("test:tenantAdmin", &tenant_admin, "root");
+    for who in [&t.drone, &tenant_admin] {
+        assert_eq!(
+            eid(t
+                .k
+                .patch(who, &t.session, WIPE, json!({ "wipeRequester": "x" }))),
+            "flotte.managed"
+        );
+    }
+    let detach = json!([{ "op": "detach", "id": t.session, "type": WIPE }]);
+    assert_eq!(
+        eid(t.k.order(&tenant_admin, &detach)),
+        "flotte.wipe_required"
+    );
+    for who in [&t.drone, &t.admin] {
+        assert_eq!(
+            eid(t.k.patch(
+                who,
+                &t.session,
+                "flotte:Session",
+                json!({ "state": "stopped" })
+            )),
+            "rights.denied"
+        );
+        assert_eq!(eid(t.k.order(who, &detach)), "rights.denied");
+    }
+    // what lets the note pass: the kernel refuses that type to everyone else, the carrier included
+    t.wipe_fails(true);
+    let update = json!([{ "op": "update", "id": t.session, "types": note }]);
+    let carrier = t.k.w.borrow().carrier.clone();
+    for who in [tenant_admin, carrier] {
+        let r = t.k.w.borrow_mut().apply(&who, &update);
+        assert_eq!(eid(r), "failure.kernel_only");
+    }
+}
+
+/// No operation gives a job to an agent being removed.
+#[test]
+fn an_agent_being_removed_takes_no_job() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    t.remove();
+    // the kernel's pane routes no longer find the session: its account is unbound; the operations
+    // refuse by themselves (here as if the route still found it)
+    t.k.assign("flotte:paneOwner", &t.op, &t.agent_room());
+    t.k.assign("test:tenantAdmin", &t.op, "root");
+    let from = t.order_count();
+    let agent = json!({ "agent": t.agent });
+    let pane = json!({ "agent": t.account, "object": t.session });
+    let keys = json!({ "agent": t.account, "object": t.session, "keys": "x", "enter": true });
+    for (who, op, p, via) in [
+        (&t.op, "startSession", agent.clone(), Via::Request),
+        (&t.op, "stopSession", agent.clone(), Via::Request),
+        (&t.op, "showPane", pane, Via::Pane),
+        (&t.op, "sendKeys", keys, Via::Pane),
+        (
+            &t.admin,
+            "deliverCode",
+            json!({ "agent": t.agent, "sealed": SEALED }),
+            Via::Request,
+        ),
+    ] {
+        assert_eq!(
+            eid(t.k.call(who, op, p, via)),
+            "flotte.agent_removed",
+            "{op}"
+        );
+    }
+    assert!(t.orders_since(from).is_empty(), "nothing written");
+    assert!(t.k.w.borrow().is(&t.session, WIPE));
+}
+
+/// The schedule leaves a session with a removal alone, however old, and deletes no agent; an agent
+/// `removing` without one gets it once.
+#[test]
+fn the_schedule_keeps_every_removal_at_its_session() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    ok(t.keys(&t.op, "x"));
+    t.remove();
+    let v = t.version(&t.session);
+    t.k.advance(3 * crate::time::DAY_MS);
+    let r = ok(t.k.schedule());
+    assert_eq!(r["wipesAdded"], json!(0));
+    assert_eq!(t.version(&t.session), v, "nothing written there");
+    assert!(t.k.w.borrow().objs.contains_key(&t.agent));
+    // also while the drone holds the session: the whole run would be lost otherwise
+    lock_wipe(&t.k, &t.drone).unwrap();
+    ok(t.k.schedule());
+
+    let t = T::new();
+    ok(t.k.call(
+        &t.op,
+        "startSession",
+        json!({ "agent": t.agent }),
+        Via::Request,
+    ));
+    t.set(&t.agent, json!({ "state": "removing" }));
+    assert_eq!(ok(t.k.schedule())["wipesAdded"], json!(1));
+    assert_eq!(
+        t.part(WIPE),
+        json!({ "wipeRequestedAt": crate::time::iso(t.k.now()) })
+    );
+    assert_eq!(t.job_attr(&t.session, "state"), json!("expired"));
+    let v = t.version(&t.session);
+    assert_eq!(ok(t.k.schedule())["wipesAdded"], json!(0));
+    assert_eq!(t.version(&t.session), v);
+}
+
+/// An assignment puts every right of its profile at its own room, whatever room the profile names:
+/// `failureAdmin` works at the root room only, and a fleet administrator never resolves a failure.
+#[test]
+fn failures_are_resolved_only_from_the_root_room() {
+    let t = T::new();
+    t.remove();
+    t.wipe_fails(true);
+    let low = t.k.person("assigned-below");
+    t.k.assign("flotte:failureAdmin", &low, "flotte");
+    let high = t.failure_admin();
+    let flotte = t.k.w.borrow().flotte.clone();
+    let root = t.k.w.borrow().root.clone();
+    for (who, at_flotte, at_root) in [
+        (&low, true, false),
+        (&high, true, true),
+        (&t.admin, false, false),
+    ] {
+        let w = t.k.w.borrow();
+        assert_eq!(
+            w.right(who, "delete", FAILURE, std::slice::from_ref(&flotte)),
+            at_flotte
+        );
+        assert_eq!(
+            w.right(who, "delete", FAILURE, std::slice::from_ref(&root)),
+            at_root
+        );
+    }
+    // the right of `fleetAdmin` to read the failure is one at the room `flotte` too
+    {
+        let w = t.k.w.borrow();
+        assert!(w.right(&t.admin, "read", FAILURE, std::slice::from_ref(&flotte)));
+        assert!(!w.right(&t.admin, "read", FAILURE, std::slice::from_ref(&root)));
+    }
+    for who in [&low, &t.admin, &t.drone] {
+        assert!(t.k.failures(who).is_empty());
+        assert_eq!(
+            eid(t.k.resolve_failure(who, &t.session, WIPE, false)),
+            "rights.denied"
+        );
+    }
+    let list = t.k.failures(&high);
+    assert_eq!(list.len(), 1);
+    assert_eq!(
+        (&list[0]["context"], &list[0]["readable"]),
+        (&json!("flotte:jobs"), &json!(false))
+    );
+    ok(t.k.resolve_failure(&high, &t.session, WIPE, false));
+}
+
+/// The overview tells fleet administrators where a removal stands, the same with and without
+/// `failureAdmin`; who does not read the part sees nothing.
+#[test]
+fn the_overview_shows_where_a_removal_stands() {
+    let t = T::new();
+    let entry = |who: &str| -> Value {
+        ok(t.k.call(who, "overview", json!({}), Via::Request))["fleets"][0]["agents"][0].clone()
+    };
+    assert_eq!(entry(&t.admin)["wipe"], Value::Null);
+    t.remove();
+    let both = t.k.person("both");
+    t.k.assign("flotte:fleetAdmin", &both, "flotte");
+    t.k.assign("flotte:failureAdmin", &both, "root");
+    let asked = s(&t.part(WIPE), "wipeRequestedAt");
+    let mut want = json!({ "requestedAt": asked, "waiting": false, "failed": null });
+    for who in [&t.admin, &both] {
+        assert_eq!(entry(who)["wipe"], want);
+    }
+    want["requestedAt"] = json!(t.aged(31));
+    want["waiting"] = json!(true);
+    for who in [&t.admin, &both] {
+        assert_eq!(entry(who)["wipe"], want);
+    }
+    t.wipe_fails(true);
+    want["waiting"] = json!(false);
+    want["failed"] = json!({ "failedAt": crate::time::iso(t.k.now()), "attempts": 1, "message": "pane host unreachable" });
+    for who in [&t.admin, &both] {
+        let e = entry(who);
+        assert_eq!(e["wipe"], want);
+        assert!(e.get("canResolve").is_none() && e["wipe"].get("canResolve").is_none());
+        assert_eq!(e["writeBlockedBy"], json!([]));
+    }
+    assert_eq!(
+        entry(&t.op)["wipe"],
+        Value::Null,
+        "an operator reads no removal"
+    );
+}
+
+/// Puts a job of 0.6.0 at a session of an agent being removed, as that version left it.
+fn old_wipe(t: &T, agent: &str, session: &str, kind: &str, state: &str, reference: bool) {
+    t.set(agent, json!({ "state": "removing" }));
+    let mut w = t.k.w.borrow_mut();
+    let admin = t.admin.clone();
+    let o = w.objs.get_mut(session).unwrap();
+    o.types.retain(|x| x != "flotte:Job");
+    o.types.push("flotte:Job".into());
+    let mut m = json!({ "jobKind": kind, "jobState": state, "jobSeq": 4,
+        "jobRequestedAt": "2026-12-01T08:00:00Z", "jobClaimedAt": "2026-12-01T08:00:05Z" });
+    if !reference {
+        m["jobRequester"] = json!(admin);
+    }
+    o.parts
+        .insert("flotte:Job".into(), m.as_object().unwrap().clone());
+    if reference {
+        w.link("flotte:Job.jobRequestedBy", session, &admin);
+    }
+}
+
+/// The upgrade turns the jobs `wipe` of 0.6.0 and 0.5.0 into removals, with their time and who asked
+/// for them, and deletes the agents whose home is already gone.
+#[test]
+fn the_upgrade_moves_every_wipe() {
+    for (from, reference) in [("0.6.0", false), ("0.5.0", true)] {
+        for state in ["open", "claimed", "failed", "expired", "unknown", "done"] {
+            let t = T::new();
+            old_wipe(&t, &t.agent, &t.session, "wipe", state, reference);
+            let r = ok(t.k.upgrade_from(from));
+            let w = t.k.w.borrow().clone();
+            if state == "done" {
+                assert_eq!(r["agentsRemoved"], json!(1), "{from} {state}");
+                for id in [&t.agent, &t.session] {
+                    assert!(!w.objs.contains_key(id), "{from} {state}");
+                }
+                continue;
+            }
+            assert_eq!(r["wipesMoved"], json!(1), "{from} {state}: {r}");
+            assert_eq!(
+                t.part(WIPE),
+                json!({ "wipeRequestedAt": "2026-12-01T08:00:00Z", "wipeRequester": t.admin }),
+                "{from} {state}"
+            );
+            assert!(!w.is(&t.session, "flotte:Job"));
+            // a second run writes nothing
+            let v = t.version(&t.session);
+            let r = ok(t.k.upgrade_from("0.6.0"));
+            assert_eq!((&r["wipesMoved"], &r["wipesAdded"]), (&json!(0), &json!(0)));
+            assert_eq!(t.version(&t.session), v);
+        }
+    }
+}
+
+/// Every other agent being removed gets its removal once, over all sections and runs; the upgrade
+/// never writes a job `wipe` itself.
+#[test]
+fn the_upgrade_gives_every_removed_agent_its_removal_once() {
+    let t = T::new();
+    let fleet = fleet_with_drone(&t, "wide", 20);
+    let mut agents = Vec::new();
+    for i in 0..16 {
+        let r = ok(t.k.call(
+            &t.admin,
+            "addAgent",
+            json!({ "fleet": fleet, "name": format!("n{i}"), "profile": "shell" }),
+            Via::Request,
+        ));
+        agents.push((s(&r, "agent"), s(&r, "session")));
+    }
+    for (i, (a, sid)) in agents.iter().enumerate() {
+        match i % 4 {
+            0 => old_wipe(&t, a, sid, "stop", "done", false),
+            1 => old_wipe(&t, a, sid, "keys", "open", false),
+            2 => t.set(a, json!({ "state": "removing" })),
+            _ => {
+                ok(t.k.call(&t.admin, "removeAgent", json!({ "agent": a }), Via::Request));
+            }
+        }
+    }
+    // an agent without a session should not exist; the upgrade says so and touches nothing
+    let (lost, lost_session) = agents[0].clone();
+    t.k.w.borrow_mut().links.retain(|l| l.from != lost_session);
+    t.k.w.borrow_mut().objs.remove(&lost_session);
+    let before: Vec<u64> = agents
+        .iter()
+        .skip(3)
+        .step_by(4)
+        .map(|(_, s)| t.version(s))
+        .collect();
+    t.k.advance(5_000);
+    let from = t.order_count();
+    let r = ok(t.k.upgrade_from("0.6.0"));
+    assert_eq!(r["wipesAdded"], json!(11), "{r}");
+    assert_eq!(r["removingWithoutSession"], json!(1));
+    assert!(t.k.w.borrow().objs.contains_key(&lost));
+    let orders = t.orders_since(from);
+    assert!(
+        !orders.iter().any(|o| o.to_string().contains("\"wipe\"")),
+        "no job of the kind wipe is written"
+    );
+    let now = crate::time::iso(t.k.now());
+    for (i, (_, sid)) in agents.iter().enumerate().skip(1) {
+        let w = t.k.w.borrow();
+        let part = w.objs[sid].of(WIPE).cloned().unwrap();
+        if i % 4 == 3 {
+            assert_eq!(part["wipeRequester"], json!(t.admin));
+        } else {
+            assert_eq!(json!(part), json!({ "wipeRequestedAt": now }), "agent {i}");
+        }
+        if i % 4 == 1 {
+            assert_eq!(t.job_attr(sid, "state"), json!("expired"));
+        }
+    }
+    let after: Vec<u64> = agents
+        .iter()
+        .skip(3)
+        .step_by(4)
+        .map(|(_, s)| t.version(s))
+        .collect();
+    assert_eq!(before, after, "a removal that hangs already stays as it is");
+    let from = t.order_count();
+    let r = ok(t.k.upgrade_from("0.7.0"));
+    assert_eq!(r["wipesAdded"], json!(0));
+    assert!(
+        t.orders_since(from).is_empty(),
+        "a second run writes nothing"
+    );
 }

@@ -12,6 +12,7 @@ operation.grants_without_human showPane
 operation.grants_without_human sendKeys
 operation.grants_without_human claimJob
 operation.grants_without_human reportJob
+operation.grants_without_human reportWipe
 operation.grants_without_human reportState
 # The legacy attributes `state` and `paneRef` of flotte:Job (jobs before 0.5.0, kept for the
 # upgrade only, never written) hide the session's attributes of the same name in paths at the

@@ -33,6 +33,14 @@ export interface SessionView {
   holders: { mode: string; account: string }[] | null;
 }
 
+/** Where the removal of an agent stands. */
+export interface WipeView {
+  requestedAt: string;
+  /** asked for longer ago than a working drone needs, and no failure says why */
+  waiting: boolean;
+  failed: { failedAt: string; attempts: number; message: string } | null;
+}
+
 export interface AgentView {
   id: string;
   name: string;
@@ -64,6 +72,8 @@ export interface AgentView {
   wakerStale?: boolean;
   /** whether the caller linked the account */
   linkedByMe?: boolean;
+  /** the removal of an agent being removed; null when none waits or the caller does not read it */
+  wipe?: WipeView | null;
   session?: SessionView;
   canStart?: boolean;
   canShare?: boolean;
@@ -755,6 +765,7 @@ export class FlotteFleets extends FlottePage {
       const acct = this.field(this.t("flotte-ui-agent-account"));
       agents.append(el("li", { "data-agent": a.id }, link(a.id, a.name), ` · ${this.t("flotte-ui-slot")} ${a.slot} · ${a.profile} · ${this.state("Agent", a.state)} `,
         ...this.taskMark(a.task),
+        a.state === "removing" ? this.removal(a.wipe, d.now) : "",
         a.account ? link(a.account, a.account) : el("span", {}, acct,
           el("button", { type: "button", "data-do": "link", onclick: () => void this.act<LinkAnswer>("linkAccount", { agent: a.id, account: acct.value.trim() }, (r) => this.linked(r)) }, this.t("flotte-ui-link-account"))),
         a.state === "active" ? el("button", { type: "button", "data-do": "remove", onclick: () => { if (confirm(this.removeQuestion(a))) void this.act<RemoveAnswer>("removeAgent", { agent: a.id }, (r) => this.removed(r)); } }, this.t("flotte-ui-remove")) : "",
@@ -764,6 +775,22 @@ export class FlotteFleets extends FlottePage {
     }
     box.append(agents);
     return box;
+  }
+
+  /** Where a removal stands. A failed one is tried again in the kernel's failure list only, by
+   * whoever holds the right at the root room; the page cannot tell who does, so everyone reads the
+   * same hint. */
+  private removal(w: WipeView | null | undefined, now: string): HTMLElement | string {
+    if (!w) return "";
+    if (w.failed) {
+      return el("div", { class: "flotte-removal flotte-warning", "data-removal": "failed" },
+        el("p", {}, this.t("flotte-ui-removal-failed", { at: w.failed.failedAt, attempts: w.failed.attempts }), " ", w.failed.message),
+        el("p", {}, this.t("flotte-ui-removal-retry")));
+    }
+    const text = `${this.t("flotte-ui-removal-since")} ${since(w.requestedAt, now)}`;
+    return w.waiting
+      ? el("div", { class: "flotte-removal flotte-warning", "data-removal": "waiting" }, text, ". ", this.t("flotte-ui-removal-stuck"))
+      : el("span", { class: "flotte-removal", "data-removal": "running" }, text, " ");
   }
 
   /** After `bindDrone`: the number of agents whose waker points to another drone. */

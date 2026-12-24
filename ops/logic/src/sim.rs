@@ -30,9 +30,17 @@
 //! a detached part's values come back when it is attached again. Schedules count their failures
 //! as the kernel does (three in a row: `resting`), and `generator {"action": "list"}` lists them.
 //!
+//! Failed attempts are counted as in kernel 0.13: a lock by a filter on a processing type
+//! ([`RETRIES`]) finds what is due, `fail` or an expired lock counts one attempt, at the limit the
+//! kernel attaches the generated failure type, and `retry` or `discard` resolves it in an order of
+//! the kernel's own account ([`KERNEL`]), which runs the module's hooks like any other. Nobody but
+//! the kernel attaches, changes or takes off a failure type (`failure.kernel_only`). A write lock
+//! stops every writer who does not present it (`lock.held`), the module's carrier included.
+//!
 //! It knows only what the module uses, and decides rights the way the kernel's rules describe
-//! them: a right of a profile assigned at room R covers what lies in R or below; `write`
-//! includes `read`. What is not modelled (groups, blocks, `profileRooms`) is not used by the
+//! them: a right of a profile assigned at room R covers what lies in R or below, whatever `room`
+//! the profile names for the right (only an assignment at the root room gives a right there);
+//! `write` includes `read`. What is not modelled (groups, blocks, `profileRooms`) is not used by the
 //! module.
 
 use std::cell::{Cell, RefCell};
@@ -59,7 +67,9 @@ pub fn profile_rights(name: &str) -> Vec<(&'static [&'static str], &'static [&'s
             (R, &["flotte:Fleet", "flotte:Agent", "flotte:Session"]),
             (C, &["flotte:AdminRight"]),
             (RW, &["tasks:Task"]),
+            (R, &["flotte:WipeJob", "flotte:WipeJobFailure"]),
         ],
+        "flotte:failureAdmin" => vec![(&["read", "delete"], &["flotte:WipeJobFailure"])],
         "flotte:fleetOperator" => vec![
             (R, &["flotte:Fleet", "flotte:Agent", "flotte:Session"]),
             (RW, &["tasks:Task"]),
@@ -87,6 +97,7 @@ pub fn profile_rights(name: &str) -> Vec<(&'static [&'static str], &'static [&'s
                     "flotte:ScreenJob",
                 ],
             ),
+            (RW, &["flotte:WipeJob"]),
             (C, &["flotte:DroneRight"]),
         ],
         // the module's own account, in the module's rooms (the reads of accounts and rooms act
@@ -101,9 +112,11 @@ pub fn profile_rights(name: &str) -> Vec<(&'static [&'static str], &'static [&'s
                     "flotte:Screen",
                     "flotte:Job",
                     "flotte:ScreenJob",
+                    "flotte:WipeJob",
                     "tasks:Task",
                 ],
             ),
+            (&["read", "delete"], &["flotte:WipeJobFailure"]),
             (&["read", "create", "delete"], &["base:Room"]),
             (&["read", "grant", "delete"], &["base:Assignment"]),
             (&["delete"], &["base:AgentAccount"]),
@@ -137,6 +150,8 @@ pub fn profile_rights(name: &str) -> Vec<(&'static [&'static str], &'static [&'s
                     "flotte:Screen",
                     "flotte:Job",
                     "flotte:ScreenJob",
+                    "flotte:WipeJob",
+                    "flotte:WipeJobFailure",
                     "tasks:Task",
                 ],
             ),
@@ -170,6 +185,7 @@ pub const PROFILES: &[&str] = &[
     "flotte:operator",
     "flotte:fleetAdmin",
     "flotte:fleetOperator",
+    "flotte:failureAdmin",
     "flotte:paneViewer",
     "flotte:paneWriter",
     "flotte:paneOwner",
@@ -199,7 +215,31 @@ pub const FILTERS: &[(&str, &str, &str)] = &[
         "tasks:Task",
         "role = 'flotte:fleetOperator' and @tasks:open",
     ),
+    ("flotte:wipes", "flotte:WipeJob", "wipeRequestedAt.exists()"),
 ];
+
+/// The module's processing types (`@retries`), with the attempts and the failure context. A test
+/// reads them from `i3cm/types/flotte.ts`.
+pub const RETRIES: &[(&str, u32, &str)] = &[("flotte:WipeJob", 5, "flotte:jobs")];
+
+/// The account the kernel's own orders run under, as `me()` of a hook shows it.
+pub const KERNEL: &str = "kernel";
+
+/// The message of an attempt counted because its lock expired.
+pub const LOCK_EXPIRED: &str = "the lock expired before the work was done";
+
+/// The failure type the kernel generates for a processing type.
+pub fn failure_type(t: &str) -> String {
+    format!("{t}Failure")
+}
+
+/// The processing type of a generated failure type.
+fn failure_of(t: &str) -> Option<&'static str> {
+    RETRIES
+        .iter()
+        .find(|(p, _, _)| failure_type(p) == t)
+        .map(|(p, _, _)| *p)
+}
 
 /// The tasks module's named filter `tasks:open`, written out.
 pub const TASKS_OPEN: &str = "status in ('open', 'in_progress', 'waiting')";
@@ -270,6 +310,7 @@ pub const SESSION_PARTS: &[(&str, &[&str])] = &[
             "screenCount",
         ],
     ),
+    ("flotte:WipeJob", &["wipeRequestedAt", "wipeRequester"]),
 ];
 
 /// Where a bare name in a filter on a host type points: the host's own attribute, the one part
@@ -427,6 +468,24 @@ pub fn hash(secret: &str) -> String {
     )
 }
 
+/// A write lock (`POST /v1/locks`) on objects, until `expires`.
+#[derive(Clone, Debug)]
+pub struct Lock {
+    pub objects: Vec<String>,
+    pub holder: String,
+    pub expires: i64,
+    /// the processing type of the filter it was taken by: its expiry counts an attempt
+    pub work: Option<String>,
+}
+
+/// The failed attempts of a processing type at an object, below the limit.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Attempts {
+    pub count: u32,
+    /// a lock by filter leaves the object out until then
+    pub retry_at: i64,
+}
+
 #[derive(Clone, Debug)]
 pub struct Event {
     pub seq: u64,
@@ -495,6 +554,16 @@ pub struct World {
     pub lag: Cell<i64>,
     /// tests: every order as it was asked for, with the account that asked, refused ones too
     pub orders: Vec<(String, Value)>,
+    /// write locks by their id, expired ones until the next look
+    pub locks: BTreeMap<String, Lock>,
+    /// failed attempts by object and processing type
+    pub attempts: BTreeMap<(String, String), Attempts>,
+    /// the lock the running request presents (`I3cm-Lock`): module code writes with it
+    pub presented: Option<String>,
+    /// drone accounts a tenant administrator paused: a lock by filter finds them nothing
+    pub paused: BTreeSet<String>,
+    /// every reported attempt as it came in, with its object
+    pub reported: Vec<Value>,
     /// objects written in the open order
     touched: BTreeSet<String>,
     /// filter membership of touched objects when the order first touched them
@@ -893,6 +962,10 @@ impl World {
         let Some(o) = self.objs.get(id) else {
             return false;
         };
+        // the carrier reads the module's own parts by its profile, like anyone
+        if account == self.carrier && t.starts_with("flotte:") {
+            return self.carrier_may("read", t, o.rooms.first().map_or("", String::as_str));
+        }
         account == self.carrier
             || o.types.first().map(String::as_str) == Some(t)
             || self.right(account, "read", t, &o.rooms)
@@ -1048,7 +1121,11 @@ impl World {
             };
             // the module's `before` hook runs for every write of its types by another account
             if account != self.carrier {
-                for t in hooked.iter().filter(|t| t.starts_with("flotte:")) {
+                // a generated failure type has no hooks of its own
+                for t in hooked
+                    .iter()
+                    .filter(|t| t.starts_with("flotte:") && failure_of(t).is_none())
+                {
                     self.hook(account, op, t)?;
                 }
                 if written
@@ -1058,6 +1135,22 @@ impl World {
                 {
                     return Err(err("rights.denied", 404));
                 }
+            }
+            if account != KERNEL
+                && matches!(kind.as_str(), "create" | "attach" | "update" | "detach")
+                && let Some(t) = written.iter().find(|t| failure_of(t).is_some())
+            {
+                return Err(error(
+                    "failure.kernel_only",
+                    409,
+                    "only the kernel writes a failure type",
+                    "",
+                    json!({ "type": t }),
+                ));
+            }
+            self.check_lock(if kind == "link" { "" } else { &id })?;
+            if account == self.carrier {
+                self.check_carrier(&kind, &id, &written)?;
             }
             // the hooks of the tasks module run in every write of an object that carries a task
             if written.iter().chain(&hooked).any(|t| t == "tasks:Task") {
@@ -1131,6 +1224,9 @@ impl World {
                     {
                         return Err(err("requires.unmet", 409));
                     }
+                    if failure_of(&t).is_some_and(|p| !o.carries(p)) {
+                        return Err(err("requires.unmet", 409));
+                    }
                     self.touch(&id);
                     let o = self.objs.get_mut(&id).unwrap();
                     // the values of an earlier part come back (kernel 0.12.8); the tasks module
@@ -1169,6 +1265,10 @@ impl World {
                             json!({ "type": t }),
                         ));
                     }
+                    if self.is(&id, &failure_type(&t)) {
+                        return Err(err("requires.unmet", 409));
+                    }
+                    self.attempts.remove(&(id.clone(), t.clone()));
                     self.touch(&id);
                     let o = self.objs.get_mut(&id).unwrap();
                     let values = o.parts.remove(&t).unwrap_or_default();
@@ -1274,6 +1374,11 @@ impl World {
                     self.touch(&id);
                     self.objs.remove(&id);
                     self.links.retain(|l| l.from != id && l.to != id);
+                    self.attempts.retain(|(o, _), _| *o != id);
+                    for l in self.locks.values_mut() {
+                        l.objects.retain(|o| *o != id);
+                    }
+                    self.locks.retain(|_, l| !l.objects.is_empty());
                 }
                 other => return Err(err(&format!("order.unknown_op.{other}"), 400)),
             }
@@ -1375,6 +1480,132 @@ impl World {
                 (arts.contains(&art) || (art == "read" && arts.contains(&"write")))
                     && types.contains(&t)
             })
+    }
+
+    /// The rights of the module's carrier for an operation on the module's types and on tasks: like
+    /// anyone's, those of its profile. Deleting an object needs `delete` on every type it carries,
+    /// a failure type among them.
+    fn check_carrier(&self, kind: &str, id: &str, written: &[String]) -> Result<(), String> {
+        let Some(o) = self.objs.get(id) else {
+            return Ok(());
+        };
+        let (art, types): (&str, &[String]) = match kind {
+            "attach" => ("create", written),
+            "detach" => ("delete", written),
+            "update" => ("write", written),
+            "delete" => ("delete", &o.types),
+            _ => return Ok(()),
+        };
+        let room = o.rooms.first().map_or("", String::as_str);
+        for t in types
+            .iter()
+            .filter(|t| t.starts_with("flotte:") || *t == "tasks:Task")
+        {
+            if !self.carrier_may(art, t, room) {
+                return Err(error(
+                    "rights.denied",
+                    404,
+                    "not found, or no right",
+                    "",
+                    json!({ "art": art, "type": t }),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// `lock.held` while a write lock the running request does not present stands on an object.
+    fn check_lock(&self, id: &str) -> Result<(), String> {
+        match self.lock_on(id) {
+            Some((lock, l)) if self.presented.as_ref() != Some(lock) => Err(error(
+                "lock.held",
+                409,
+                "the object is locked by someone else",
+                "",
+                json!({ "id": id, "holder": l.holder, "expires": crate::time::iso(l.expires) }),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// The valid write lock on an object.
+    pub fn lock_on(&self, id: &str) -> Option<(&String, &Lock)> {
+        self.locks
+            .iter()
+            .find(|(_, l)| l.expires > self.clock && l.objects.iter().any(|o| o == id))
+    }
+
+    /// Whether a lock by filter for the processing type `t` finds the object now: no open failure,
+    /// no waiting time, no lock.
+    fn due(&self, id: &str, t: &str) -> bool {
+        !self.is(id, &failure_type(t))
+            && self
+                .attempts
+                .get(&(id.to_string(), t.to_string()))
+                .is_none_or(|a| a.retry_at <= self.clock)
+            && self.lock_on(id).is_none()
+    }
+
+    /// Counts a failed attempt. Below the limit the object waits 60 s, doubled each time, at most
+    /// an hour; at the limit, or when the attempt is `final`, the kernel attaches the failure type.
+    fn count_attempt(&mut self, id: &str, t: &str, report: &Value) -> Result<Value, String> {
+        let (_, retries, context) = RETRIES
+            .iter()
+            .find(|(p, _, _)| *p == t)
+            .copied()
+            .ok_or_else(|| err("failure.not_processing", 409))?;
+        let key = (id.to_string(), t.to_string());
+        let count = self.attempts.get(&key).map_or(0, |a| a.count) + 1;
+        let is_final = report["final"].as_bool().unwrap_or(false);
+        let failed = is_final || count >= retries;
+        let wait = (60_i64 << (count - 1).min(6)).min(3600);
+        self.attempts.insert(
+            key,
+            Attempts {
+                count,
+                retry_at: self.clock + wait * 1000,
+            },
+        );
+        if failed {
+            // the lock of whoever reports does not stop the kernel's own order
+            let held = std::mem::take(&mut self.locks);
+            let r = self.apply(
+                KERNEL,
+                &json!([{ "op": "attach", "id": id, "type": failure_type(t), "values": {
+                    "message": report["message"], "tool": report["tool"], "toolVersion": report["toolVersion"],
+                    "failedAt": crate::time::iso(self.clock), "attempts": count, "final": is_final,
+                    "processingType": t, "context": context,
+                    "resolution": null, "resolvedAt": null, "resolvedBy": null,
+                } }]),
+            );
+            self.locks = held;
+            r?;
+            self.commit();
+        }
+        Ok(json!({
+            "attempts": count, "retries": retries, "failed": failed, "counted": true,
+            "failureType": failure_type(t), "retryAfter": if failed { Value::Null } else { json!(wait) },
+        }))
+    }
+
+    /// Takes the expired locks away; one taken by filter for a processing type counts an attempt.
+    fn settle_locks(&mut self) {
+        let over: Vec<String> = self
+            .locks
+            .iter()
+            .filter(|(_, l)| l.expires <= self.clock)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for lock in over {
+            let l = self.locks.remove(&lock).unwrap();
+            let Some(t) = l.work else { continue };
+            for id in l.objects {
+                if self.is(&id, &t) && !self.is(&id, &failure_type(&t)) {
+                    self.count_attempt(&id, &t, &json!({ "message": LOCK_EXPIRED }))
+                        .unwrap_or_else(|e| panic!("counting an expired lock: {e}"));
+                }
+            }
+        }
     }
 
     /// The limit of granting when `account` creates or ends an assignment of `profile` at `room`:
@@ -2548,6 +2779,216 @@ impl Kernel {
             Err(_) => *self.w.borrow_mut() = saved,
         }
         r
+    }
+
+    /// `POST /v1/locks {"filter", "limit", "mode": "write", "ttl"}`: a write lock on objects a named
+    /// filter finds that are due and that the caller may lock (`write` on a type they carry). A
+    /// paused drone, and whoever finds nothing, gets the empty answer; no lock exists then.
+    pub fn lock_by_filter(
+        &self,
+        caller: &str,
+        filter: &str,
+        limit: usize,
+        ttl_s: i64,
+    ) -> Result<Value, String> {
+        let mut w = self.w.borrow_mut();
+        w.settle_locks();
+        let name = filter.strip_prefix('@').unwrap_or(filter);
+        let Some((_, t, wh)) = FILTERS.iter().find(|(n, _, _)| *n == name) else {
+            return Err(err("filter.unknown", 404));
+        };
+        let work = RETRIES.iter().any(|(p, _, _)| p == t);
+        let found: Vec<String> = if w.paused.contains(caller) {
+            Vec::new()
+        } else {
+            w.objs
+                .iter()
+                .filter(|(id, o)| {
+                    o.carries(t)
+                        && w.reads(caller, id)
+                        && w.reads_part(caller, id, t)
+                        && matches(o, t, wh)
+                        && w.due(id, t)
+                        && o.types
+                            .iter()
+                            .any(|x| w.right(caller, "write", x, &o.rooms))
+                })
+                .map(|(id, _)| id.clone())
+                .take(limit)
+                .collect()
+        };
+        if found.is_empty() {
+            return Ok(json!({ "lock": null, "mode": "write", "objects": [], "expires": null }));
+        }
+        let expires = w.clock + ttl_s * 1000;
+        let lock = w.secret("lk_");
+        w.locks.insert(
+            lock.clone(),
+            Lock {
+                objects: found.clone(),
+                holder: caller.into(),
+                expires,
+                work: work.then(|| t.to_string()),
+            },
+        );
+        Ok(
+            json!({ "lock": lock, "mode": "write", "objects": found, "expires": crate::time::iso(expires) }),
+        )
+    }
+
+    /// `POST /v1/locks/{id}/refresh`: the lock expires `ttl_s` seconds from now.
+    pub fn refresh_lock(&self, caller: &str, lock: &str, ttl_s: i64) -> Result<Value, String> {
+        let mut w = self.w.borrow_mut();
+        let clock = w.clock;
+        let l = w
+            .locks
+            .get_mut(lock)
+            .filter(|l| l.holder == caller && l.expires > clock)
+            .ok_or_else(|| err("lock.unknown", 404))?;
+        l.expires = clock + ttl_s * 1000;
+        Ok(json!({ "lock": lock, "expires": crate::time::iso(l.expires) }))
+    }
+
+    /// `DELETE /v1/locks/{id}`.
+    pub fn release_lock(&self, caller: &str, lock: &str) -> Result<Value, String> {
+        let mut w = self.w.borrow_mut();
+        w.settle_locks();
+        if w.locks.get(lock).is_none_or(|l| l.holder != caller) {
+            return Err(err("lock.unknown", 404));
+        }
+        w.locks.remove(lock);
+        Ok(json!({ "released": true }))
+    }
+
+    /// [`Kernel::call`] with a lock of the caller presented (`I3cm-Lock`): module code writes with
+    /// it.
+    pub fn call_locked(
+        &self,
+        caller: &str,
+        op: &str,
+        params: Value,
+        lock: &str,
+    ) -> Result<Value, String> {
+        if self
+            .w
+            .borrow()
+            .locks
+            .get(lock)
+            .is_some_and(|l| l.holder == caller)
+        {
+            self.w.borrow_mut().presented = Some(lock.into());
+        }
+        let r = self.call(caller, op, params, Via::Request);
+        self.w.borrow_mut().presented = None;
+        r
+    }
+
+    /// `POST /v1/objects/{id}/fail {"type", "message", "final", "tool", "toolVersion", "log"}`, with
+    /// the kernel's checks in its order.
+    pub fn fail(&self, caller: &str, id: &str, body: &Value) -> Result<Value, String> {
+        let mut w = self.w.borrow_mut();
+        w.settle_locks();
+        let s = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or_default();
+        let t = s("type").to_string();
+        if !RETRIES.iter().any(|(p, _, _)| *p == t) {
+            return Err(err("failure.not_processing", 409));
+        }
+        let n = s("message").trim().chars().count();
+        if n == 0 || n > 1000 {
+            return Err(err("failure.bad_message", 400));
+        }
+        if s("log").len() > 64 * 1024 {
+            return Err(err("failure.log_too_large", 400));
+        }
+        let rooms = w.objs.get(id).map(|o| o.rooms.clone()).unwrap_or_default();
+        if !w.reads(caller, id) || !w.right(caller, "write", &t, &rooms) {
+            return Err(err("rights.denied", 404));
+        }
+        if w.lock_on(id).is_some_and(|(_, l)| l.holder != caller) {
+            return Err(err("lock.held", 409));
+        }
+        if !w.is(id, &t) {
+            return Err(err("failure.not_attached", 409));
+        }
+        if w.is(id, &failure_type(&t)) {
+            return Err(err("failure.open", 409));
+        }
+        let mut report = body.clone();
+        report["object"] = json!(id);
+        report["by"] = json!(caller);
+        w.reported.push(report);
+        w.count_attempt(id, &t, body)
+    }
+
+    /// Whether an account may read (`read`) or resolve (`delete`) the failures of a processing
+    /// type: only by a right at the root room, and never a drone.
+    fn may_failures(&self, caller: &str, art: &str, t: &str) -> bool {
+        let w = self.w.borrow();
+        let root = [w.root.clone()];
+        !w.is(caller, "base:DroneAccount") && w.right(caller, art, &failure_type(t), &root)
+    }
+
+    /// The failure list (`GET /v1/failures`) as the caller sees it: every open failure of the
+    /// types it may read at the root room; whether it reads the object itself is `readable`.
+    pub fn failures(&self, caller: &str) -> Vec<Value> {
+        let mut out = Vec::new();
+        for (t, _, context) in RETRIES {
+            if !self.may_failures(caller, "read", t) {
+                continue;
+            }
+            let w = self.w.borrow();
+            for (id, o) in &w.objs {
+                if let Some(f) = o.of(&failure_type(t)) {
+                    out.push(json!({
+                        "id": id, "processingType": t, "context": context, "message": f.get("message"),
+                        "attempts": f.get("attempts"), "readable": w.reads(caller, id),
+                    }));
+                }
+            }
+        }
+        out
+    }
+
+    /// Resolves a failure in the kernel's own order: `retry` notes it on the failure part, takes
+    /// that off and sets the attempts back; `discard` takes the processing type off as well. The
+    /// module's hooks run and may refuse; then nothing changes.
+    pub fn resolve_failure(
+        &self,
+        caller: &str,
+        id: &str,
+        t: &str,
+        discard: bool,
+    ) -> Result<Value, String> {
+        if !self.may_failures(caller, "delete", t) {
+            return Err(err("rights.denied", 404));
+        }
+        let ft = failure_type(t);
+        if !self.w.borrow().is(id, &ft) {
+            return Err(err("failure.not_found", 404));
+        }
+        let saved = self.w.borrow().clone();
+        let resolution = if discard { "discarded" } else { "retried" };
+        let mut ops = vec![
+            json!({ "op": "update", "id": id, "types": { ft.as_str(): {
+                "resolution": resolution, "resolvedAt": crate::time::iso(self.now()), "resolvedBy": caller } } }),
+            json!({ "op": "detach", "id": id, "type": ft }),
+        ];
+        if discard {
+            ops.push(json!({ "op": "detach", "id": id, "type": t }));
+        }
+        let r = self.w.borrow_mut().apply(KERNEL, &json!(ops));
+        let mut w = self.w.borrow_mut();
+        match r {
+            Ok(_) => {
+                w.attempts.remove(&(id.to_string(), t.to_string()));
+                w.commit();
+                Ok(json!({ "id": id, "type": t, "resolution": resolution }))
+            }
+            Err(e) => {
+                *w = saved;
+                Err(e)
+            }
+        }
     }
 
     /// Objects of a type as the caller reads them (`GET /v1/types/{t}/objects`).

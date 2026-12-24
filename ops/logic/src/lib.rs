@@ -70,10 +70,16 @@ pub const FLEET: &str = "flotte:Fleet";
 pub const AGENT: &str = "flotte:Agent";
 pub const SESSION: &str = "flotte:Session";
 pub const SCREEN: &str = "flotte:Screen";
-/// The part of a session that carries its job for the drone (start, stop, keys, enroll, wipe).
+/// The part of a session that carries its job for the drone (start, stop, keys, enroll).
 pub const JOB: &str = "flotte:Job";
 /// The part of a session that carries its snapshot job.
 pub const SCREEN_JOB: &str = "flotte:ScreenJob";
+/// The part of a session whose agent is being removed: the removal waits for the drone. The one
+/// processing type of the module (`@retries`): the kernel counts its failed attempts.
+pub const WIPE_JOB: &str = "flotte:WipeJob";
+/// The failure type the kernel generates for [`WIPE_JOB`] and attaches when a removal failed for
+/// good. Only the kernel writes it.
+pub const WIPE_FAILURE: &str = "flotte:WipeJobFailure";
 /// The task type of the tasks module, attached by the module's schedules to agents and fleets.
 pub const TASK: &str = "tasks:Task";
 /// The role of the module's tasks.
@@ -89,8 +95,8 @@ pub const START_RIGHT: &str = "flotte:StartRight";
 pub const SHARE_RIGHT: &str = "flotte:ShareRight";
 pub const DRONE_RIGHT: &str = "flotte:DroneRight";
 pub const MARKERS: &[&str] = &[ADMIN_RIGHT, START_RIGHT, SHARE_RIGHT, DRONE_RIGHT];
-/// The types of the module that objects carry (the last two as parts of a session).
-pub const TYPES: &[&str] = &[FLEET, AGENT, SESSION, SCREEN, JOB, SCREEN_JOB];
+/// The types of the module that objects carry (the last three as parts of a session).
+pub const TYPES: &[&str] = &[FLEET, AGENT, SESSION, SCREEN, JOB, SCREEN_JOB, WIPE_JOB];
 
 pub const VIEWER: &str = "flotte:viewer";
 pub const OPERATOR: &str = "flotte:operator";
@@ -167,6 +173,7 @@ pub const OPERATIONS: &[OpDef] = &[
         ..op("claimJob", true, true, false)
     },
     op("reportJob", true, true, false),
+    op("reportWipe", true, true, false),
     op("reportState", true, true, false),
     OpDef {
         name: "overview",
@@ -249,6 +256,7 @@ pub fn dispatch(
         "unsharePane" => ops::unshare_pane(caller, need()?, p),
         "claimJob" => ops::claim_job(caller, need()?, p),
         "reportJob" => ops::report_job(caller, need()?, p),
+        "reportWipe" => ops::report_wipe(caller, need()?, p),
         "reportState" => ops::report_state(caller, need()?, p),
         "overview" => ops::overview(caller, p),
         "jobs" => ops::jobs(caller, p),

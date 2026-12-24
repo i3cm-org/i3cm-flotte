@@ -12,8 +12,9 @@ use crate::{
     ACCOUNTS_ROOM, ADMIN_RIGHT, AGENT, AGENT_PROFILE, CODE_MINUTES, DRONE, DRONE_RIGHT, FLEET,
     Host, JOB, MARKERS, MODULE_ORIGIN_PREFIX, MODULE_ROOM, OPERATOR, ORIGIN, PANE_OWNER,
     PANE_VIEWER, PANE_WRITER, SCREEN, SCREEN_JOB, SCREEN_TEXT, SESSION, SHARE_RIGHT, START_RIGHT,
-    TASK, all_ends, attr, attr_i64, attr_list, attr_str, attr_time, denied, error, error_id,
-    first_ref, has_type, id_of, query_all, refs, rooms_of, screen, time, version_of,
+    TASK, WIPE_FAILURE, WIPE_JOB, all_ends, attr, attr_i64, attr_list, attr_str, attr_time, denied,
+    error, error_id, first_ref, has_type, id_of, query_all, refs, rooms_of, screen, time,
+    version_of,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -253,9 +254,9 @@ enum Over {
 }
 
 /// Whether a new job of `kind` may overwrite the job part of the session at `now`: an ended job
-/// is overwritten; a running one blocks, except that a stop displaces a start or an input, and a
-/// wipe displaces anything but a claimed enrolment; an enrolment that hovers (unknown, its
-/// redemption may still run) blocks start, input and stop, not a new delivery or a wipe.
+/// is overwritten; a running one blocks, except that a stop displaces a start or an input; an
+/// enrolment that hovers (unknown, its redemption may still run) blocks start, input and stop, not
+/// a new delivery.
 fn over_run(ctx: &Ctx, kind: &str, now: i64) -> Result<Over, String> {
     let Some(j) = job::read(&ctx.session, Part::Run) else {
         return Ok(Over::Write);
@@ -264,7 +265,7 @@ fn over_run(ctx: &Ctx, kind: &str, now: i64) -> Result<Over, String> {
     match j.standing(now) {
         Standing::Ended => Ok(Over::Write),
         Standing::Hovering(until) => match kind {
-            "enroll" | "wipe" => Ok(Over::Write),
+            "enroll" => Ok(Over::Write),
             _ => Err(job_pending(sid, &j, until, now)),
         },
         Standing::Running(until) => match (kind, j.kind.as_str()) {
@@ -272,11 +273,6 @@ fn over_run(ctx: &Ctx, kind: &str, now: i64) -> Result<Over, String> {
             ("enroll", "enroll") => Err(enroll_pending(&ctx.agent_id, sid, &j)),
             ("stop", "start" | "keys") => Ok(Over::Write),
             ("stop", "stop") => Ok(Over::Same(j)),
-            ("wipe", "wipe") => Ok(Over::Same(j)),
-            ("wipe", "enroll") if j.state == JobState::Claimed => {
-                Err(enroll_pending(&ctx.agent_id, sid, &j))
-            }
-            ("wipe", _) => Ok(Over::Write),
             _ => Err(job_pending(sid, &j, until, now)),
         },
     }
@@ -1450,8 +1446,19 @@ fn agent_removed(agent_id: &str) -> String {
     )
 }
 
-/// Removes an agent: ends every assignment at its room, unbinds its account, and leaves a job
-/// `wipe` for the drone; the schedule deletes the objects once the wipe is done. An account the
+/// 409 `flotte.agent_removed` for an agent that is being removed: its session takes no new job.
+fn not_removed(ctx: &Ctx) -> Result<(), String> {
+    if attr_str(&ctx.agent, AGENT, "state") != "active" {
+        return Err(agent_removed(&ctx.agent_id));
+    }
+    Ok(())
+}
+
+/// Removes an agent: ends every assignment at its room, unbinds its account, ends the job under
+/// way and puts the removal (`flotte:WipeJob`) at its session for the drone, all in one order; the
+/// drone's report (`reportWipe`) deletes the objects once the home is gone. Called again, it writes
+/// nothing and says where the removal stands: `wiping`, or `failed` once the kernel gave it up
+/// (trying again is done in the kernel's failure list, not here). An account the
 /// module made for the agent ends its tokens and is deleted in the same operation; one a tenant
 /// administrator made stays as it is, only unbound. When the kernel refuses to delete the account
 /// (it holds assignments or memberships outside the module's rooms), the whole operation is
@@ -1463,29 +1470,23 @@ pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     readable(caller, agent_id, AGENT)?;
     let ctx = ctx_of_agent(sys, agent_id)?;
     let t = now(sys)?;
-    if attr_str(&ctx.agent, AGENT, "state") == "removing"
-        && let Some(j) = job::read(&ctx.session, Part::Run).filter(|j| j.kind == "wipe")
-    {
-        // a wipe the drone may still carry out, or one that is done, is the answer; a failed
-        // one, one that was never taken, and one whose outcome stayed unknown beyond the time
-        // for a late report are written anew (a wipe is repeated safely)
-        let under_way = match j.state {
-            JobState::Claimed | JobState::Done => true,
-            JobState::Unknown => !rules::closed(j.state, j.times, t),
-            JobState::Open => j.running(t),
-            _ => false,
+    if let Some(w) = job::wipe(&ctx.session) {
+        let state = if w.failed.is_some() {
+            "failed"
+        } else {
+            "wiping"
         };
-        if under_way {
-            return Ok(
-                json!({ "agent": agent_id, "job": ctx.session_id, "seq": j.seq, "state": j.state.as_str(), "foreignAccount": null }),
-            );
-        }
+        return Ok(
+            json!({ "agent": agent_id, "job": ctx.session_id, "seq": null, "state": state, "foreignAccount": null }),
+        );
     }
     // a code being redeemed would leave a token in a home that is about to go: refused before
-    // anything is written; any other job is displaced
-    let Over::Write = over_run(&ctx, "wipe", t)? else {
-        return Err(inconsistent("job", &ctx.session_id, &[]));
-    };
+    // anything is written; any other job is ended
+    if let Some(j) = job::read(&ctx.session, Part::Run)
+        .filter(|j| j.kind == "enroll" && j.state == JobState::Claimed)
+    {
+        return Err(enroll_pending(agent_id, &ctx.session_id, &j));
+    }
     let hs = holders(&ctx.session);
     let mut ops = end_assignments(sys, &hs);
     // every assignment of `flotte:agent` at the agent's room ends, also one whose id the agent
@@ -1521,8 +1522,12 @@ pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
         json!({ "state": "removing", "accountAssignment": null, "sealedCode": null, "sealedAt": null }),
     ));
     ops.push(update(&ctx.session_id, SESSION, json!({ "holders": [] })));
-    let (w, seq) = write_job(&ctx, Part::Run, "wipe", &caller.me(), t, Map::new());
-    ops.extend(w);
+    ops.extend(job::end_run(&ctx.session_id, &ctx.session, t));
+    ops.push(job::ask_wipe(
+        &ctx.session_id,
+        &time::iso(t),
+        Some(&caller.me()),
+    ));
     order_at_session(sys, &ctx, &ops)?;
     // an account the module made ends its tokens and is deleted: it no longer counts against
     // its sponsor's limit
@@ -1530,8 +1535,42 @@ pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
         delete_module_account(sys, &a)?;
     }
     Ok(
-        json!({ "agent": agent_id, "job": ctx.session_id, "seq": seq, "state": "open", "foreignAccount": foreign }),
+        json!({ "agent": agent_id, "job": ctx.session_id, "seq": null, "state": "wiping", "foreignAccount": foreign }),
     )
+}
+
+/// The order operations that delete an agent whose home is gone: its snapshot, its session with
+/// every part (also a failure that hangs there), the agent with its task, and its room. Its slot is
+/// free then.
+fn delete_agent(ctx: &Ctx) -> Vec<Value> {
+    let mut ops = Vec::new();
+    if let Some(s) = &ctx.screen_id {
+        ops.push(json!({ "op": "delete", "id": s }));
+    }
+    ops.push(json!({ "op": "delete", "id": ctx.session_id }));
+    ops.push(json!({ "op": "delete", "id": ctx.agent_id }));
+    ops.push(json!({ "op": "delete", "id": ctx.agent_room }));
+    ops
+}
+
+/// The fleet's drone removed the agent's home: deletes the agent. The drone calls it with its lock
+/// on the session (`I3cm-Lock`), which the kernel lets the module write with; called again after it
+/// worked, the session is gone (404).
+pub fn report_wipe(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
+    let session_id = param(p, "session")?;
+    readable(caller, session_id, SESSION)?;
+    let ctx = drone_ctx(caller, sys, ctx_of_session(sys, session_id)?)?;
+    if attr_str(&ctx.agent, AGENT, "state") != "removing" || job::wipe(&ctx.session).is_none() {
+        return Err(error(
+            "flotte.job_closed",
+            409,
+            "no removal waits at the session",
+            "Do nothing; release the lock.",
+            json!({ "job": session_id }),
+        ));
+    }
+    sys.order(&json!(delete_agent(&ctx)))?;
+    Ok(json!({ "agent": ctx.agent_id, "removed": true }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1557,6 +1596,7 @@ pub fn start_session(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Val
             json!({ "reason": "moduleAgent", "agent": agent_id }),
         ));
     }
+    not_removed(&ctx)?;
     if attr_str(&ctx.fleet, FLEET, "state") != "running" {
         return Err(error(
             "flotte.fleet_not_running",
@@ -1565,9 +1605,6 @@ pub fn start_session(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Val
             "Start the fleet's drone, or wait until it has registered.",
             json!({ "fleet": ctx.fleet_id }),
         ));
-    }
-    if attr_str(&ctx.agent, AGENT, "state") != "active" {
-        return Err(agent_removed(agent_id));
     }
     let state = ctx.session_state();
     if state != "stopped" && state != "exited" {
@@ -1611,6 +1648,7 @@ pub fn stop_session(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     {
         return Err(denied(START_RIGHT));
     }
+    not_removed(&ctx)?;
     if ctx.session_state() == "stopped" {
         return Err(error(
             "flotte.session_not_running",
@@ -1768,6 +1806,7 @@ fn pane_target(
             "`agent` must be the account of the session named by `object`.",
         ));
     }
+    not_removed(&ctx)?;
     Ok(ctx)
 }
 
@@ -2108,7 +2147,7 @@ pub fn report_job(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
         ("start", false) if old == "starting" && new_state.is_none() => {
             new_state = Some("stopped".into())
         }
-        ("stop", true) | ("wipe", true) if new_state.is_none() => {
+        ("stop", true) if new_state.is_none() => {
             new_state = Some("stopped".into());
             new_ref = new_ref.or(Some(String::new()));
         }
@@ -2296,8 +2335,8 @@ fn session_entry(caller: &dyn Host, entry: &mut Value, sid: &str, s: &Value, t: 
     // asked as the kernel's input route asks: `write` on every type the session carries
     let can_write = caller.may(sid, "write").unwrap_or(false);
     entry["canWrite"] = json!(can_write);
-    // a part of another type on the session blocks typing for whoever does not write it: the
-    // types the caller sees, besides the module's own
+    // a part of another module on the session blocks typing for whoever does not write it: the
+    // types the caller sees
     entry["writeBlockedBy"] = if can_write {
         json!([])
     } else {
@@ -2307,7 +2346,7 @@ fn session_entry(caller: &dyn Host, entry: &mut Value, sid: &str, s: &Value, t: 
                 .into_iter()
                 .flatten()
                 .filter_map(|t| t.get("type").and_then(Value::as_str).or(t.as_str()))
-                .filter(|t| ![SESSION, JOB, SCREEN_JOB].contains(t))
+                .filter(|t| !t.starts_with("flotte:"))
                 .collect::<Vec<_>>()
         )
     };
@@ -2320,6 +2359,17 @@ fn session_entry(caller: &dyn Host, entry: &mut Value, sid: &str, s: &Value, t: 
             "closedAt": j.times.closed.map(time::iso),
             "error": if j.error.is_empty() { Value::Null } else { json!(j.error) },
             "inputLength": job::value(s, Part::Run, "inputLength"),
+        }),
+        None => Value::Null,
+    };
+    // where the removal of the agent stands, for readers of that part (fleet administrators)
+    entry["wipe"] = match job::wipe(s) {
+        Some(w) => json!({
+            "requestedAt": w.requested_at,
+            "waiting": w.waiting(t),
+            "failed": w.failed.map(|f| json!({
+                "failedAt": f.failed_at, "attempts": f.attempts, "message": f.message,
+            })),
         }),
         None => Value::Null,
     };
@@ -2511,13 +2561,44 @@ fn writes_only_the_task(p: &Value) -> bool {
             .is_some_and(|t| t.len() == 1 && t.contains_key(crate::TASK))
 }
 
+/// Whether a hook event is an `update` of a session that names the failure type of its removal and
+/// nothing else. Only the kernel writes that type (it refuses anyone else with
+/// `failure.kernel_only`): when a person has a failed removal tried again, it first notes who and
+/// how, then takes the part off. The hooks of every type of the session see that update.
+fn writes_only_the_failure(p: &Value) -> bool {
+    let at_session = p
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| [SESSION, JOB, SCREEN_JOB, WIPE_JOB].contains(&t));
+    at_session
+        && p.get("on").and_then(Value::as_str) == Some("update")
+        && p.pointer("/op/op").and_then(Value::as_str) == Some("update")
+        && p.pointer("/op/types")
+            .and_then(Value::as_object)
+            .is_some_and(|t| t.len() == 1 && t.contains_key(WIPE_FAILURE))
+}
+
 /// Refuses every write to the module's objects that its carrier does not make, and every object
-/// of a marker type. Two exceptions: the agent registers its own pane (`registers_own_pane`), and
-/// an update of the task an object carries is not the module's to refuse (`writes_only_the_task`).
+/// of a marker type. Three exceptions: the agent registers its own pane (`registers_own_pane`), an
+/// update of the task an object carries is not the module's to refuse (`writes_only_the_task`), and
+/// neither is the kernel's note on a failed removal (`writes_only_the_failure`). Taking
+/// `flotte:WipeJob` off (which discarding the failure would do) gets an answer of its own: the
+/// agent would stay `removing` for good and its home, with its token, on the host.
 pub fn guard(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
     let t = p.get("type").and_then(Value::as_str).unwrap_or_default();
-    if writes_only_the_task(p) {
+    if writes_only_the_task(p) || writes_only_the_failure(p) {
         return Ok(json!({}));
+    }
+    // the hooks of this type are create, update and delete
+    let on = p.get("on").and_then(Value::as_str).unwrap_or_default();
+    if t == WIPE_JOB && !["create", "update"].contains(&on) && caller.me() != sys.me() {
+        return Err(error(
+            "flotte.wipe_required",
+            422,
+            "the agent's home still has to be removed",
+            "Use \"Try again\" in the failure list; the removal cannot be discarded.",
+            json!({ "on": on, "type": t, "id": p.get("id") }),
+        ));
     }
     if MARKERS.contains(&t) || (caller.me() != sys.me() && !registers_own_pane(caller, sys, p)) {
         return Err(error(
@@ -2532,9 +2613,10 @@ pub fn guard(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, Stri
 }
 
 /// Minutely, as the module's carrier: ages jobs (expired, failed by timeout, unknown), resets a
-/// session whose start failed, deletes closed jobs after their time, forgets the id of an agent's
-/// account that was deleted outside the module, and removes an agent whose home was wiped
-/// (objects, room, slot). It also shows what changed outside the module, on the agent and only on
+/// session whose start failed, deletes closed jobs after their time, and forgets the id of an
+/// agent's account that was deleted outside the module. A session with a removal waiting is the
+/// drone's and the kernel's: the schedule writes nothing there; an agent `removing` whose session
+/// lacks the removal gets it, whatever way led there. It also shows what changed outside the module, on the agent and only on
 /// a change: an assignment of `flotte:agent` that ended (`accountAssignment` emptied), an account
 /// switched off or on (`accountActive`), a sponsor who is no longer `linkedBy`
 /// (`sponsorChanged`, for accounts of another module, only while it reads the sponsor), and it
@@ -2548,25 +2630,6 @@ pub fn tick(h: &dyn Host, _p: &Value) -> Result<Value, String> {
     }
     for a in query_all(h, AGENT, json!({ "references": true, "limit": 500 }))? {
         plan_agent(h, &a, t, &mut out);
-    }
-    for session_id in std::mem::take(&mut out.wiped) {
-        // an agent whose home was wiped: its objects and its room go
-        let Ok(ctx) = ctx_of_session(h, &session_id) else {
-            continue;
-        };
-        if attr_str(&ctx.agent, AGENT, "state") != "removing" {
-            continue;
-        }
-        out.removed += 1;
-        // the session's parts go with it, the agent's task with the agent
-        if let Some(s) = &ctx.screen_id {
-            out.gone.push(json!({ "op": "delete", "id": s }));
-        }
-        out.gone
-            .push(json!({ "op": "delete", "id": ctx.session_id }));
-        out.gone.push(json!({ "op": "delete", "id": ctx.agent_id }));
-        out.gone
-            .push(json!({ "op": "delete", "id": ctx.agent_room }));
     }
     write_tick(h, out)
 }
@@ -2614,32 +2677,36 @@ struct TickPlan {
     expect: Map<String, Value>,
     /// changes to agents, one update per agent
     agents: std::collections::BTreeMap<String, Map<String, Value>>,
-    /// sessions whose wipe is done
-    wiped: Vec<String>,
-    /// deletions of the objects of removed agents
-    gone: Vec<Value>,
     changed: usize,
     detached: usize,
-    removed: usize,
+    wipes: usize,
     cleared: usize,
     shown: usize,
 }
 
-/// One session: ages its jobs, and settles a start that nothing dates any more.
+/// One session: ages its jobs, and settles a start that nothing dates any more. A session whose
+/// agent is being removed only gets the removal it may lack.
 fn plan_session(seen: &mut Seen, s: &Value, t: i64, out: &mut TickPlan) {
     let sid = id_of(s);
     let agent = first_ref(s, "agent").unwrap_or_default();
     let before = out.ops.len();
+    if job::wipe(s).is_some() {
+        return;
+    }
+    if seen.removing.contains(&agent) {
+        // every agent being removed has its removal at the session
+        out.wipes += 1;
+        out.ops.extend(job::end_run(&sid, s, t));
+        out.ops.push(job::ask_wipe(&sid, &time::iso(t), None));
+        out.expect.insert(sid, version_of(s));
+        return;
+    }
     let mut session_set = Map::new();
     for part in [Part::Run, Part::Screen] {
         let Some(j) = job::read(s, part) else {
             continue;
         };
         let kind = j.kind.as_str();
-        if kind == "wipe" && j.state == JobState::Done {
-            out.wiped.push(sid.clone());
-            continue;
-        }
         match rules::tick(kind, j.state, j.times, t) {
             rules::Tick::Keep => {}
             rules::Tick::Set(to, err) => {
@@ -2685,10 +2752,6 @@ fn plan_session(seen: &mut Seen, s: &Value, t: i64, out: &mut TickPlan) {
                 }
             }
             rules::Tick::Detach => {
-                // a failed wipe stays on an agent being removed: it is what asks for help
-                if kind == "wipe" && seen.removing.contains(&agent) {
-                    continue;
-                }
                 out.detached += 1;
                 out.ops.extend(job::detach(&sid, part));
             }
@@ -2829,13 +2892,11 @@ fn write_tick(h: &dyn Host, out: TickPlan) -> Result<Value, String> {
     for (id, m) in out.agents {
         ops.push(update(&id, AGENT, Value::Object(m)));
     }
-    // the objects of removed agents last
-    ops.extend(out.gone);
     if !ops.is_empty() {
         h.order(&json!({ "ops": ops, "expectVersions": out.expect }))?;
     }
     Ok(
-        json!({ "changed": out.changed, "detached": out.detached, "removedAgents": out.removed, "accountsGone": out.cleared, "agentsShown": out.shown }),
+        json!({ "changed": out.changed, "detached": out.detached, "wipesAdded": out.wipes, "accountsGone": out.cleared, "agentsShown": out.shown }),
     )
 }
 
@@ -2846,19 +2907,33 @@ fn write_tick(h: &dyn Host, out: TickPlan) -> Result<Value, String> {
 /// the rest.
 const MIGRATE_ORDERS: usize = 10;
 
+/// The counts the upgrade hook answers with, over all its sections.
+const MIGRATE_COUNTS: [&str; 8] = [
+    "deletedJobs",
+    "sessionsStopped",
+    "enrolmentsFailed",
+    "agentsRemoved",
+    "wipesMoved",
+    "wipesAdded",
+    "fleetsStopped",
+    "accountIdsMoved",
+];
+
 /// The upgrade hook, as the module's carrier, in sections: deletes the jobs of versions before
 /// 0.5.0 (objects of their own, which the job part's host requirement no longer allows), settles
 /// what they left as the schedule would have (a start under way stops, a delivery under way
-/// fails, an agent being removed gets its wipe again), and stops every running fleet whose drone
-/// is older than the protocol ([`rules::OLDEST_DRONE`]) until a newer one registers. Each of these steps finds its work
+/// fails), gives every agent being removed its removal ([`settle_removal`]: before 0.7.0 that was a
+/// job `wipe`), and stops every running fleet whose drone is older than the protocol
+/// ([`rules::OLDEST_DRONE`]) until a newer one registers. Each of these steps finds its work
 /// afresh. The last step walks every session once and turns the references of versions before
 /// 0.6.0 that only noted who did something into texts ([`job::references_to_text`]): a reference
 /// to an account may stop the deletion of that account. An end can name an account the carrier
 /// does not read, so nothing tells which sessions are done; the walk hands on how far it came
 /// (`state.after`, the id of the last session). A section may run twice, and a second run changes
-/// no data. Unlinking gives a session a new version even where the end is empty, so ends that show
-/// nothing are unlinked only when the upgrade comes from a version before 0.6.0 (`from`, which the
-/// kernel gives in every section; missing or unreadable counts as before).
+/// no data; the counts go from section to section (`state.counts`). Unlinking gives a session a new
+/// version even where the end is empty, so ends that show nothing are unlinked only when the
+/// upgrade comes from a version before 0.6.0 (`from`, which the kernel gives in every section;
+/// missing or unreadable counts as before).
 pub fn migrate(h: &dyn Host, p: &Value) -> Result<Value, String> {
     let t = now(h)?;
     let state = p.get("state");
@@ -2867,87 +2942,112 @@ pub fn migrate(h: &dyn Host, p: &Value) -> Result<Value, String> {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let mut moved = state
-        .and_then(|s| s.get("moved"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
+    let mut counts: std::collections::BTreeMap<&str, i64> = MIGRATE_COUNTS
+        .iter()
+        .map(|k| {
+            let n = state
+                .and_then(|s| s.pointer(&format!("/counts/{k}")))
+                .and_then(Value::as_i64);
+            (*k, n.unwrap_or(0))
+        })
+        .collect();
     let from = p.get("from").and_then(Value::as_str).unwrap_or_default();
     let had_references = !rules::at_least(from, "0.6.0");
-    let mut work: Vec<Vec<Value>> = Vec::new();
+    // the orders of the first steps, each with the count it adds to
+    let mut work: Vec<(&str, Vec<Value>)> = Vec::new();
     // 1. old jobs: objects of the job type that are not sessions
-    let mut deleted = 0;
     for j in query_all(h, JOB, json!({ "limit": 500 }))? {
         if !has_type(&j, SESSION) {
-            deleted += 1;
-            work.push(vec![json!({ "op": "delete", "id": id_of(&j) })]);
+            work.push((
+                "deletedJobs",
+                vec![json!({ "op": "delete", "id": id_of(&j) })],
+            ));
         }
     }
+    let agents = query_all(h, AGENT, json!({ "references": true, "limit": 500 }))?;
+    let removing = |a: &Value| attr_str(a, AGENT, "state") == "removing";
+    let going: std::collections::BTreeSet<String> = agents
+        .iter()
+        .filter(|a| removing(a))
+        .filter_map(|a| first_ref(a, "session"))
+        .collect();
     // 2. what the old jobs under way leave: only where no job part of this version stands
-    // (so that a later upgrade touches nothing that runs)
-    let mut stopped = 0;
-    let mut wipes = 0;
-    let mut failed = 0;
+    // (so that a later upgrade touches nothing that runs), and no removal waits already
     let sessions: std::collections::BTreeMap<String, Value> =
         query_all(h, SESSION, json!({ "references": true, "limit": 500 }))?
             .into_iter()
             .map(|s| (id_of(&s), s))
             .collect();
-    for s in sessions.values() {
-        if attr_str(s, SESSION, "state") == "starting" && job::read(s, Part::Run).is_none() {
-            stopped += 1;
-            work.push(vec![update(
-                &id_of(s),
-                SESSION,
-                json!({ "state": "stopped", "stateSince": time::iso(t) }),
-            )]);
+    for (id, s) in &sessions {
+        if attr_str(s, SESSION, "state") == "starting"
+            && job::read(s, Part::Run).is_none()
+            && job::wipe(s).is_none()
+        {
+            work.push((
+                "sessionsStopped",
+                vec![update(
+                    id,
+                    SESSION,
+                    json!({ "state": "stopped", "stateSince": time::iso(t) }),
+                )],
+            ));
         }
     }
-    for a in query_all(h, AGENT, json!({ "references": true, "limit": 500 }))? {
-        let aid = id_of(&a);
-        let part = first_ref(&a, "session")
-            .and_then(|s| sessions.get(&s))
-            .and_then(|s| job::read(s, Part::Run));
-        if attr_str(&a, AGENT, "enroll") == "delivered" && part.is_none() {
-            failed += 1;
-            work.push(vec![update(
-                &aid,
-                AGENT,
-                json!({ "enroll": "failed", "enrollError": "drone_timeout", "sealedCode": null, "sealedAt": null }),
-            )]);
-        }
-        if attr_str(&a, AGENT, "state") == "removing"
-            && let Some(sid) = first_ref(&a, "session")
-            && let Ok(s) = h.get(&sid)
-            && job::read(&s, Part::Run).is_none()
+    let mut without_session = 0;
+    for a in &agents {
+        let session = first_ref(a, "session");
+        let read = session.as_ref().and_then(|s| sessions.get(s));
+        if attr_str(a, AGENT, "enroll") == "delivered"
+            && read.is_none_or(|s| job::read(s, Part::Run).is_none() && job::wipe(s).is_none())
         {
-            wipes += 1;
-            let (w, _) = job::write(&sid, &s, Part::Run, "wipe", &h.me(), t, Map::new());
-            work.push(w);
+            work.push((
+                "enrolmentsFailed",
+                vec![update(
+                    &id_of(a),
+                    AGENT,
+                    json!({ "enroll": "failed", "enrollError": "drone_timeout", "sealedCode": null, "sealedAt": null }),
+                )],
+            ));
+        }
+        if removing(a) {
+            match session {
+                Some(sid) => work.extend(settle_removal(h, &sid, t)?),
+                None => without_session += 1,
+            }
         }
     }
     // 3. running fleets whose drone does not speak this version's protocol wait for a new drone
-    let mut fleets = 0;
     for f in query_all(h, FLEET, json!({ "limit": 500 }))? {
         if attr_str(&f, FLEET, "state") == "running"
             && !rules::drone_current(&attr_str(&f, FLEET, "droneVersion"))
         {
-            fleets += 1;
-            work.push(vec![update(
-                &id_of(&f),
-                FLEET,
-                json!({ "state": "stopped" }),
-            )]);
+            work.push((
+                "fleetsStopped",
+                vec![update(&id_of(&f), FLEET, json!({ "state": "stopped" }))],
+            ));
         }
     }
     let mut more = work.len() > MIGRATE_ORDERS;
     let mut left = MIGRATE_ORDERS.saturating_sub(work.len());
-    for w in work.into_iter().take(MIGRATE_ORDERS) {
-        h.order(&json!(w))?;
+    for (count, ops) in work.into_iter().take(MIGRATE_ORDERS) {
+        h.order(&json!(ops))?;
+        *counts.entry(count).or_default() += 1;
     }
     // 4. references that only noted who did something become texts, session by session in the
     // order of their ids
     let start = after.clone();
     for (id, s) in sessions.iter().filter(|(id, _)| **id > start) {
+        // step 2 may have changed or deleted the session of an agent being removed
+        let fresh = if going.contains(id) {
+            h.get(id).ok()
+        } else {
+            None
+        };
+        let s = match &fresh {
+            Some(s) => s,
+            None if going.contains(id) => continue,
+            None => s,
+        };
         let (ops, n) = job::references_to_text(id, s, had_references);
         if ops.is_empty() {
             continue;
@@ -2958,14 +3058,52 @@ pub fn migrate(h: &dyn Host, p: &Value) -> Result<Value, String> {
         }
         left -= 1;
         h.order(&json!(ops))?;
-        moved += n;
+        *counts.entry("accountIdsMoved").or_default() += n;
         after = id.clone();
     }
     if more {
-        return Ok(json!({ "more": true, "state": { "after": after, "moved": moved } }));
+        return Ok(json!({ "more": true, "state": { "after": after, "counts": counts } }));
     }
-    Ok(json!({
-        "deletedJobs": deleted, "sessionsStopped": stopped, "enrolmentsFailed": failed,
-        "wipes": wipes, "fleetsStopped": fleets, "accountIdsMoved": moved,
-    }))
+    let mut out = json!(counts);
+    out["removingWithoutSession"] = json!(without_session);
+    Ok(out)
+}
+
+/// The order that gives the session of an agent being removed its removal, with the count it adds
+/// to, or nothing when the session has it (read here, in the section that writes: a second section
+/// or a second upgrade never attaches it twice). A job `wipe` of a version before 0.7.0 that is done
+/// deletes the agent, as the schedule would have; any other becomes the removal, with its time and
+/// who asked for it. Otherwise (another job took its place, or none is there) the removal is asked
+/// for now, by nobody known.
+fn settle_removal(
+    h: &dyn Host,
+    session_id: &str,
+    t: i64,
+) -> Result<Option<(&'static str, Vec<Value>)>, String> {
+    let s = object(h, session_id, SESSION)?;
+    if job::wipe(&s).is_some() {
+        return Ok(None);
+    }
+    let Some(j) = job::read(&s, Part::Run).filter(|j| j.kind == "wipe") else {
+        let mut ops: Vec<Value> = job::end_run(session_id, &s, t).into_iter().collect();
+        ops.push(job::ask_wipe(session_id, &time::iso(t), None));
+        return Ok(Some(("wipesAdded", ops)));
+    };
+    if j.state == JobState::Done {
+        return Ok(Some((
+            "agentsRemoved",
+            delete_agent(&ctx_of_session(h, session_id)?),
+        )));
+    }
+    // before 0.6.0 a reference named the account
+    let requester = Some(attr_str(&s, JOB, &Part::Run.requester()))
+        .filter(|x| !x.is_empty())
+        .or_else(|| first_ref(&s, &Part::Run.requested_by()));
+    let mut ops = job::detach(session_id, Part::Run);
+    ops.push(job::ask_wipe(
+        session_id,
+        &j.requested_at,
+        requester.as_deref(),
+    ));
+    Ok(Some(("wipesMoved", ops)))
 }

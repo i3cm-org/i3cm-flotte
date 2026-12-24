@@ -25,7 +25,7 @@ use serde_json::{Map, Value, json};
 
 use crate::job::{self, Part};
 use crate::ops::deactivated;
-use crate::rules::{JobState, LATE_REPORT_MS, closed};
+use crate::rules::JobState;
 use crate::{
     AGENT, FLEET, Host, ORIGIN, SESSION, TASK, TASK_ROLE, attr, attr_str, attr_time, first_ref,
     has_type, id_of, query_all, refs, time, version_of,
@@ -149,6 +149,8 @@ pub struct AgentFacts {
     pub state_since: Option<i64>,
     /// the session's job part: kind, state, closed
     pub job: Option<(String, JobState, Option<i64>)>,
+    /// the removal waiting at the session
+    pub wipe: Option<job::Wipe>,
     /// the agent's account as the session keeps it (`accountId`)
     pub account_id: String,
     /// whether the carrier reads that account (asked only of a session that runs unregistered)
@@ -170,15 +172,10 @@ pub struct AgentFacts {
 pub fn agent_pieces(f: &AgentFacts, now: i64) -> (Vec<String>, bool) {
     let mut out = Vec::new();
     if f.removing {
-        // only a removal that failed for good
-        if let Some((kind, state, closed)) = &f.job
-            && kind == "wipe"
-            && matches!(state, JobState::Failed | JobState::Expired)
-        {
-            out.push(format!(
-                "removal failed {}",
-                closed.map(minute).unwrap_or_default()
-            ));
+        // only a removal that does not get on: one that failed for good stands in the kernel's
+        // failure list, and no case stands in both for good
+        if let Some(w) = f.wipe.as_ref().filter(|w| w.waiting(now)) {
+            out.push(format!("removal waiting since {}", minute(w.requested)));
         }
         return (out, false);
     }
@@ -637,16 +634,8 @@ fn agent_facts(h: &dyn Host, agent: &Value, session: Option<&Value>, now: i64) -
     if let Some(s) = session {
         f.session_state = attr_str(s, SESSION, "state");
         f.state_since = attr_time(s, SESSION, "stateSince");
-        f.job = job::read(s, Part::Run).map(|j| {
-            // a wipe whose outcome stayed unknown beyond the time for a late report counts as
-            // failed: nobody carries it out any more
-            if j.kind == "wipe" && j.state == JobState::Unknown && closed(j.state, j.times, now) {
-                let since = j.times.claimed.unwrap_or(j.times.requested) + LATE_REPORT_MS;
-                (j.kind, JobState::Failed, Some(since))
-            } else {
-                (j.kind, j.state, j.times.closed)
-            }
-        });
+        f.job = job::read(s, Part::Run).map(|j| (j.kind, j.state, j.times.closed));
+        f.wipe = job::wipe(s);
         f.account_id = attr_str(s, SESSION, "accountId");
         f.account_readable = unregistered(s, now) && h.get(&f.account_id).is_ok();
         f.registered = first_ref(s, "account");

@@ -48,6 +48,15 @@ export const profiles: (ProfileDef & { assign?: Assign })[] = [
     { sign: "+", art: ["read"], types: ["flotte:Fleet", "flotte:Agent", "flotte:Session"], room: "flotte" },
     { sign: "+", art: ["create"], types: ["flotte:AdminRight"], room: "flotte" },
     { sign: "+", art: ["read", "write"], types: ["tasks:Task"], room: "flotte" },
+    // whether a removal waits or failed, and why; resolving a failure needs `failureAdmin`
+    { sign: "+", art: ["read"], types: ["flotte:WipeJob", "flotte:WipeJobFailure"], room: "flotte" },
+  ] },
+  /** At the tenant's root room, assigned there by a tenant administrator, next to `fleetAdmin`:
+   * reads the removals of agents that failed for good in the kernel's failure list and has them
+   * tried again. An assignment puts every right of its profile at its own room, so at the room
+   * `flotte` this profile does nothing, and `fleetAdmin` could not carry these rights. */
+  { name: "failureAdmin", assign: "person", rights: [
+    { sign: "+", art: ["read", "delete"], types: ["flotte:WipeJobFailure"], room: "root" },
   ] },
   /** At an agent's room, assigned by `sharePane` (mode read): reads the snapshot. */
   { name: "paneViewer", assign: "data", rights: [
@@ -69,9 +78,12 @@ export const profiles: (ProfileDef & { assign?: Assign })[] = [
     { sign: "+", art: ["create"], types: ["flotte:ShareRight"], room: "flotte" },
   ] },
   /** At a fleet's room, assigned by `bindDrone` to the fleet's drone account: reads the fleet's
-   * objects, claims and reports jobs, reports states. */
+   * objects, claims and reports jobs, reports states. `write` on `flotte:WipeJob` lets it lock a
+   * session whose agent is being removed and report a failed attempt to the kernel; `guard`
+   * refuses every write of the part itself. No `create`: that would let it lock any session. */
   { name: "drone", assign: "account", rights: [
     { sign: "+", art: ["read"], types: ["flotte:Fleet", "flotte:Agent", "flotte:Session", "flotte:Screen", "flotte:Job", "flotte:ScreenJob"], room: "flotte" },
+    { sign: "+", art: ["read", "write"], types: ["flotte:WipeJob"], room: "flotte" },
     { sign: "+", art: ["create"], types: ["flotte:DroneRight"], room: "flotte" },
   ] },
   /** At an agent's room, assigned by the module to the agent's own account (`createAccount`,
@@ -87,9 +99,11 @@ export const profiles: (ProfileDef & { assign?: Assign })[] = [
    * included; no object of a marker type is ever made (`guard`). It deletes the agent
    * accounts the module made (removeAgent, linkAccount), after asking the kernel with
    * `account-info` that an account is one of them: the right reaches every agent account below
-   * the room `flotte`. */
+   * the room `flotte`. `delete` on `flotte:WipeJobFailure` lets it delete a session at which a
+   * failed removal hangs; it does not act at the root room, so the carrier resolves no failure. */
   { name: "system", assign: "account", selfService: "Only the module's own account holds it: it writes sessions, jobs and assignments inside the module's operations, which check who asks.", rights: [
-    { sign: "+", art: ["read", "write", "create", "delete"], types: ["flotte:Fleet", "flotte:Agent", "flotte:Session", "flotte:Screen", "flotte:Job", "flotte:ScreenJob", "tasks:Task"], room: "flotte" },
+    { sign: "+", art: ["read", "write", "create", "delete"], types: ["flotte:Fleet", "flotte:Agent", "flotte:Session", "flotte:Screen", "flotte:Job", "flotte:ScreenJob", "flotte:WipeJob", "tasks:Task"], room: "flotte" },
+    { sign: "+", art: ["read", "delete"], types: ["flotte:WipeJobFailure"], room: "flotte" },
     { sign: "+", art: ["read", "create", "delete"], types: ["base:Room"], room: "flotte" },
     { sign: "+", art: ["read", "grant", "delete"], types: ["base:Assignment"], room: "flotte" },
     { sign: "+", art: ["delete"], types: ["base:AgentAccount"], room: "flotte" },
@@ -123,7 +137,8 @@ export const operations: Op[] = [
   /** Delivers a redemption code sealed in the browser for the fleet's drone (job `enroll`), or
    * delivers a waiting one again. Calls no account function of the kernel. */
   { name: "deliverCode", impersonates: ["system"], directOnly: true, humanOnly: true },
-  /** Removes an agent; deletes an account the module made for it. */
+  /** Removes an agent: leaves the removal (`flotte:WipeJob`) for the drone; deletes an account the
+   * module made for it. */
   { name: "removeAgent", impersonates: ["system"], directOnly: true, humanOnly: true },
   { name: "startSession", impersonates: ["system"], directOnly: true },
   { name: "stopSession", impersonates: ["system"], directOnly: true },
@@ -135,13 +150,17 @@ export const operations: Op[] = [
    * not keep beside the job. */
   { name: "claimJob", impersonates: ["system"], directOnly: true, secretResult: true },
   { name: "reportJob", impersonates: ["system"], directOnly: true },
+  /** The drone removed the home of an agent being removed: deletes the agent with its session,
+   * snapshot and room. Called with the drone's lock on the session. */
+  { name: "reportWipe", impersonates: ["system"], directOnly: true },
   { name: "reportState", impersonates: ["system"], directOnly: true },
   { name: "overview", dataSource: true },
   { name: "jobs", dataSource: true },
   /** Hook handler: refuses every write to the module's objects not made by its carrier, with the
-    * two exceptions named at `hooks`. */
+    * three exceptions named at `hooks`. */
   { name: "guard", impersonates: ["system"], hookOnly: true },
-  /** Schedule: ages jobs, resets failed starts, detaches old jobs, deletes removed agents. */
+  /** Schedule: ages jobs, resets failed starts, detaches old jobs, sees to it that every agent being
+   * removed has its removal (`flotte:WipeJob`) at the session. */
   { name: "tick" },
   /** Schedules: bring the module's tasks (`tasks:Task` at agents and fleets) in step with what
    * people must do; minutely from the module's own attributes, hourly with the state of the agent
@@ -163,12 +182,15 @@ export const pane = { type: "flotte:Session", show: "showPane", keys: "sendKeys"
 
 /** `jobs` and `screenJobs`: sessions with a job for the drone (the attributes of the job parts,
  * named bare as the kernel resolves them on the session). `attention`: sessions that wait for a
- * person. `fleetTasks`: the module's open tasks, for the task list. */
+ * person. `fleetTasks`: the module's open tasks, for the task list. `wipes`: agents waiting to be
+ * removed; the drone locks by this filter, and its type is the processing type, so that the kernel
+ * counts a lock that expired as a failed attempt. */
 export const filters: Record<string, FilterDef> = {
   jobs: { type: "flotte:Session", where: "jobState = 'open'" },
   screenJobs: { type: "flotte:Session", where: "screenState = 'open'" },
   attention: { type: "flotte:Session", where: "state in ('trust_prompt', 'auth_prompt')" },
   fleetTasks: { type: "tasks:Task", where: "role = 'flotte:fleetOperator' and @tasks:open" },
+  wipes: { type: "flotte:WipeJob", where: "wipeRequestedAt.exists()" },
 };
 
 export const schedules: ScheduleDef[] = [
@@ -190,10 +212,15 @@ export const pages: PageDef[] = [
 
 /** Every write to the module's objects that its carrier does not make is refused (`guard`), also
  * one by a tenant administrator through the object API; no object of a marker type is ever
- * created. Two writes pass: an update of an agent or fleet that names `tasks:Task` alone (people
- * working on the task; the kernel runs these hooks for it too), and the agent account bound to an agent (`Agent.account`) linking
- * `account` of that agent's session to itself (registering its pane); unlinking it does not pass. Placing, removing and moving run no hook. Written out as a plain literal: typecat reads
- * `module.ts` statically and accepts no computed values. */
+ * created. Three writes pass: an update of an agent or fleet that names `tasks:Task` alone (people
+ * working on the task; the kernel runs these hooks for it too), an update of a session that names
+ * `flotte:WipeJobFailure` alone (only the kernel writes that type: it notes how a failure was
+ * resolved before it takes the part off), and the agent account bound to an agent
+ * (`Agent.account`) linking `account` of that agent's session to itself (registering its pane);
+ * unlinking it does not pass. Discarding a failed removal would take `flotte:WipeJob` off and leave
+ * the agent and its home behind for good: `guard` refuses it (`flotte.wipe_required`), trying again
+ * is the way. Placing, removing and moving run no hook. Written out as a plain literal: typecat
+ * reads `module.ts` statically and accepts no computed values. */
 export const hooks: HookDef[] = [
   // create, update and delete of the module's objects
   { type: "flotte:Fleet", on: "create", phase: "before", op: "guard" },
@@ -214,6 +241,9 @@ export const hooks: HookDef[] = [
   { type: "flotte:ScreenJob", on: "create", phase: "before", op: "guard" },
   { type: "flotte:ScreenJob", on: "update", phase: "before", op: "guard" },
   { type: "flotte:ScreenJob", on: "delete", phase: "before", op: "guard" },
+  { type: "flotte:WipeJob", on: "create", phase: "before", op: "guard" },
+  { type: "flotte:WipeJob", on: "update", phase: "before", op: "guard" },
+  { type: "flotte:WipeJob", on: "delete", phase: "before", op: "guard" },
   { type: "flotte:Screen", on: "text", phase: "before", op: "guard" },
   // no object of a marker type is ever created
   { type: "flotte:AdminRight", on: "create", phase: "before", op: "guard" },

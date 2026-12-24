@@ -1,4 +1,4 @@
-import { ns, indexed, unique, uniqueIn, texts, noFreeze, requires, Ref, DateTime, LocalDate, Enum, Int } from "@i3cm/lib";
+import { ns, indexed, unique, uniqueIn, texts, noFreeze, requires, retries, failureContext, Ref, DateTime, LocalDate, Enum, Int } from "@i3cm/lib";
 import { Account, AgentAccount, DroneAccount } from "@i3cm/base";
 
 /** A fleet: one fleet drone and its pane host, with a number of slots for agents. Lies in its own
@@ -109,7 +109,7 @@ export class Session {
   /** The account (an id) that started the current or last run; a text, never a reference, like
    * `Agent.linkedBy`. */
   starter?: string;
-  // before 0.6.0: declared for one more version so that the upgrade can move the id into
+  // before 0.6.0: still declared so that the upgrade can move the id into
   // `starter` and end the reference; never linked
   startedBy?: Ref<Account, "flotteStarted">;
 }
@@ -123,8 +123,8 @@ export class Screen {
   session!: Ref<Session, "screen", "0..1">;
 }
 
-/** The job of a session for the fleet's drone: a start, a stop, an input, an enrolment or wiping
- * the agent's home. A part of the session, at most one per session: a new job overwrites the one
+/** The job of a session for the fleet's drone: a start, a stop, an input or an enrolment (`wipe`
+ * is of versions before 0.7.0: read by the upgrade, never written). A part of the session, at most one per session: a new job overwrites the one
  * that ended and counts `jobSeq` up. The caller writes it through an operation; the drone claims
  * and closes it. Read only by holders of `paneWriter` or `paneOwner`, the drone and the carrier.
  * Every attribute carries the prefix `job`, as filters on the session name a part's attributes
@@ -186,6 +186,20 @@ export class ScreenJob {
   screenRequestedBy?: Ref<Account, "flotteScreenRequested">;
   screenDay?: LocalDate;
   screenCount?: Int;
+}
+
+/** The removal of an agent, waiting at its session: while this part hangs there, the agent's home
+ * on the fleet is still to be removed. A part of its own beside `flotte:Job`, because it alone is
+ * work the kernel counts: the fleet's drone takes the session with a lock by the filter `wipes`
+ * and either reports the removal (`reportWipe`, which deletes the agent) or a failed attempt
+ * (`fail`). After the fifth attempt the kernel attaches `flotte:WipeJobFailure` (generated), and
+ * the case stands in the kernel's failure list, context `flotte:jobs`. The lock says "in work",
+ * the failure part "failed": the part itself carries no state. */
+@ns("flotte") @requires(Session) @noFreeze @retries(5) @failureContext("jobs")
+export class WipeJob {
+  wipeRequestedAt!: DateTime;
+  /** The account (an id) that asked for the removal; a text, never a reference. */
+  wipeRequester?: string;
 }
 
 /** Marker types: no object of them ever exists. `create` on one in a profile means "may call

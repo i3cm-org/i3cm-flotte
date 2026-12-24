@@ -30,6 +30,12 @@
 //!   `GET /v1/types/{t}/objects?where=&after=&limit=`, `PATCH /v1/objects/{id}` (a direct write,
 //!   refused for the module's types), in the answer forms of the kernel: object reads without
 //!   `references` except from the batch with `references: true`, lists as bare arrays of summaries.
+//! - `POST /v1/locks {"filter", "limit", "mode", "ttl"}`, `POST /v1/locks/{id}/refresh {"ttl"}`,
+//!   `DELETE /v1/locks/{id}` and the header `I3cm-Lock` on module operations: write locks on what a
+//!   filter finds. `POST /v1/objects/{id}/fail {"type", "message", "final", …}` reports a failed
+//!   attempt; the mock counts attempts, keeps the waiting times and attaches the failure type as the
+//!   kernel does, also for a lock that runs out. `GET /v1/failures`,
+//!   `POST /v1/failures/{id}/{type}/retry` and `…/discard`: the failure list.
 //! - `GET /v1/ui/pages`: the module's pages as the kernel would list them for the caller.
 //! - `/mock/...`: test control (accounts, assignments, clock, schedule, audit, events, a dump
 //!   of the tenant with every version for the search of a marker, what a tenant administrator
@@ -49,6 +55,10 @@
 //!     answer gets lost on the way (`502`), so that the caller repeats them.
 //!   - `POST /mock/delay-ops {"op", "ms", "times"}`: the next calls of `op` wait that long before
 //!     they run (outside the lock: other requests go on meanwhile).
+//!   - `fail-ops` with the `op` `fail` refuses `POST /v1/objects/{id}/fail` that way.
+//!   - `POST /mock/pause {"account", "on"}`: a paused drone gets no lock by filter.
+//!   - `GET /mock/locks`: every lock taken (not the empty answers), refreshed or released, and
+//!     every attempt reported, in order, as `GET /mock/ops`.
 //!   - `POST /mock/mute-events {"on"}`: long polls answer no events (their cursor stays).
 //!   - `POST /mock/write {"ops"}`: an order as the module's carrier, past the rights.
 //!   - `GET /mock/ops`: every operation called through HTTP, in order, with caller, parameters,
@@ -130,6 +140,8 @@ struct State {
     mute_events: bool,
     /// every operation called through HTTP
     ops_log: Vec<Value>,
+    /// every lock taken, refreshed or released and every failed attempt reported
+    locks_log: Vec<Value>,
 }
 
 struct Hook {
@@ -511,6 +523,17 @@ fn control(s: &mut State, req: &Request, p: &[&str]) -> Response {
             }
         }
         ("GET", "ops") => ok(json!({ "ops": s.ops_log.clone() })),
+        ("GET", "locks") => ok(json!({ "locks": s.locks_log.clone() })),
+        ("POST", "pause") => {
+            let on = b.get("on").and_then(Value::as_bool).unwrap_or(true);
+            let mut w = s.k.w.borrow_mut();
+            if on {
+                w.paused.insert(str_of("account"));
+            } else {
+                w.paused.remove(&str_of("account"));
+            }
+            ok(json!({ "on": on }))
+        }
         ("POST", "streams-full") => {
             s.streams_full = b.get("on").and_then(Value::as_bool).unwrap_or(true);
             ok(json!({ "on": s.streams_full }))
@@ -619,22 +642,72 @@ fn handle(s: &mut State, req: &Request) -> Response {
             Ok(v) => ok(json!({ "created": v })),
             Err(e) => fail(&e),
         },
-        _ => handle_rest(s, req, &who, &p),
+        _ => match handle_work(s, req, &who, &p) {
+            Some(r) => r,
+            None => handle_rest(s, req, &who, &p),
+        },
     }
+}
+
+/// Locks, failed attempts and the failure list; `None` for any other route.
+fn handle_work(s: &mut State, req: &Request, who: &str, p: &[&str]) -> Option<Response> {
+    let b = &req.body;
+    let ttl = b.get("ttl").and_then(Value::as_i64).unwrap_or(300);
+    let (what, r) = match (req.method.as_str(), p) {
+        ("POST", ["v1", "locks"]) => {
+            let filter = b.get("filter").and_then(Value::as_str).unwrap_or("");
+            let limit = b.get("limit").and_then(Value::as_u64).unwrap_or(1) as usize;
+            ("lock", s.k.lock_by_filter(who, filter, limit, ttl))
+        }
+        ("POST", ["v1", "locks", id, "refresh"]) => ("refresh", s.k.refresh_lock(who, id, ttl)),
+        ("DELETE", ["v1", "locks", id]) => ("release", s.k.release_lock(who, id)),
+        ("POST", ["v1", "objects", id, "fail"]) => match refusal(s, "fail") {
+            Some(e) => ("fail", Err(e)),
+            None => ("fail", s.k.fail(who, id, b)),
+        },
+        ("GET", ["v1", "failures"]) => {
+            return Some(ok(json!({ "failures": s.k.failures(who), "more": false })));
+        }
+        ("POST", ["v1", "failures", id, t, how @ ("retry" | "discard")]) => {
+            return Some(match s.k.resolve_failure(who, id, t, *how == "discard") {
+                Ok(v) => ok(v),
+                Err(e) => fail(&e),
+            });
+        }
+        _ => return None,
+    };
+    let r = match r {
+        Ok(v) => ok(v),
+        Err(e) => fail(&e),
+    };
+    if what != "lock" || r.status != 200 || !r.body["lock"].is_null() {
+        s.locks_log.push(json!({
+            "what": what, "caller": who, "path": req.path, "params": b, "status": r.status,
+            "answer": r.body, "key": req.headers.get("idempotency-key"),
+        }));
+    }
+    Some(r)
+}
+
+/// The refusal the test control asked for at the next call of `op`, as an error of the kernel.
+fn refusal(s: &mut State, op: &str) -> Option<String> {
+    let (error_id, status, times) = s.fail_ops.get_mut(op)?;
+    if *times == 0 {
+        return None;
+    }
+    *times -= 1;
+    Some(
+        json!({ "error_id": error_id, "status": status,
+            "description": "refused by the mock (test control)" })
+        .to_string(),
+    )
 }
 
 /// A module operation through HTTP: an injected refusal, a replay, or the operation itself.
 fn run_op(s: &mut State, req: &Request, who: &str, op: &str, key: Option<String>) -> Response {
     let who = who.to_string();
-    if let Some((error_id, status, times)) = s.fail_ops.get_mut(op)
-        && *times > 0
-    {
-        *times -= 1;
-        return refuse(
-            *status,
-            &error_id.clone(),
-            "refused by the mock (test control)",
-        );
+    if let Some(e) = refusal(s, op) {
+        return fail(&e);
     }
     let secret = flotte_logic::op_def(op).is_some_and(|d| d.secret_result);
     if let Some(k) = &key
@@ -659,7 +732,11 @@ fn run_op(s: &mut State, req: &Request, who: &str, op: &str, key: Option<String>
         req.body.clone()
     };
     let browser = token(req).is_some_and(|t| s.browser.contains(t));
-    let r = match s.k.call_as(&who, op, params, Via::Request, browser) {
+    let r = match req.headers.get("i3cm-lock") {
+        Some(lock) => s.k.call_locked(&who, op, params, lock),
+        None => s.k.call_as(&who, op, params, Via::Request, browser),
+    };
+    let r = match r {
         Ok(v) => ok(v),
         Err(e) => fail(&e),
     };
@@ -972,6 +1049,7 @@ fn main() {
         delays: BTreeMap::new(),
         mute_events: false,
         ops_log: Vec::new(),
+        locks_log: Vec::new(),
     }));
     let listener = TcpListener::bind(&listen).unwrap_or_else(|e| {
         eprintln!("cannot listen on {listen}: {e}");
