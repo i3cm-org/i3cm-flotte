@@ -137,17 +137,16 @@ fn main() {
     // the enrolment worker: redeeming a code takes long, the event loop does not wait for it
     let worker = drone.clone();
     std::thread::spawn(move || worker.run_enrolments());
-    // enrolment jobs that came before their turn are taken when it comes; wipes the pane host
-    // could not carry out are tried again
+    // enrolment jobs that came before their turn are taken when it comes
     let pacer = drone.clone();
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(DEFERRED_EVERY);
             pacer.retry_deferred();
-            pacer.retry_wipes();
         }
     });
-    // the safety net: both filters read whole, and the fleet looked at, now and then
+    // the safety net: both filters read whole, the fleet looked at, and the removals of agents
+    // carried out, once per reconcile
     let reconciler = drone.clone();
     std::thread::spawn(move || {
         loop {

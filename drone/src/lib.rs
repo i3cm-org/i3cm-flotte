@@ -2,8 +2,8 @@
 //! The control part of a fleet drone.
 //!
 //! It registers with the fleet module, waits for open work at the sessions on two filters (long
-//! poll): `flotte:jobs` for the jobs of a session (part `flotte:Job`: start, stop, keys, enroll,
-//! wipe) and `flotte:screenJobs` for its snapshots (part `flotte:ScreenJob`). It carries them to
+//! poll): `flotte:jobs` for the jobs of a session (part `flotte:Job`: start, stop, keys, enroll)
+//! and `flotte:screenJobs` for its snapshots (part `flotte:ScreenJob`). It carries them to
 //! the pane host and reports their outcome, and reports the sessions' states from the pane host's
 //! listing (debounced, within the module's budget). It has no port of its own; it talks only to
 //! the kernel and to the pane host's socket.
@@ -17,7 +17,10 @@
 //! the session, and drops the job silently when the part carries another one by then.
 //!
 //! Once per [`RECONCILE_EVERY`] it reads both filters whole (whatever the event streams said) and
-//! looks at its fleet: a fleet marked `stopped` gets a new `registerDrone`.
+//! looks at its fleet: a fleet marked `stopped` gets a new `registerDrone`. Then it carries out the
+//! removals of agents that wait ([`Drone::run_wipes`]): work of the part `flotte:WipeJob`, taken
+//! with a lock by filter. The kernel counts the attempts, sets the waiting times and keeps the
+//! failure; the drone reports and keeps nothing.
 //!
 //! Codes for the agents arrive sealed to the drone's key (made fresh at each start, see [`seal`]);
 //! the drone opens one only for the one call that hands it to the pane host. It takes at most one
@@ -35,13 +38,17 @@ pub mod seal;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use flotte_logic::rules::{self, Debounce};
-use flotte_logic::{AGENT, FLEET, JOB, SESSION, attr, attr_i64, attr_str, first_ref, id_of};
-use i3cm_core_client::{Client, Error, Reload, TokenCheck, idempotency_key, is_bearer_refused};
+use flotte_logic::{
+    AGENT, FLEET, JOB, SESSION, WIPE_JOB, attr, attr_i64, attr_str, first_ref, id_of,
+};
+use i3cm_core_client::{
+    Client, Error, Granted, Reload, TokenCheck, idempotency_key, is_bearer_refused,
+};
 use serde_json::{Value, json};
 
 use panehost::{HostError, PaneHost, Redeemed};
@@ -76,9 +83,14 @@ pub const RETRY_MAX: Duration = Duration::from_secs(30);
 pub const ENROLL_EVERY: Duration = Duration::from_secs(15);
 /// How often deferred enrolment jobs are looked at again.
 pub const DEFERRED_EVERY: Duration = Duration::from_secs(1);
-/// How long a wipe the pane host could not carry out (not reachable, held, failed itself) is
-/// tried again, from its claim: within the time the module still takes a late report.
-pub const WIPE_RETRY_FOR: Duration = Duration::from_secs(9 * 60);
+/// The filter of sessions whose agent is to be removed, as the lock names it.
+pub const WIPES_FILTER: &str = "@flotte:wipes";
+/// Removals carried out per reconcile, one after the other.
+pub const WIPES_PER_RECONCILE: usize = 5;
+/// Seconds a removal's lock holds; one that runs out counts as an attempt.
+pub const WIPE_LOCK_S: u32 = 300;
+/// How long a removal may take before its lock is refreshed, and again after that.
+pub const WIPE_REFRESH_EVERY: Duration = Duration::from_secs(240);
 /// Objects per batch read with references (the kernel's limit).
 pub const BATCH_REFS: usize = 50;
 /// Objects per page of a type listing (the kernel's limit).
@@ -156,7 +168,7 @@ pub struct Agent {
 /// The two kinds of work a session carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Part {
-    /// `flotte:Job`: start, stop, keys, enroll, wipe; claimed, then reported
+    /// `flotte:Job`: start, stop, keys, enroll; claimed, then reported
     Run,
     /// `flotte:ScreenJob`: a snapshot; reported without a claim
     Screen,
@@ -588,34 +600,74 @@ pub fn enroll_host_failure(e: &HostError) -> Value {
     json!({ "outcome": "failed", "error": error })
 }
 
-/// What one try of a wipe gave.
-#[derive(Debug, Clone, PartialEq)]
-pub enum WipeTry {
-    /// The agent is gone from the pane host (also when it was not there).
-    Done,
-    /// The pane host refused for good: the job's outcome.
-    Failed(Value),
-    /// The pane host could not carry it out now (not reachable, held, failed itself): try again.
-    Again(HostError),
+/// An attempt at a removal that failed, as the kernel is told. `message` and `log` are read in the
+/// kernel's failure list: they name no agent, no path and nothing the pane host wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WipeFailure {
+    pub message: &'static str,
+    /// trying again changes nothing
+    pub is_final: bool,
+    /// error id and HTTP status
+    pub log: String,
 }
 
-/// Judges one try of a wipe.
-pub fn wipe_try(r: Result<(), HostError>) -> WipeTry {
+pub const HOST_UNREACHABLE: &str = "pane host unreachable";
+pub const HOST_FAILED: &str = "pane host could not remove the home";
+pub const HOST_REFUSED: &str = "pane host refused the removal";
+pub const MODULE_REFUSED: &str = "module refused the report";
+
+/// An error id for the log; anything that is none is left out.
+fn plain_id(id: &str) -> &str {
+    let ok = !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.'));
+    if ok { id } else { "none" }
+}
+
+/// Judges the pane host's answer to a removal; an agent it does not know is removed.
+pub fn wipe_try(r: Result<(), HostError>) -> Result<(), WipeFailure> {
+    let failure = |message, is_final, log| {
+        Err(WipeFailure {
+            message,
+            is_final,
+            log,
+        })
+    };
     match r {
-        Ok(()) => WipeTry::Done,
-        Err(e) if e.is("not_found") => WipeTry::Done,
-        Err(e @ (HostError::Down(_) | HostError::NoAnswer(_))) => WipeTry::Again(e),
-        Err(e @ HostError::Refused { status, .. }) if status >= 500 => WipeTry::Again(e),
-        Err(_) => WipeTry::Failed(json!({ "outcome": "failed", "error": "rejected" })),
+        Ok(()) => Ok(()),
+        Err(e) if e.is("not_found") => Ok(()),
+        Err(HostError::Down(_)) => {
+            failure(HOST_UNREACHABLE, false, "pane host: no connection".into())
+        }
+        Err(HostError::NoAnswer(_)) => {
+            failure(HOST_UNREACHABLE, false, "pane host: no answer".into())
+        }
+        Err(HostError::Refused { status, error, .. }) => {
+            let log = format!("pane host: HTTP {status} {}", plain_id(&error));
+            if status >= 500 {
+                failure(HOST_FAILED, false, log)
+            } else {
+                failure(HOST_REFUSED, true, log)
+            }
+        }
     }
 }
 
-/// A claimed wipe the pane host could not carry out yet.
-#[derive(Debug, Clone)]
-struct PendingWipe {
-    requested_at: String,
-    name: String,
-    since: Instant,
+/// The HTTP status of a refusal. The core client gives `rights.denied`, which the kernel answers
+/// with 404, as `Error::Auth`.
+fn status_of(e: &Error) -> Option<u16> {
+    match e {
+        Error::Refused { status, .. } | Error::Auth { status, .. } => Some(*status),
+        Error::Infra(_) => None,
+    }
+}
+
+/// The kernel's or the module's refusal of a report, for the log.
+fn refusal(e: &Error) -> String {
+    let status = status_of(e).map_or("none".into(), |s| s.to_string());
+    format!("reportWipe: HTTP {status} {}", plain_id(e.error_id()))
 }
 
 pub struct Config {
@@ -654,8 +706,8 @@ pub struct Drone {
     enrolments: Mutex<Sender<Enrolment>>,
     /// taken by the enrolment worker when it starts
     enrolments_in: Mutex<Option<Receiver<Enrolment>>>,
-    /// claimed wipes to try again
-    wipes: Mutex<BTreeMap<Slot, PendingWipe>>,
+    /// how long a removal's lock is held before it is refreshed
+    wipe_refresh: Duration,
 }
 
 /// Lists the ids of a type's objects, page by page.
@@ -820,7 +872,7 @@ impl Drone {
             deferred: Mutex::new(BTreeMap::new()),
             enrolments: Mutex::new(enrolments),
             enrolments_in: Mutex::new(Some(enrolments_in)),
-            wipes: Mutex::new(BTreeMap::new()),
+            wipe_refresh: WIPE_REFRESH_EVERY,
         })
     }
 
@@ -883,18 +935,39 @@ impl Drone {
     /// A module operation; on a refused bearer the token file is read at once and the call
     /// repeated once.
     pub fn op(&self, op: &str, body: Value, key: &str) -> Result<Value, Error> {
-        let mut r = self.client.module_op("flotte", op, &body, key, None);
+        self.op_with(op, body, key, None)
+    }
+
+    /// Calls the kernel; on a refused bearer the token file is read at once and the call repeated
+    /// once.
+    fn with_token<T>(&self, call: impl Fn() -> Result<T, Error>) -> Result<T, Error> {
+        let mut r = call();
         if let Err(e) = &r
             && is_auth(e)
             && self.renew_or_stop(e)
         {
-            r = self.client.module_op("flotte", op, &body, key, None);
+            r = call();
             if let Err(e) = &r
                 && is_auth(e)
             {
                 self.give_up(Stop::Token(e.to_string()));
             }
         }
+        r
+    }
+
+    /// [`Drone::op`], with the lock the drone holds on the object, if any.
+    fn op_with(
+        &self,
+        op: &str,
+        body: Value,
+        key: &str,
+        held: Option<&str>,
+    ) -> Result<Value, Error> {
+        let r = self.with_token(|| {
+            self.client
+                .module_op("flotte", op, &body, key, held.map(|l| (l, false)))
+        });
         if let Err(e) = &r {
             match e.error_id() {
                 "flotte.not_bound" | "flotte.fleet_retired" => {
@@ -1279,24 +1352,6 @@ impl Drone {
                 };
                 self.report(key, outcome)
             }
-            "wipe" => {
-                if let Err(n) = self.claim(key) {
-                    return n;
-                }
-                let pending = PendingWipe {
-                    requested_at: key.requested_at.clone(),
-                    name: agent.name.clone(),
-                    since: Instant::now(),
-                };
-                // while the client cools down after a failure the try fails at once: the wipe
-                // waits for its next try instead
-                let r = if self.host.cooling() {
-                    Err(HostError::Down("cooling down after a failure".into()))
-                } else {
-                    self.host.remove(&agent.name)
-                };
-                self.wipe_tried(key, pending, wipe_try(r))
-            }
             "enroll" => self.enroll(key, &agent),
             other => {
                 log(&format!("job {key}: unknown kind {other:?}"));
@@ -1468,69 +1523,148 @@ impl Drone {
         }
     }
 
-    /// Reports a tried wipe, or keeps it for another try while its time lasts.
-    fn wipe_tried(&self, key: &JobKey, pending: PendingWipe, tried: WipeTry) -> Next {
-        let outcome = match tried {
-            WipeTry::Done => {
-                lock(&self.agents).remove(&key.session);
-                json!({ "outcome": "done" })
+    /// Carries out the removals that wait, one after the other, each with a lock of its own: a
+    /// lock that runs out counts an attempt only at the session the drone was at. The kernel
+    /// leaves out what is in its waiting time or failed for good, and gives a paused drone nothing.
+    pub fn run_wipes(&self) {
+        for _ in 0..WIPES_PER_RECONCILE {
+            let r = self.with_token(|| self.client.lock_by_filter(WIPES_FILTER, 1, WIPE_LOCK_S));
+            match r {
+                Ok(granted) if granted.is_empty() => return,
+                Ok(granted) => {
+                    for g in &granted {
+                        self.holding(&g.lock, || self.wipe(g));
+                    }
+                }
+                Err(e) => {
+                    log(&format!("removals: {e}"));
+                    return;
+                }
             }
-            WipeTry::Failed(outcome) => outcome,
-            WipeTry::Again(e) if pending.since.elapsed() < WIPE_RETRY_FOR => {
-                log(&format!("wipe {key}: {}: {e}; trying again", pending.name));
-                lock(&self.wipes).insert(key.slot(), pending);
-                return Next::Done;
-            }
-            WipeTry::Again(e) => Self::host_failure(&e),
-        };
-        self.report(key, outcome)
+        }
     }
 
-    /// Tries the kept wipes again, once the client no longer cools down. A wipe the session no
-    /// longer carries as claimed (replaced, closed, gone) is dropped without a report. A wipe is
-    /// idempotent: one the pane host carried out unseen is `not_found` now, which is done.
-    pub fn retry_wipes(&self) {
-        let due: BTreeMap<Slot, PendingWipe> = {
-            let mut w = lock(&self.wipes);
-            if w.is_empty() || self.host.cooling() {
+    /// Does the work while the lock is refreshed every [`WIPE_REFRESH_EVERY`].
+    fn holding(&self, held: &str, work: impl FnOnce()) {
+        let (working, ended) = channel::<()>();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                while ended.recv_timeout(self.wipe_refresh) == Err(RecvTimeoutError::Timeout) {
+                    if let Err(e) = self.client.refresh_lock(held, WIPE_LOCK_S) {
+                        log(&format!("refreshing a removal's lock: {e}"));
+                        if !matches!(e, Error::Infra(_)) {
+                            return;
+                        }
+                    }
+                }
+            });
+            // dropped when the work ends, also when it panics
+            let _working = working;
+            work();
+        });
+    }
+
+    /// One removal under its lock: has the pane host remove the agent's home and reports it to
+    /// the module, or the failed attempt to the kernel.
+    fn wipe(&self, g: &Granted) {
+        let session = &g.object;
+        // what cannot be read cannot be judged: the lock runs out and counts as an attempt
+        let read = match self.read_session(session) {
+            Ok(Some(s)) => s,
+            Ok(None) => return self.release(g),
+            Err(e) => {
+                log(&format!("removal {session}: {e}"));
                 return;
             }
-            std::mem::take(&mut *w)
         };
-        let keys: Vec<JobKey> = due
-            .iter()
-            .map(|((session, part, seq), p)| JobKey {
-                session: session.clone(),
-                part: *part,
-                seq: *seq,
-                requested_at: p.requested_at.clone(),
-            })
-            .collect();
-        let Some(sessions) = self.read_sessions(&keys) else {
-            // not read: kept for the next try, unless another try came meanwhile
-            let mut w = lock(&self.wipes);
-            for (slot, p) in due {
-                w.entry(slot).or_insert(p);
-            }
+        let Some(requested_at) = attr(&read, WIPE_JOB, "wipeRequestedAt").map(text_of) else {
+            return self.release(g);
+        };
+        let Some(agent) = self.agent_of(session) else {
+            log(&format!("removal {session}: agent not readable"));
             return;
         };
-        let (keep, dropped) = sift(&keys, &sessions, &["claimed"]);
-        for k in dropped {
-            log(&format!("wipe {k}: no longer the session's; dropped"));
+        // while the client cools down after a failure of the pane host the call fails at once
+        if let Err(f) = wipe_try(self.host.remove(&agent.name)) {
+            self.wipe_failed(g, &f);
+            return;
         }
-        let mut due = due;
-        for v in keep {
-            let Some(pending) = due.remove(&v.key.slot()) else {
-                continue;
-            };
-            let r = if self.host.cooling() {
-                Err(HostError::Down("cooling down after a failure".into()))
-            } else {
-                self.host.remove(&pending.name)
-            };
-            if self.wipe_tried(&v.key, pending, wipe_try(r)) == Next::Reread {
-                self.after_conflict(&v.key.session);
+        let key = idempotency_key(&["flotte", "reportWipe", session, &requested_at]);
+        let r = self.op_with(
+            "reportWipe",
+            json!({ "session": session }),
+            &key,
+            Some(&g.lock),
+        );
+        let e = match r {
+            Ok(_) => {
+                log(&format!("removal {session}: done"));
+                lock(&self.agents).remove(session);
+                return;
             }
+            Err(e) => e,
+        };
+        log(&format!("removal {session}: {e}"));
+        match e.error_id() {
+            // no removal hangs there any more
+            "flotte.job_closed" => self.release(g),
+            // the lock ran out and someone else holds the session
+            "lock.held" => {}
+            // reported already, or a refusal the kernel hides: the session tells which
+            _ if status_of(&e) == Some(404) => match self.read_session(session) {
+                Ok(None) => {
+                    lock(&self.agents).remove(session);
+                    self.release(g);
+                }
+                Ok(Some(_)) => self.report_refused(g, &e),
+                // nobody knows whether it is done: no report, no release
+                Err(e) => log(&format!("removal {session}: {e}")),
+            },
+            _ => self.report_refused(g, &e),
+        }
+    }
+
+    fn report_refused(&self, g: &Granted, e: &Error) {
+        let f = WipeFailure {
+            message: MODULE_REFUSED,
+            is_final: false,
+            log: refusal(e),
+        };
+        self.wipe_failed(g, &f);
+    }
+
+    /// Reports a failed attempt to the kernel and gives the session free. No idempotency key: the
+    /// kernel takes none here.
+    fn wipe_failed(&self, g: &Granted, f: &WipeFailure) {
+        let session = &g.object;
+        let body = json!({
+            "type": WIPE_JOB, "message": f.message, "final": f.is_final,
+            "tool": "flotte-drone", "toolVersion": VERSION,
+            "log": format!("{}; session {session}", f.log),
+        });
+        let path = format!("/v1/objects/{session}/fail");
+        match self.with_token(|| self.client.post(&path, &body, None)) {
+            Ok(r) if r.body["failed"] == json!(true) => log(&format!(
+                "removal {session}: {}; failed for good, see the kernel's failure list",
+                f.message
+            )),
+            Ok(_) => log(&format!("removal {session}: {}", f.message)),
+            Err(e) => {
+                log(&format!("removal {session}: {}: {e}", f.message));
+                if e.error_id() == "lock.held" {
+                    return;
+                }
+            }
+        }
+        self.release(g);
+    }
+
+    /// Gives a removal's session free; a lock that is gone already is no error.
+    fn release(&self, g: &Granted) {
+        if let Err(e) = self.client.release_lock(&g.lock)
+            && status_of(&e) != Some(404)
+        {
+            log(&format!("removal {}: releasing the lock: {e}", g.object));
         }
     }
 
@@ -1581,12 +1715,13 @@ impl Drone {
 
     /// The safety net besides the event streams: reads both filters whole and handles what is
     /// open and not in hand; then looks at the fleet, and registers again when it is marked
-    /// `stopped`.
+    /// `stopped`; then carries out the removals that wait.
     pub fn reconcile(&self) {
         for part in Part::ALL {
             let _ = self.scan(part);
         }
         self.check_fleet();
+        self.run_wipes();
     }
 
     /// Registers again when the fleet is marked `stopped`, with the parameters of the start;
@@ -2009,26 +2144,8 @@ mod tests {
     }
 
     #[test]
-    fn a_kept_wipe_is_tried_again_only_while_the_session_carries_it_claimed() {
-        let ours = key(Part::Run, 3, "t3");
-        let claimed = by_id(vec![session(Some((3, "claimed", "wipe", "t3")), None)]);
-        let ours_only = std::slice::from_ref(&ours);
-        assert_eq!(sift(ours_only, &claimed, &["claimed"]).0.len(), 1);
-        // replaced by another job, or closed meanwhile (expired)
-        for s in [
-            session(Some((4, "open", "start", "t4")), None),
-            session(Some((3, "expired", "wipe", "t3")), None),
-            session(None, None),
-        ] {
-            let (keep, dropped) = sift(ours_only, &by_id(vec![s]), &["claimed"]);
-            assert!(keep.is_empty());
-            assert_eq!(dropped, ours_only);
-        }
-    }
-
-    #[test]
     fn a_kept_slot_holds_its_request_time() {
-        // deferred jobs and wipes are kept by (session, part, seq) and remember when they were
+        // deferred jobs are kept by (session, part, seq) and remember when they were
         // requested: the job is rebuilt whole for the read-again check
         let mut deferred: BTreeMap<Slot, String> = BTreeMap::new();
         for k in [key(Part::Run, 1, "t1"), key(Part::Run, 2, "t2")] {
@@ -2145,29 +2262,469 @@ mod tests {
     }
 
     #[test]
-    fn a_wipe_is_tried_again_until_the_pane_host_carries_it_out() {
+    fn an_attempt_at_a_removal_is_judged_by_the_pane_hosts_answer() {
         let refused = |status, error: &str| HostError::Refused {
             status,
             error: error.into(),
-            description: String::new(),
+            description: "cannot remove /srv/homes/alpha".into(),
         };
-        assert_eq!(wipe_try(Ok(())), WipeTry::Done);
-        assert_eq!(wipe_try(Err(refused(404, "not_found"))), WipeTry::Done);
-        for again in [
-            HostError::Down("cooling down after a failure".into()),
-            HostError::NoAnswer("deadline".into()),
-            refused(502, "tmux"),
-            refused(503, "busy"),
+        assert_eq!(wipe_try(Ok(())), Ok(()));
+        assert_eq!(wipe_try(Err(refused(404, "not_found"))), Ok(()));
+        for (e, message, is_final) in [
+            (
+                HostError::Down("cooling down after a failure".into()),
+                HOST_UNREACHABLE,
+                false,
+            ),
+            (
+                HostError::NoAnswer("deadline".into()),
+                HOST_UNREACHABLE,
+                false,
+            ),
+            (refused(502, "tmux"), HOST_FAILED, false),
+            (refused(503, "busy"), HOST_FAILED, false),
+            (refused(400, "invalid"), HOST_REFUSED, true),
+            // nothing the pane host wrote goes on, unless it has the form of an error id
+            (refused(500, "alpha: /srv/homes/alpha"), HOST_FAILED, false),
         ] {
-            assert!(
-                matches!(wipe_try(Err(again.clone())), WipeTry::Again(_)),
-                "{again}"
-            );
+            let f = wipe_try(Err(e)).unwrap_err();
+            assert_eq!((f.message, f.is_final), (message, is_final));
+            assert!(!f.log.contains("alpha") && !f.log.contains('/'), "{f:?}");
         }
         assert_eq!(
-            wipe_try(Err(refused(400, "invalid"))),
-            WipeTry::Failed(json!({ "outcome": "failed", "error": "rejected" }))
+            wipe_try(Err(refused(502, "tmux"))).unwrap_err().log,
+            "pane host: HTTP 502 tmux"
         );
+    }
+
+    /// One request as the kernel mock saw it.
+    #[derive(Debug, Clone)]
+    struct Seen {
+        /// method and path
+        line: String,
+        /// the headers, by their lower-case names
+        headers: BTreeMap<String, String>,
+        body: Value,
+    }
+
+    /// What the kernel mock of the removal tests answers with.
+    #[derive(Debug, Default)]
+    struct Script {
+        /// sessions whose removal is due, handed out one per lock
+        due: Vec<String>,
+        gone: BTreeSet<String>,
+        /// the next answers of `reportWipe`; then success
+        reports: Vec<(u16, &'static str)>,
+        /// the next answers of `fail`; then a counted attempt
+        fails: Vec<(u16, &'static str)>,
+        /// sessions cannot be read once a report came
+        blind_after_report: bool,
+        seen: Vec<Seen>,
+    }
+
+    impl Script {
+        fn answer(&mut self, r: Seen) -> (u16, Value) {
+            let refused = |status: u16, id: &str| (status, json!({ "error_id": id }));
+            let line = r.line.clone();
+            let body = r.body.clone();
+            self.seen.push(r);
+            if line == "POST /v1/locks" {
+                if self.due.is_empty() {
+                    return (200, json!({ "lock": null, "objects": [], "expires": null }));
+                }
+                let s = self.due.remove(0);
+                let lock = format!("lk-{s}");
+                return (
+                    200,
+                    json!({ "lock": lock, "mode": "write", "objects": [s], "expires": "t" }),
+                );
+            }
+            if line == "POST /v1/objects/batch" {
+                let reported = self.seen.iter().any(|s| s.line.ends_with("/reportWipe"));
+                if self.blind_after_report && reported {
+                    return refused(400, "objects.unreadable");
+                }
+                let objects: Vec<Value> = body["ids"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|i| !self.gone.contains(i.as_str().unwrap()))
+                    .map(|i| {
+                        json!({ "id": i, "parts": [
+                            { "type": SESSION, "attributes": { "state": "stopped" } },
+                            { "type": WIPE_JOB, "attributes": { "wipeRequestedAt": "t1" } },
+                        ] })
+                    })
+                    .collect();
+                return (200, json!({ "objects": objects, "missing": [] }));
+            }
+            if line.ends_with("/ops/reportWipe") {
+                if !self.reports.is_empty() {
+                    let (status, id) = self.reports.remove(0);
+                    return refused(status, id);
+                }
+                let s = body["session"].as_str().unwrap().to_string();
+                self.gone.insert(s);
+                return (200, json!({ "agent": "a", "removed": true }));
+            }
+            if line.ends_with("/fail") {
+                if !self.fails.is_empty() {
+                    let (status, id) = self.fails.remove(0);
+                    return refused(status, id);
+                }
+                return (200, json!({ "attempts": 1, "failed": false }));
+            }
+            (200, json!({}))
+        }
+    }
+
+    /// Reads one HTTP request; its line without the version, its headers and its JSON body.
+    fn read_http(s: &mut impl std::io::Read) -> Option<Seen> {
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if s.read(&mut b).ok()? == 0 {
+                return None;
+            }
+            head.push(b[0]);
+        }
+        let head = String::from_utf8(head).ok()?;
+        let mut lines = head.lines();
+        let line = lines.next()?.rsplit_once(' ')?.0.to_string();
+        let headers: BTreeMap<String, String> = lines
+            .filter_map(|l| l.split_once(':'))
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.trim().to_string()))
+            .collect();
+        let len = headers
+            .get("content-length")
+            .and_then(|l| l.parse().ok())
+            .unwrap_or(0);
+        let mut body = vec![0u8; len];
+        s.read_exact(&mut body).ok()?;
+        Some(Seen {
+            line,
+            headers,
+            body: serde_json::from_slice(&body).unwrap_or(Value::Null),
+        })
+    }
+
+    fn write_http(s: &mut impl std::io::Write, status: u16, body: &Value) {
+        let text = body.to_string();
+        let _ = write!(
+            s,
+            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+            text.len()
+        );
+    }
+
+    /// A kernel on a port of its own that follows the script.
+    fn kernel(script: Script) -> (String, std::sync::Arc<Mutex<Script>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let shared = std::sync::Arc::new(Mutex::new(script));
+        let served = shared.clone();
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                if let Some(r) = read_http(&mut s) {
+                    let (status, body) = lock(&served).answer(r);
+                    write_http(&mut s, status, &body);
+                }
+            }
+        });
+        (base, shared)
+    }
+
+    /// A pane host whose answers to removals are given in turn, each after `hold`; then
+    /// `not_found`. The agents asked for are kept.
+    fn pane_host(
+        mut answers: Vec<(u16, &'static str)>,
+        hold: Duration,
+    ) -> (PathBuf, std::sync::Arc<Mutex<Vec<String>>>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "drone-wipe-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("ph.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let kept = asked.clone();
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                let Some(r) = read_http(&mut s) else { continue };
+                lock(&kept).push(r.line);
+                std::thread::sleep(hold);
+                let (status, error) = if answers.is_empty() {
+                    (404, "not_found")
+                } else {
+                    answers.remove(0)
+                };
+                write_http(&mut s, status, &json!({ "error": error }));
+            }
+        });
+        (path, asked)
+    }
+
+    /// A drone of the given kernel and pane host that knows the agent `alpha` of each session.
+    fn drone_at(base: &str, socket: &std::path::Path, sessions: &[&str]) -> Drone {
+        let agents = sessions
+            .iter()
+            .map(|s| {
+                let a = Agent {
+                    id: "a".into(),
+                    session: s.to_string(),
+                    name: "alpha".into(),
+                    slot: 0,
+                    profile: "shell".into(),
+                    debounce: Debounce::new("stopped", ""),
+                };
+                (s.to_string(), a)
+            })
+            .collect();
+        let (enrolments, enrolments_in) = channel();
+        Drone {
+            client: Client::new(base, "test"),
+            host: PaneHost::new(socket),
+            token_file: PathBuf::from("/nonexistent"),
+            fleet: "f".into(),
+            agents: Mutex::new(agents),
+            token_read: Mutex::new(Instant::now()),
+            stop: Mutex::new(None),
+            scanning: Mutex::new(BTreeSet::new()),
+            seal: SealKey::generate(),
+            registration: Mutex::new(None),
+            register_error: Mutex::new(None),
+            book: Mutex::new(Book::default()),
+            enroll_turn: Mutex::new(EnrollTurn::new(ENROLL_EVERY)),
+            deferred: Mutex::new(BTreeMap::new()),
+            enrolments: Mutex::new(enrolments),
+            enrolments_in: Mutex::new(Some(enrolments_in)),
+            wipe_refresh: WIPE_REFRESH_EVERY,
+        }
+    }
+
+    /// One reconcile's removals; what the kernel saw but the reads.
+    fn wipes(script: Script, socket: &std::path::Path, sessions: &[&str]) -> Vec<Seen> {
+        let (base, shared) = kernel(script);
+        drone_at(&base, socket, sessions).run_wipes();
+        lock(&shared)
+            .seen
+            .iter()
+            .filter(|s| s.line != "POST /v1/objects/batch")
+            .cloned()
+            .collect()
+    }
+
+    fn lines(seen: &[Seen]) -> Vec<&str> {
+        seen.iter().map(|s| s.line.as_str()).collect()
+    }
+
+    fn due(sessions: &[&str]) -> Script {
+        Script {
+            due: sessions.iter().map(|s| s.to_string()).collect(),
+            ..Script::default()
+        }
+    }
+
+    const REPORT: &str = "POST /v1/modules/flotte/ops/reportWipe";
+    const LOCKS: &str = "POST /v1/locks";
+
+    #[test]
+    fn a_removal_is_taken_with_a_lock_and_reported_with_it() {
+        let (socket, asked) = pane_host(vec![(200, "")], Duration::ZERO);
+        let seen = wipes(due(&["s1"]), &socket, &["s1"]);
+        // reported: the session is gone, its lock with it
+        assert_eq!(lines(&seen), [LOCKS, REPORT, LOCKS]);
+        assert_eq!(*lock(&asked), ["DELETE /v1/agents/alpha"]);
+        assert_eq!(
+            seen[0].body,
+            json!({ "filter": "@flotte:wipes", "limit": 1, "mode": "write", "ttl": 300 })
+        );
+        assert_eq!(seen[1].body, json!({ "session": "s1" }));
+        assert_eq!(seen[1].headers["i3cm-lock"], "lk-s1");
+        assert!(!seen[1].headers.contains_key("i3cm-lock-release"));
+        assert_eq!(
+            seen[1].headers["idempotency-key"],
+            idempotency_key(&["flotte", "reportWipe", "s1", "t1"])
+        );
+        // nothing due, or the drone is paused: one question, nothing else
+        assert_eq!(lines(&wipes(due(&[]), &socket, &[])), [LOCKS]);
+    }
+
+    #[test]
+    fn a_failed_attempt_goes_to_the_kernel_and_the_lock_is_released() {
+        let nowhere = std::env::temp_dir().join("drone-wipe-test-no-such-socket");
+        let seen = wipes(due(&["s1"]), &nowhere, &["s1"]);
+        assert_eq!(
+            lines(&seen),
+            [
+                LOCKS,
+                "POST /v1/objects/s1/fail",
+                "DELETE /v1/locks/lk-s1",
+                LOCKS
+            ],
+            "one attempt, no second one of the drone's own"
+        );
+        assert_eq!(
+            seen[1].body,
+            json!({ "type": "flotte:WipeJob", "message": "pane host unreachable", "final": false,
+                "tool": "flotte-drone", "toolVersion": VERSION,
+                "log": "pane host: no connection; session s1" })
+        );
+        assert!(!seen[1].headers.contains_key("idempotency-key"));
+    }
+
+    /// Every answer to `fail` ends the attempt; nothing is reported twice.
+    #[test]
+    fn every_answer_to_a_failed_attempt_ends_it() {
+        for (status, id, released) in [
+            (409, "failure.open", true),
+            (409, "failure.not_attached", true),
+            (404, "rights.denied", true),
+            // the lock ran out: there is none to release
+            (409, "lock.held", false),
+        ] {
+            let (socket, _) = pane_host(vec![(400, "invalid")], Duration::ZERO);
+            let script = Script {
+                fails: vec![(status, id)],
+                ..due(&["s1"])
+            };
+            let seen = wipes(script, &socket, &["s1"]);
+            let mut want = vec![LOCKS, "POST /v1/objects/s1/fail"];
+            if released {
+                want.push("DELETE /v1/locks/lk-s1");
+            }
+            want.push(LOCKS);
+            assert_eq!(lines(&seen), want, "{id}");
+            assert_eq!(seen[1].body["final"], json!(true));
+        }
+    }
+
+    #[test]
+    fn a_refused_report_is_told_apart_by_reading_the_session_again() {
+        let fail = "POST /v1/objects/s1/fail";
+        let release = "DELETE /v1/locks/lk-s1";
+        let gone = || BTreeSet::from(["s1".to_string()]);
+        for (what, reports, blind, want) in [
+            (
+                "the session is still there",
+                (404, "rights.denied"),
+                false,
+                vec![LOCKS, REPORT, fail, release, LOCKS],
+            ),
+            (
+                "any other error",
+                (422, "flotte.managed"),
+                false,
+                vec![LOCKS, REPORT, fail, release, LOCKS],
+            ),
+            (
+                "no removal hangs there",
+                (409, "flotte.job_closed"),
+                false,
+                vec![LOCKS, REPORT, release, LOCKS],
+            ),
+            (
+                "the lock is someone else's",
+                (409, "lock.held"),
+                false,
+                vec![LOCKS, REPORT, LOCKS],
+            ),
+            (
+                "the session cannot be read",
+                (404, "rights.denied"),
+                true,
+                vec![LOCKS, REPORT, LOCKS],
+            ),
+        ] {
+            let (socket, _) = pane_host(vec![(200, "")], Duration::ZERO);
+            let script = Script {
+                reports: vec![reports],
+                blind_after_report: blind,
+                ..due(&["s1"])
+            };
+            let seen = wipes(script, &socket, &["s1"]);
+            assert_eq!(lines(&seen), want, "{what}");
+            if want.contains(&fail) {
+                assert_eq!(seen[2].body["message"], json!("module refused the report"));
+                assert_eq!(seen[2].body["final"], json!(false));
+                assert_eq!(
+                    seen[2].body["log"],
+                    json!(format!(
+                        "reportWipe: HTTP {} {}; session s1",
+                        reports.0, reports.1
+                    ))
+                );
+            }
+        }
+        // the next attempt finds no home any more, which is removed, and reports again
+        let (socket, asked) = pane_host(vec![(200, "")], Duration::ZERO);
+        let script = Script {
+            reports: vec![(404, "rights.denied")],
+            ..due(&["s1", "s1"])
+        };
+        let seen = wipes(script, &socket, &["s1"]);
+        assert_eq!(
+            lines(&seen),
+            [LOCKS, REPORT, fail, release, LOCKS, REPORT, LOCKS]
+        );
+        assert_eq!(lock(&asked).len(), 2);
+        // reported by an earlier attempt: the session is gone before anything is done
+        let script = Script {
+            gone: gone(),
+            ..due(&["s1"])
+        };
+        let seen = wipes(script, &socket, &["s1"]);
+        assert_eq!(lines(&seen), [LOCKS, release, LOCKS]);
+        assert_eq!(lock(&asked).len(), 2, "the pane host is not asked");
+    }
+
+    #[test]
+    fn removals_have_a_lock_each_and_one_that_fails_stops_no_other() {
+        let (socket, _) = pane_host(vec![(200, ""), (400, "invalid"), (200, "")], Duration::ZERO);
+        let all = ["s1", "s2", "s3"];
+        let seen = wipes(due(&all), &socket, &all);
+        assert_eq!(
+            lines(&seen),
+            [
+                LOCKS,
+                REPORT,
+                LOCKS,
+                "POST /v1/objects/s2/fail",
+                "DELETE /v1/locks/lk-s2",
+                LOCKS,
+                REPORT,
+                LOCKS
+            ]
+        );
+        for s in seen.iter().filter(|s| s.line == LOCKS) {
+            assert_eq!(s.body["limit"], json!(1));
+        }
+        // at most five per reconcile
+        let (socket, _) = pane_host(Vec::new(), Duration::ZERO);
+        let many = ["s1", "s2", "s3", "s4", "s5", "s6"];
+        let seen = wipes(due(&many), &socket, &many);
+        assert_eq!(lines(&seen).iter().filter(|l| **l == LOCKS).count(), 5);
+    }
+
+    #[test]
+    fn a_long_removal_keeps_its_lock() {
+        let (socket, _) = pane_host(vec![(200, "")], Duration::from_millis(500));
+        let (base, shared) = kernel(due(&["s1"]));
+        let mut d = drone_at(&base, &socket, &["s1"]);
+        d.wipe_refresh = Duration::from_millis(200);
+        d.run_wipes();
+        let seen = lock(&shared).seen.clone();
+        let refresh: Vec<&Seen> = seen
+            .iter()
+            .filter(|s| s.line == "POST /v1/locks/lk-s1/refresh")
+            .collect();
+        assert!(!refresh.is_empty(), "{:?}", lines(&seen));
+        assert_eq!(refresh[0].body, json!({ "ttl": 300 }));
     }
 
     #[test]

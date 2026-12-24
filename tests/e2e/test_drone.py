@@ -218,6 +218,16 @@ class World(unittest.TestCase):
         os.write(fd, token.encode())
         os.close(fd)
 
+    def locks_log(self, *what):
+        """Locks taken, refreshed and released, and failed attempts reported, as the mock saw them."""
+        log = self.http.call("GET", "/mock/locks")[1]["locks"]
+        return [e for e in log if not what or e["what"] in what]
+
+    def gone(self, r):
+        """Whether an agent and its session are deleted."""
+        return all(self.http.call("GET", f"/v1/objects/{i}", token=self.admin["token"])[0] == 404
+                   for i in (r["agent"], r["session"]))
+
     def entry(self, agent_id):
         for f in self.fleet_state()["fleets"]:
             for a in f.get("agents", []):
@@ -438,14 +448,25 @@ class DroneTests(World):
         self.wait_state(self.op, r["session"], "stopped")
 
     def test_removing_an_agent_wipes_its_home(self):
-        self.running_drone()
+        self.running_drone(reconcile_s=1)
         r = self.add_agent("delta", "shell")
         self.ok(self.op, "startSession", {"agent": r["agent"]})
         self.wait_state(self.op, r["session"], "running")
         home = os.path.join(self.tmp, "homes", "delta")
         self.assertTrue(os.path.isdir(home))
-        self.ok(self.admin, "removeAgent", {"agent": r["agent"]})
-        self.assertTrue(wait_for(lambda: not os.path.exists(home)), self.output(self.procs[-1]))
+        v = self.ok(self.admin, "removeAgent", {"agent": r["agent"]})
+        self.assertEqual((v["state"], v["seq"]), ("wiping", None), v)
+        self.assertTrue(wait_for(lambda: self.gone(r)), self.output(self.procs[-1]))
+        self.assertFalse(os.path.exists(home))
+        # one lock, one report with it; the lock went with the session
+        locks = self.locks_log()
+        self.assertEqual([e["what"] for e in locks], ["lock"], locks)
+        self.assertEqual(locks[0]["params"],
+                         {"filter": "@flotte:wipes", "limit": 1, "mode": "write", "ttl": 300})
+        reports = self.ops_log("reportWipe")
+        self.assertEqual([(o["params"], o["status"]) for o in reports], [({"session": r["session"]}, 200)])
+        # the name and the slot are free again
+        self.assertEqual(self.add_agent("delta", "shell", register=False)["slot"], r["slot"])
 
     def test_sigterm_ends_the_drone_at_once(self):
         """A container stop sends SIGTERM to the drone as PID 1: it ends with 0, without SIGKILL."""
@@ -691,27 +712,71 @@ class JobProtocolTests(World):
         time.sleep(5)
         self.assertEqual(len(self.ops_log("registerDrone")), 2)
 
-    def test_a_kept_wipe_whose_job_was_replaced_is_dropped(self):
-        p = self.running_drone()
+    def test_a_removal_the_pane_host_cannot_carry_out_is_the_kernels_to_repeat(self):
+        p = self.running_drone(reconcile_s=1)
         r = self.add_agent("omega", "shell")
-        s = r["session"]
         os.kill(self.panehost.pid, signal.SIGSTOP)
         try:
             self.ok(self.admin, "removeAgent", {"agent": r["agent"]})
-            # the pane host does not answer: the claimed wipe is kept for another try
-            kept = lambda: [l for l in self.output(p).splitlines() if "wipe " in l and "trying again" in l]
-            self.assertTrue(wait_for(kept, timeout=30), self.output(p))
-            j = self.drone_job(s)
-            self.assertEqual((j.get("jobKind"), j.get("jobState")), ("wipe", "claimed"), j)
-            seq = j["jobSeq"]
-            # the session's job part moves on meanwhile
-            self.ctl("write", {"ops": [{"op": "update", "id": s, "types": {
-                "flotte:Job": {"jobSeq": seq + 1, "jobKind": "wipe", "jobState": "failed"}}}]})
+            self.assertTrue(wait_for(lambda: self.locks_log("release"), timeout=30), self.output(p))
+            time.sleep(3)
+            # one attempt, then the kernel's waiting time: the drone asks and gets nothing
+            log = self.locks_log()
+            self.assertEqual([e["what"] for e in log], ["lock", "fail", "release"], log)
+            self.assertEqual([e["status"] for e in log], [200, 200, 200], log)
+            self.assertIsNone(log[1]["key"])
+            said = log[1]["params"]
+            self.assertEqual((said["type"], said["message"], said["final"], said["tool"]),
+                             ("flotte:WipeJob", "pane host unreachable", False, "flotte-drone"), said)
+            self.assertNotIn("omega", json.dumps(said))
+            self.assertNotIn(self.homes, json.dumps(said))
         finally:
             os.kill(self.panehost.pid, signal.SIGCONT)
-        self.assertTrue(wait_for(lambda: "no longer the session's; dropped" in self.output(p), timeout=60),
-                        self.output(p))
-        self.assertEqual([c for c in self.run_reports(s) if c[0] == seq], [])
+        # the drone's client of the pane host cools down after the failure
+        time.sleep(17)
+        self.ctl("advance", {"ms": 121_000})
+        self.assertTrue(wait_for(lambda: self.gone(r), timeout=30), self.output(p))
+
+    def test_a_removal_failed_for_good_is_tried_again_from_the_failure_list(self):
+        p = self.running_drone(reconcile_s=1)
+        r = self.add_agent("omega", "shell")
+        solver = self.account("person", "solver")
+        self.ctl("assign", {"profile": "flotte:failureAdmin", "holder": solver["id"], "room": "root"})
+        failures = lambda who: self.http.call("GET", "/v1/failures", token=who["token"])[1]["failures"]
+        self.ctl("fail-ops", {"op": "reportWipe", "error_id": "flotte.managed", "status": 422, "times": 5})
+        self.ok(self.admin, "removeAgent", {"agent": r["agent"]})
+        for n, wait_s in enumerate((60, 120, 240, 480, 0), 1):
+            self.assertTrue(wait_for(lambda: len(self.locks_log("release")) == n, timeout=20), self.output(p))
+            self.ctl("advance", {"ms": wait_s * 1000 + 1000})
+        said = self.locks_log("fail")
+        self.assertEqual([(e["answer"]["attempts"], e["answer"]["failed"]) for e in said],
+                         [(1, False), (2, False), (3, False), (4, False), (5, True)])
+        self.assertEqual({e["params"]["message"] for e in said}, {"module refused the report"})
+        wipe = self.entry(r["agent"])["wipe"]
+        self.assertEqual((wipe["failed"]["attempts"], wipe["failed"]["message"], wipe["waiting"]),
+                         (5, "module refused the report", False), wipe)
+        self.assertEqual(self.ok(self.admin, "removeAgent", {"agent": r["agent"]})["state"], "failed")
+        self.assertEqual(failures(self.admin), [], "a fleet administrator resolves nothing")
+        found = failures(solver)
+        self.assertEqual([(f["id"], f["context"]) for f in found], [(r["session"], "flotte:jobs")])
+        path = f"/v1/failures/{r['session']}/flotte:WipeJob/"
+        status, v = self.http.call("POST", path + "discard", {}, token=solver["token"])
+        self.assertEqual((status, v.get("error_id")), (422, "flotte.wipe_required"), v)
+        time.sleep(3)
+        self.assertFalse(self.gone(r))
+        self.assertEqual(self.http.call("POST", path + "retry", {}, token=solver["token"])[0], 200)
+        self.assertTrue(wait_for(lambda: self.gone(r), timeout=20), self.output(p))
+        self.assertEqual(failures(solver), [])
+
+    def test_a_paused_drone_takes_no_removal(self):
+        p = self.running_drone(reconcile_s=1)
+        r = self.add_agent("omega", "shell")
+        self.ctl("pause", {"account": self.drone["id"], "on": True})
+        self.ok(self.admin, "removeAgent", {"agent": r["agent"]})
+        time.sleep(4)
+        self.assertEqual(self.locks_log(), [])
+        self.ctl("pause", {"account": self.drone["id"], "on": False})
+        self.assertTrue(wait_for(lambda: self.gone(r), timeout=20), self.output(p))
 
 
 class Cmdlines:
@@ -1124,7 +1189,7 @@ class EnrolmentTests(World):
         self.ok(self.admin, "deliverCode", {"agent": r2["agent"], "sealed": seal(self.seal_key(), r2["agent"], code2)})
         self.assertEqual(len([j for j in self.enroll_jobs() if j.get("jobState") == "open"]), 1)
         self.ok(self.admin, "removeAgent", {"agent": r2["agent"]})
-        # the removal replaces the open enrolment at the session (by the wipe) or closes it
+        # the removal closes the open enrolment at the session
         jobs = self.enroll_jobs()
         self.assertFalse([j for j in jobs if j.get("jobState") == "open"], jobs)
 
@@ -1194,7 +1259,7 @@ class HeldPaneHostTests(World):
     files_with = RegistrationTests.files_with
 
     def test_a_redemption_left_over_in_a_held_pane_host_never_reaches_a_removed_agent(self):
-        self.drone_proc = self.running_drone()
+        self.drone_proc = self.running_drone(reconcile_s=2)
         r, acct, code = self.new_agent("upsilon")
         os.kill(self.panehost.pid, signal.SIGSTOP)
         try:
@@ -1207,18 +1272,21 @@ class HeldPaneHostTests(World):
             self.assertEqual([(j.get("jobState"), j.get("jobError")) for j in self.enroll_jobs()],
                              [("failed", "redeem_timeout")])
             # the agent is removed while the request still lies in the socket; the drone cannot
-            # wipe now (it cools down after the failure, then the pane host does not answer)
+            # remove the home now (it cools down after the failure, then the pane host does not
+            # answer) and tells the kernel
             self.ok(self.admin, "removeAgent", {"agent": r["agent"]})
-            time.sleep(3)
-            self.assertEqual([j.get("jobState") for j in self.enroll_jobs("wipe")], ["claimed"],
-                             self.output(self.drone_proc))
+            self.assertTrue(wait_for(lambda: self.locks_log("release"), timeout=30),
+                            self.output(self.drone_proc))
+            self.assertEqual({e["params"]["message"] for e in self.locks_log("fail")},
+                             {"pane host unreachable"})
+            self.assertFalse(self.gone(r))
         finally:
             os.kill(self.panehost.pid, signal.SIGCONT)
-        # the wipe is tried again until the pane host carries it out (the session may be gone
-        # after it, with its job part)
-        if not wait_for(lambda: [j.get("jobState") for j in self.enroll_jobs("wipe")] in (["done"], []),
-                        timeout=60):
-            self.fail(f"the wipe never ended: {self.enroll_jobs('wipe')}\n"
+        # tried again after the kernel's waiting time, once the drone no longer cools down
+        time.sleep(17)
+        self.ctl("advance", {"ms": 121_000})
+        if not wait_for(lambda: self.gone(r), timeout=60):
+            self.fail(f"the removal never ended: {self.locks_log()}\n"
                       f"drone: {self.output(self.drone_proc)}\npane host: {self.output(self.panehost)}")
         # the late request was refused: no home, no token, and the code was never used
         self.assertFalse(os.path.exists(os.path.join(self.homes, "upsilon")), self.output(self.panehost))

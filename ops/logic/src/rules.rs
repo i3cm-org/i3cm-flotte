@@ -396,7 +396,7 @@ pub fn tick(kind: &str, state: JobState, t: JobTimes, now: i64) -> Tick {
 /// The oldest drone that speaks the protocol of this module version. Raise it only when the
 /// protocol between module and drone changes, never for a new version alone: raising it stops
 /// every running fleet at the upgrade until its new drone registers.
-pub const OLDEST_DRONE: &str = "0.5.0";
+pub const OLDEST_DRONE: &str = "0.7.0";
 
 /// Whether a drone of `version` speaks the jobs of this module version ([`OLDEST_DRONE`]).
 pub fn drone_current(version: &str) -> bool {
@@ -841,10 +841,10 @@ mod tests {
             at_least(crate::VERSION, OLDEST_DRONE),
             "the module's own drone"
         );
-        assert!(drone_current("0.5.0"));
-        assert!(drone_current("0.5.1"));
-        assert!(drone_current("0.6.0"));
+        assert!(drone_current("0.7.0"));
+        assert!(drone_current("0.7.1"));
         assert!(drone_current("1.0.0-rc.1"));
+        assert!(!drone_current("0.6.0"));
         assert!(!drone_current("0.4.3"));
         assert!(!drone_current(""));
         assert!(!drone_current("dev"));

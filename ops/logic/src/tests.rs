@@ -6666,8 +6666,8 @@ fn an_older_drone_is_refused() {
 }
 
 /// The protocol decides whether a drone registers, not the module's version: one that speaks it
-/// registers, and the upgrade leaves its fleet and what runs there alone; one of 0.4 is refused, and
-/// its fleet stops until a newer one comes.
+/// registers, and the upgrade leaves its fleet and what runs there alone; one of 0.6.0, which knows
+/// nothing of the removals under a lock, is refused, and its fleet stops until a newer one comes.
 #[test]
 fn the_protocol_not_the_version_decides_about_a_drone() {
     let t = T::new();
@@ -6689,9 +6689,9 @@ fn the_protocol_not_the_version_decides_about_a_drone() {
     ok(t.claim(&k));
     ok(t.report(&k, json!({ "outcome": "done" })));
 
-    assert_eq!(eid(register("0.4.3")), "flotte.drone_outdated");
-    t.set(&t.fleet, json!({ "droneVersion": "0.4.3" }));
-    let r = ok(t.k.upgrade_from("0.4.3"));
+    assert_eq!(eid(register("0.6.0")), "flotte.drone_outdated");
+    t.set(&t.fleet, json!({ "droneVersion": "0.6.0" }));
+    let r = ok(t.k.upgrade_from("0.6.0"));
     assert_eq!(r["fleetsStopped"], json!(1), "{r}");
     assert_eq!(t.k.w.borrow().attr(&t.fleet, "state"), json!("stopped"));
 }
