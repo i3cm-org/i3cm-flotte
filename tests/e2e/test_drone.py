@@ -958,6 +958,32 @@ class RegistrationTests(World):
         self.assertEqual(self.files_with(token), [os.path.join("homes", "eta", ".config", "i3cm", "token")])
         self.assertEqual(self.files_with(code), [])
 
+    def test_a_refusal_of_a_held_session_is_repeated_with_the_same_key(self):
+        """Typing into a held session types nothing; the same key afterwards types once."""
+        self.running_drone()
+        r = self.add_agent("iota", "shell")
+        self.ok(self.op, "startSession", {"agent": r["agent"]})
+        self.wait_state(self.op, r["session"], "running")
+        acct = self.agent_account["id"]
+        keys = lambda: self.http.call("POST", f"/v1/agents/{acct}/pane/keys",
+                                      {"keys": "echo once-$((40+2))", "enter": True}, self.op["token"],
+                                      {"Idempotency-Key": "keys-1"})
+        jobs = lambda: len(self.ops_log("claimJob", r["session"]))
+        claimed = jobs()
+        held = self.ctl("hold", {"objects": [r["session"]], "ttl": 30})
+        for _ in range(2):
+            status, v = keys()
+            self.assertEqual((status, v["error_id"]), (409, "lock.held"), v)
+        self.ctl("advance", {"ms": 31_000})
+        self.assertTrue(held["id"])
+        self.assertEqual(jobs(), claimed, "no job")
+        status, v = keys()
+        self.assertEqual(status, 200, v)
+        self.assertEqual(keys(), (200, v), "the stored answer")
+        self.assertTrue(wait_for(lambda: jobs() > claimed, timeout=20))
+        time.sleep(3)
+        self.assertEqual(jobs(), claimed + 1, "typed once")
+
     def test_repeats_with_an_idempotency_key(self):
         """A repeat of issueCode with the same key gets no code; createAccount's answer is replayed."""
         self.running_drone()

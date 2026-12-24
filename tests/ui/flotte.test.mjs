@@ -866,3 +866,100 @@ test("the hint at the pane says where input stays", async () => {
     assert.match(en, new RegExp(`^${key} = `, "m"), key);
   }
 });
+
+const opCalls = (api, op) => api.calls.filter((c) => c.path === `/v1/modules/flotte/ops/${op}`);
+const held = (error_id = "lock.held", status = 409) => ({ status, body: { error_id, description: "raw" } });
+
+test("an operation that meets a held object is repeated with the same key, three times, a second apart", async () => {
+  for (const id of ["lock.held", "order.retry"]) {
+    let left = 3;
+    const at = [];
+    const { p, api } = page({
+      "POST /v1/modules/flotte/ops/overview": { body: overview(withSession("stopped")) },
+      "POST /v1/modules/flotte/ops/startSession": () => (at.push(Date.now()), left-- > 0 ? held(id) : { body: {} }),
+    });
+    await settle(); await settle();
+    click(find(p, "data-agent", A1));
+    click(find(p, "data-do", "start"));
+    await wait(3400);
+    const calls = opCalls(api, "startSession");
+    assert.equal(calls.length, 4, id);
+    assert.ok(calls[0].headers["Idempotency-Key"]);
+    assert.equal(new Set(calls.map((c) => c.headers["Idempotency-Key"])).size, 1, "one key");
+    assert.equal(new Set(calls.map((c) => JSON.stringify(c.body))).size, 1, "one body");
+    for (let i = 1; i < at.length; i++) assert.ok(at[i] - at[i - 1] >= 950, "a second apart");
+    assert.equal(p.querySelector(".flotte-note").textContent, "", "it went through");
+    // the next press is a call of its own
+    click(find(p, "data-do", "start"));
+    await settle(); await settle();
+    const next = opCalls(api, "startSession")[4];
+    assert.notEqual(next.headers["Idempotency-Key"], calls[0].headers["Idempotency-Key"]);
+  }
+});
+
+test("after three repeats the page says that the agent is being updated", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { p, api } = page({
+    "POST /v1/modules/flotte/ops/overview": { body: overview(agent({ canScreen: true })) },
+    "POST /v1/modules/flotte/ops/stopSession": held(),
+    [`GET /v1/agents/${ACC}/pane`]: held("order.retry"),
+  });
+  await settle(); await settle();
+  // the snapshot too: a refused one asked nothing of the drone
+  click(find(p, "data-agent", A1));
+  await wait(3400);
+  assert.equal(paneCalls(api), 4);
+  assert.match(p.querySelector(".flotte-note").textContent, /flotte-ui-error-lock-held/);
+  click(find(p, "data-do", "stop"));
+  await wait(3400);
+  assert.equal(opCalls(api, "stopSession").length, 4);
+  assert.match(p.querySelector(".flotte-note").textContent, /flotte-ui-error-lock-held/);
+  assert.match(readFileSync("i3cm/i18n/en.ftl", "utf8"), /^flotte-ui-error-lock-held = The agent is being updated right now\. Try again in a moment\.$/m);
+});
+
+test("nothing is repeated when it is open whether the call took effect, nor after any other refusal", async () => {
+  const lost = () => { throw new TypeError("fetch failed"); };
+  const timeout = () => { throw new DOMException("timed out", "TimeoutError"); };
+  for (const [name, answer] of [
+    ["network", lost], ["timeout", timeout], ["502", held("gateway.lost", 502)], ["503", held("lock.held", 503)],
+    ["504", held("module.timeout", 504)], ["other", held("flotte.job_pending")], ["busy", held("server.busy")],
+  ]) {
+    const { p, api } = page({
+      "POST /v1/modules/flotte/ops/overview": { body: overview(withSession("stopped")) },
+      "POST /v1/modules/flotte/ops/startSession": answer,
+    });
+    await settle(); await settle();
+    click(find(p, "data-agent", A1));
+    click(find(p, "data-do", "start"));
+    await wait(1200);
+    assert.equal(opCalls(api, "startSession").length, 1, name);
+    assert.doesNotMatch(p.querySelector(".flotte-note").textContent, /flotte-ui-error-lock-held/, name);
+  }
+  // a refusal of a moment, then a lost connection: the repeats end there
+  let n = 0;
+  const { p, api } = page({
+    "POST /v1/modules/flotte/ops/overview": { body: overview(withSession("stopped")) },
+    "POST /v1/modules/flotte/ops/startSession": () => (n++ === 0 ? held() : lost()),
+  });
+  await settle(); await settle();
+  click(find(p, "data-agent", A1));
+  click(find(p, "data-do", "start"));
+  await wait(2300);
+  assert.equal(opCalls(api, "startSession").length, 2);
+});
+
+test("a delivered code is repeated as it was sealed, with the same key", async () => {
+  const k = await fleetKey();
+  let n = 0;
+  const { p, api } = fleetsPage({
+    "POST /v1/modules/flotte/ops/overview": { body: fleetWith(withSession("stopped"), { sealKey: k.sealKey }) },
+    "POST /v1/modules/flotte/ops/deliverCode": () => (n++ === 0 ? held() : { body: { agent: A1, enroll: "delivered" } }),
+  });
+  await settle(); await settle();
+  find(p, "data-delivery", A1).querySelector("input").value = "the-code";
+  click(find(p, "data-do", "deliver"));
+  await until(() => opCalls(api, "deliverCode").length === 2, "the repeat");
+  const [a, b] = opCalls(api, "deliverCode");
+  assert.equal(a.headers["Idempotency-Key"], b.headers["Idempotency-Key"]);
+  assert.equal(a.body.sealed, b.body.sealed);
+});

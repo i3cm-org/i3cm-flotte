@@ -1113,6 +1113,43 @@ fn keys_expire_and_are_claimed_once() {
     );
 }
 
+/// While another transaction holds the session, nothing is typed, started or delivered, and the
+/// refusal is the kernel's own; a repeat afterwards takes effect once.
+#[test]
+fn a_held_session_refuses_and_a_repeat_takes_effect_once() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let hold = |ids: &[&String]| {
+        let ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+        ok(t.k.hold(&ids, 30))
+    };
+    let before = t.part("flotte:Job");
+    hold(&[&t.session]);
+    assert_eq!(eid(t.keys(&t.op, "x")), "lock.held");
+    assert_eq!(t.part("flotte:Job"), before, "no job");
+    t.k.advance(30_000);
+    let job = jid(&ok(t.keys(&t.op, "x")));
+    assert_eq!(ok(t.claim(&job))["payload"], json!("x"));
+    ok(t.report(&job, json!({ "outcome": "done" })));
+
+    t.stop(&t.op);
+    let before = t.part("flotte:Job");
+    let start = || {
+        t.k.call(
+            &t.op,
+            "startSession",
+            json!({ "agent": t.agent }),
+            Via::Request,
+        )
+    };
+    hold(&[&t.session]);
+    assert_eq!(eid(start()), "lock.held");
+    assert_eq!(t.part("flotte:Job"), before);
+    t.k.advance(30_000);
+    ok(start());
+    assert_eq!(eid(start()), "flotte.session_running", "one start");
+}
+
 #[test]
 fn unknown_outcome_and_late_reports() {
     let t = T::new();

@@ -117,6 +117,7 @@ flotte-ui-command-input = Eingabe (über die Standardeingabe, nicht im Verlauf d
 flotte-ui-command-wake = Agent wecken:
 flotte-ui-command-show = Standbild:
 flotte-ui-copy = Kopieren
+flotte-ui-error-lock-held = Der Agent wird gerade aktualisiert. Bitte gleich noch einmal versuchen.
 flotte-ui-error-pane-no_provider = Keine Pane: nicht registriert oder kein Recht daran.
 flotte-ui-error-pane-ambiguous = Für diesen Agenten ist mehr als eine Pane registriert.
 flotte-ui-error-pane-token_required = Tippen braucht ein eigenes Token; bitte die Kommandozeile nutzen.

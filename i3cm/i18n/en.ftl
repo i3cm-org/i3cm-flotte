@@ -117,6 +117,7 @@ flotte-ui-command-input = Input (read from standard input, kept out of the shell
 flotte-ui-command-wake = Wake the agent:
 flotte-ui-command-show = Snapshot:
 flotte-ui-copy = Copy
+flotte-ui-error-lock-held = The agent is being updated right now. Try again in a moment.
 flotte-ui-error-pane-no_provider = No pane: not registered, or no right to it.
 flotte-ui-error-pane-ambiguous = More than one pane is registered for this agent.
 flotte-ui-error-pane-token_required = Typing needs a token of your own; please use the command line.

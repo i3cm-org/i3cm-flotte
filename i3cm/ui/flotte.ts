@@ -394,6 +394,30 @@ export function pause(ms: number): Promise<void> {
   });
 }
 
+/** The refusals of a moment: someone else holds the object, most often a run of the module's own
+ * schedules. Nothing was done, and the kernel keeps no refusal for an `Idempotency-Key`. */
+const HELD_ERRORS = ["lock.held", "order.retry"];
+/** How often, and after what pause, the page repeats a call refused so. */
+export const HELD_TIMES = 3;
+export const HELD_MS = 1_000;
+
+function heldOnly(e: unknown): boolean {
+  return e instanceof ApiError && e.status === 409 && !!e.error_id && HELD_ERRORS.includes(e.error_id);
+}
+
+/** Runs a call and repeats it as it is after a refusal of a moment. Never after anything else: a
+ * lost connection, a timeout or a 5xx leaves open whether the call took effect. */
+export async function repeated<T>(call: () => Promise<T>): Promise<T> {
+  for (let n = 0; ; n++) {
+    try {
+      return await call();
+    } catch (e) {
+      if (n >= HELD_TIMES || !heldOnly(e)) throw e;
+    }
+    await pause(HELD_MS);
+  }
+}
+
 /** The answer of `GET /v1/agents/{account}/pane`: without a right to the snapshot, no `text`. */
 interface PaneView {
   text?: string | null;
@@ -433,10 +457,12 @@ abstract class FlottePage extends I3cmElement {
     return true;
   }
 
+  /** Calls an operation. One key for all repeats: the kernel runs it once at most. */
   protected async op<T>(name: string, params: Record<string, unknown>): Promise<T> {
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (!READS.includes(name)) headers["Idempotency-Key"] = crypto.randomUUID();
-    const r = await this.api(`/v1/modules/flotte/ops/${name}`, { method: "POST", headers, body: JSON.stringify(params) });
+    const body = JSON.stringify(params);
+    const r = await repeated(() => this.api(`/v1/modules/flotte/ops/${name}`, { method: "POST", headers, body }));
     return (await r.json()) as T;
   }
 
@@ -455,6 +481,8 @@ abstract class FlottePage extends I3cmElement {
         : typeof params.kernelError === "string" ? params.kernelError : null;
       if (e.error_id === "flotte.account_not_deleted") {
         text = el("span", { class: "flotte-way-out" }, this.t("flotte-ui-delete-account-failed"));
+      } else if (heldOnly(e)) {
+        text = this.t("flotte-ui-error-lock-held");
       } else if (e.error_id && MODULE_ERRORS.includes(e.error_id)) {
         text = this.t(`flotte-ui-error-${e.error_id.replace(".", "-")}`);
       } else if (e.error_id === "flotte.bad_parameters") {
@@ -644,7 +672,8 @@ export class FlotteMain extends FlottePage {
     const screen = this.screenOf(a);
     try {
       for (let n = 0; ; n++) {
-        const r = await this.api(`/v1/agents/${encodeURIComponent(a.account)}/pane`);
+        const path = `/v1/agents/${encodeURIComponent(a.account)}/pane`;
+        const r = await repeated(() => this.api(path));
         const v = (await r.json()) as PaneView;
         screen.show(v.text ?? null, v.ageSeconds, !!v.job);
         if (!v.job || n >= FOLLOW_TIMES) return;

@@ -842,7 +842,8 @@ fn handle_rest(s: &mut State, req: &Request, who: &str, p: &[&str]) -> Response 
             Err(e) => fail(&e),
         },
         // the kernel's order: the body, the token, the length of the input, the pane object,
-        // then `write` (the kernel looks at an `Idempotency-Key` only after these)
+        // then `write` (the kernel looks at an `Idempotency-Key` only after these; the mock
+        // looks at it before the pane object)
         ("POST", ["v1", "agents", account, "pane", "keys"]) => {
             if !req.body.is_object() {
                 return refuse(400, "pane.bad_request", "JSON object expected");
@@ -854,8 +855,23 @@ fn handle_rest(s: &mut State, req: &Request, who: &str, p: &[&str]) -> Response 
                     "typing into a pane takes a token of the caller's own",
                 );
             }
+            let key = req.headers.get("idempotency-key");
+            let key = key.map(|k| (who.clone(), k.clone()));
+            if let Some((status, body)) = key.as_ref().and_then(|k| s.replay.get(k)) {
+                return Response {
+                    status: *status,
+                    body: body.clone(),
+                    replay: true,
+                };
+            }
             match s.k.pane_keys(&who, account, &req.body) {
-                Ok(v) => ok(v),
+                Ok(v) => {
+                    // a refused input keeps no answer: the same key may be sent again
+                    if let Some(k) = key {
+                        s.replay.insert(k, (200, v.clone()));
+                    }
+                    ok(v)
+                }
                 Err(e) => fail(&e),
             }
         }
