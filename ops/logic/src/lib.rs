@@ -56,6 +56,40 @@ pub trait Host {
     /// The module's generators (`{"action": "list"}`: its schedules as `schedule:<op>` with
     /// `identity`, `state` and `failures`).
     fn generator(&self, request: &Value) -> Result<Value, String>;
+
+    // Explicit transactions (kernel 0.13, WIT 0.13.0). They belong to this module and the handle's
+    // account. Each call is a database transaction of its own beside the open order: it does not
+    // see what the open order wrote, its errors do not fail the open order, and what it did stays
+    // when the operation fails later. An object the open order wrote is refused
+    // (`tx.written_in_order`). Reads never show what a transaction holds pending.
+
+    /// Opens a transaction: `{"ttl": seconds, "expect": {id: version}}`, both optional; answers
+    /// `{"id", "state", "deadline", …}`. `tx.too_many` when the account has 16 open ones.
+    fn begin_transaction(&self, request: &Value) -> Result<Value, String>;
+    /// [`Host::order`] as a request of a transaction. A passing conflict (`lock.held`,
+    /// `order.retry`) and `server.busy` leave the transaction open, any other error throws it away.
+    fn order_in(&self, tx: &str, ops: &Value) -> Result<Value, String>;
+    /// Makes the transaction valid: `{"expect": {id: version}, "dry_run": bool}`, both optional.
+    /// Once the end began, every error throws the transaction away.
+    fn end_transaction(&self, tx: &str, request: &Value) -> Result<Value, String>;
+    fn rollback_transaction(&self, tx: &str) -> Result<Value, String>;
+    /// Locks objects for the transaction until it ends: `{"objects": [id], "mode": "write" |
+    /// "read"}`, all or none. `lock.held` at once when another holds one of them. An error leaves
+    /// the transaction open.
+    fn transaction_lock(&self, tx: &str, request: &Value) -> Result<Value, String>;
+    /// The transactions of this module and account, newest first: `{"state": "open"}` (optional);
+    /// `{"items": […]}`. One past its deadline may still be listed as `open`.
+    fn transactions(&self, request: &Value) -> Result<Value, String>;
+}
+
+/// The order `ops` (a list, or `{"ops", "expectVersions"}`) as a request of transaction `tx`.
+pub fn order_in(tx: &str, ops: &Value) -> Value {
+    let mut order = match ops {
+        Value::Object(_) => ops.clone(),
+        _ => json!({ "ops": ops }),
+    };
+    order["transaction"] = json!(tx);
+    order
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -1,9 +1,8 @@
 # The fleet drone (manual start)
 
-> **Version 0.7.0, before 1.0.** The drone needs kernel 0.13.0 or later and the module `flotte`
-> 0.7.0: the protocol of removals changed, so the module refuses older drones. Upgrade the kernel,
-> then the module, then the drone
-> ([../release-notes/0.7.0.md](../release-notes/0.7.0.md#upgrade-from-06)).
+> **Version 0.8.0, before 1.0.** The drone needs kernel 0.13.0 or later and the module `flotte`
+> 0.7.0 or later; the module takes drones from 0.7.0 on. Upgrade the kernel, then the module, then
+> the drone ([../release-notes/0.8.0.md](../release-notes/0.8.0.md#upgrade-from-07)).
 > The drone is tested in CI between the kernel mock
 > (`tests/mock-kernel/`) and a real pane host.
 

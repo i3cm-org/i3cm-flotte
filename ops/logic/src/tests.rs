@@ -5940,6 +5940,28 @@ fn a_change_under_a_run_is_no_failure() {
     assert_eq!(r["attached"], json!(1), "{r}");
 }
 
+/// A passing conflict is no failure of the schedule either: after `order.retry` the kernel runs it
+/// once more at once, and an object that another transaction holds waits for a later run.
+#[test]
+fn a_passing_conflict_is_no_failure() {
+    let t = T::new();
+    t.set(&t.agent, json!({ "wakerStale": true }));
+    while t.k.now().div_euclid(60_000).rem_euclid(3) != 1 {
+        t.k.advance(60_000);
+    }
+    t.k.w.borrow_mut().retry_next = 2;
+    assert_eq!(eid(t.k.run_schedule("syncTasks")), "order.retry");
+    assert!(t.task(&t.agent).is_none());
+    ok(t.k.hold(std::slice::from_ref(&t.agent), 30));
+    for _ in 0..4 {
+        assert_eq!(eid(t.k.run_schedule("syncTasks")), "lock.held");
+    }
+    assert_eq!(t.k.generator("syncTasks"), ("active".to_string(), 0));
+    t.k.advance(30_000);
+    t.k.w.borrow_mut().retry_next = 1;
+    assert_eq!(ok(t.k.run_schedule("syncTasks"))["attached"], json!(1));
+}
+
 /// The one assignee the module named follows the occasion; whom a person named stays.
 #[test]
 fn the_assignee_follows_the_occasion() {

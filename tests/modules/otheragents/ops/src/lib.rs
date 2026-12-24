@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Test module `otheragents`: agent accounts of a module other than flotte, for the person who
-//! asks. Built against `i3cm:module@0.11.0` (the copy in the fleet module's `ops/wit`).
+//! asks. Built against `i3cm:module@0.13.0` (the copy in the fleet module's `ops/wit`).
 //!
 //! Derived from `examples/example-module/ops/src/lib.rs` of the i3cm kernel repository
 //! (github.com/i3cm-org/i3cm-base, tag v0.12.8), licensed under the Apache License 2.0 (its

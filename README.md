@@ -76,12 +76,13 @@ docker compose -f deploy/compose.yaml up -d          # after deploy/.env and dep
 | Call the HTTP API | [docs/developer/README.md](docs/developer/README.md), [docs/developer/api.md](docs/developer/api.md) |
 | Run or integrate the module's pane host or drone (in development) | [docs/operator/panehost.md](docs/operator/panehost.md), [docs/operator/drone.md](docs/operator/drone.md), [docs/developer/panehost-api.md](docs/developer/panehost-api.md) |
 
-## The module `flotte` (0.7.0, before 1.0)
+## The module `flotte` (0.8.0, before 1.0)
 
-The module needs kernel 0.13.0 or later and the module `tasks` 0.7.0-alpha.11 or newer. Its tests
+The module needs kernel 0.13.0 with the feature `module-transactions` (the tag v0.13.0-alpha.2
+follows; v0.13.0-alpha.1 lacks it) and the module `tasks` 0.7.0-alpha.11 or newer. Its tests
 run against a kernel mock; the checks of 0.5.0 have also run against a real kernel 0.12.8, those of
-0.7.0 not yet against a real kernel 0.13.0. This tree is version 0.7.0; see
-[docs/release-notes/0.7.0.md](docs/release-notes/0.7.0.md).
+0.8.0 not yet against a real kernel 0.13.0. This tree is version 0.8.0; see
+[docs/release-notes/0.8.0.md](docs/release-notes/0.8.0.md).
 
 - **Pane host:** `i3cm-flotte-panehost` in `panehost/` runs one tmux server
   per agent, starts sessions only from fixed profiles and types into a pane

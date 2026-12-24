@@ -6,8 +6,10 @@
 # it to the tag's release (only for a commit on the default branch).
 #
 # The module needs kernel 0.13.0 and the module tasks 0.7.0-alpha.11 or newer (the part type
-# tasks:Task with `role`). typecat runs against v0.13.0-alpha.1 with the tasks package (`module-deps`,
-# pinned by its sha256). The shared workflow fails on any error but does not compare warnings, so
+# tasks:Task with `role`). The component uses the transactions of WIT i3cm:module@0.13.0,
+# which kernel v0.13.0-alpha.1 does not have; the first tag that has them, v0.13.0-alpha.2, follows.
+# Until then every job uses the kernel's commit c696311. typecat runs with the tasks package
+# (`module-deps`, pinned by its sha256). The shared workflow fails on any error but does not compare warnings, so
 # the job `typecat` below stays: it allows only the errors listed in
 # tests/typecat/expected-errors.txt (none) and only the warnings listed in
 # tests/typecat/expected-warnings.txt; on a tag it must pass without errors. The job `catalog`
@@ -34,8 +36,8 @@ jobs:
       tag-runner: github
       rust-toolchain: stable
       typecat: true
-      # v0.13.0-alpha.1, the first kernel the module runs on
-      kernel-ref: 8276f943036c3db706296c1d771c0ed01db08d52
+      # the commit whose WIT the component is built with; the tag v0.13.0-alpha.2 follows
+      kernel-ref: c69631120520989c6792d18ead2fcf31d9ccd67d
       # the required module tasks, the same package as in the jobs typecat and catalog below
       module-deps: |
         https://github.com/i3cm-org/i3cm-tasks/releases/download/v0.7.0-alpha.11/tasks-0.7.0-alpha.11.tar.gz 1dbbc0d0c70160b684bdf82280664aa1dcfd272a7f1182db43db2c8b2c94126a
@@ -51,9 +53,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # v0.13.0-alpha.1, the first kernel the module runs on
+        # the commit whose WIT the component is built with; the tag v0.13.0-alpha.2 follows
         include:
-          - { kernel: v0.13.0-alpha.1, ref: 8276f943036c3db706296c1d771c0ed01db08d52 }
+          - { kernel: c696311, ref: c69631120520989c6792d18ead2fcf31d9ccd67d }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -70,7 +72,7 @@ jobs:
           node tests/ui/run.mjs .i3cm-kernel
 
   typecat:
-    # typecat against kernel v0.13.0-alpha.1, the first kernel the module runs on, with the tasks package. Errors listed in tests/typecat/expected-errors.txt
+    # typecat against the kernel commit above, with the tasks package. Errors listed in tests/typecat/expected-errors.txt
     # (kernel parts the module is built ahead of) are allowed on branches; any other error, or a
     # warning not in tests/typecat/expected-warnings.txt, fails. A tag needs no error at all.
     name: typecat (${{ matrix.kernel }})
@@ -80,9 +82,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # v0.13.0-alpha.1, the first kernel the module runs on
+        # the commit whose WIT the component is built with; the tag v0.13.0-alpha.2 follows
         include:
-          - { kernel: v0.13.0-alpha.1, ref: 8276f943036c3db706296c1d771c0ed01db08d52 }
+          - { kernel: c696311, ref: c69631120520989c6792d18ead2fcf31d9ccd67d }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -116,7 +118,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: i3cm-org/i3cm-base
-          ref: 8276f943036c3db706296c1d771c0ed01db08d52 # v0.13.0-alpha.1
+          ref: c69631120520989c6792d18ead2fcf31d9ccd67d # kernel 0.13 (tag v0.13.0-alpha.2 follows)
           path: .i3cm-kernel
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -145,7 +147,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: i3cm-org/i3cm-base
-          ref: 8276f943036c3db706296c1d771c0ed01db08d52 # v0.13.0-alpha.1
+          ref: c69631120520989c6792d18ead2fcf31d9ccd67d # kernel 0.13 (tag v0.13.0-alpha.2 follows)
           path: .i3cm-kernel
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

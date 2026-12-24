@@ -4,7 +4,7 @@
 
 wit_bindgen::generate!({ path: "../wit", world: "module" });
 
-use flotte_logic::{Host, dispatch, error, op_def};
+use flotte_logic::{Host, dispatch, error, op_def, order_in};
 use serde_json::{Value, json};
 
 struct Flotte;
@@ -68,6 +68,24 @@ impl Host for Kernel<'_> {
     }
     fn generator(&self, request: &Value) -> Result<Value, String> {
         parse(self.0.generator(&request.to_string()))
+    }
+    fn begin_transaction(&self, request: &Value) -> Result<Value, String> {
+        parse(self.0.begin_transaction(&request.to_string()))
+    }
+    fn order_in(&self, tx: &str, ops: &Value) -> Result<Value, String> {
+        parse(self.0.order(&order_in(tx, ops).to_string()))
+    }
+    fn end_transaction(&self, tx: &str, request: &Value) -> Result<Value, String> {
+        parse(self.0.end_transaction(tx, &request.to_string()))
+    }
+    fn rollback_transaction(&self, tx: &str) -> Result<Value, String> {
+        parse(self.0.rollback_transaction(tx))
+    }
+    fn transaction_lock(&self, tx: &str, request: &Value) -> Result<Value, String> {
+        parse(self.0.transaction_lock(tx, &request.to_string()))
+    }
+    fn transactions(&self, request: &Value) -> Result<Value, String> {
+        parse(self.0.transactions(&request.to_string()))
     }
 }
 

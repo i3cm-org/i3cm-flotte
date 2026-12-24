@@ -1,14 +1,14 @@
 # The module `flotte`: types, operations, profiles
 
-> **Version 0.7.0, before 1.0.** The module needs kernel 0.13.0 or later (`minKernel`; processing
-> types whose failures the kernel counts, `@noFreeze`; WIT `i3cm:module@0.11.0`: pane routes, `directOnly`, `humanOnly`, `secretResult`, agent accounts of
+> **Version 0.8.0, before 1.0.** The module needs kernel 0.13.0 or later (`minKernel`; processing
+> types whose failures the kernel counts, `@noFreeze`; WIT `i3cm:module@0.13.0`: transactions, the kernel's feature `module-transactions`; pane routes, `directOnly`, `humanOnly`, `secretResult`, agent accounts of
 > a module that its carrier can delete; part types with `@requires`; the frame that opens pages by
 > level; the command line `i3cm op`) and the module `tasks` 0.7.0-alpha.11 or newer (`requires:
 > ["base", "tasks"]`; the kernel checks no minimum version there). Its logic, the drone's control
 > part and the pages are tested against `tests/mock-kernel/`, a small stand-in for the kernel's
 > HTTP API. The mock does not answer `module.upgrade_pending` or `module.no_runtime`. Names and
-> formats may still change before 1.0. What changed in this version, and how to upgrade from 0.6:
-> [../release-notes/0.7.0.md](../release-notes/0.7.0.md).
+> formats may still change before 1.0. What changed in this version, and how to upgrade from 0.7:
+> [../release-notes/0.8.0.md](../release-notes/0.8.0.md).
 
 The module keeps fleets of agent sessions as kernel objects. A pane is read and typed into only
 through the kernel, with the kernel's rights and audit; the fleet's drone types only what it read
@@ -678,7 +678,7 @@ that pass through the module keep theirs (`403 agent.token_required`, for exampl
 | `tests/modules/otheragents/` | a test module that makes agent accounts of another module; never in the package |
 
 Tests run in CI only: `.github/workflows/module.yml` (logic, component and UI tests; typecat and
-the UI tests against kernel v0.13.0-alpha.1, typecat with the package of `tasks` 0.7.0-alpha.11; the jobs
+the UI tests against the kernel commit whose WIT the component is built with, typecat with the package of `tasks` 0.7.0-alpha.11; the jobs
 `catalog` and `package`), `drone.yml` (drone image with its
 integration tests), `test-image.yml` (pane host). The job `catalog` builds the catalog with `tasks`
 and checks that the module's writes of `tasks:Task` name exactly the attributes and ends of that

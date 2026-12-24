@@ -491,6 +491,48 @@ class DroneTests(World):
         self.assertEqual(p.wait(60), 4, self.output(p))
 
 
+class TransactionTests(World):
+    """Explicit transactions of the kernel mock, through its HTTP API."""
+
+    def tx(self, who, path="", body=None, method="POST"):
+        return self.http.call(method, "/v1/transactions" + path, body, who["token"])
+
+    def order(self, who, tx, ops):
+        return self.http.call("POST", "/v1/orders", {"transaction": tx, "ops": ops}, who["token"])
+
+    def test_a_transaction_is_pending_until_its_end(self):
+        self.ctl("assign", {"profile": "tasks:worker", "holder": self.admin["id"], "room": "flotte"})
+        status, t = self.tx(self.admin, body={"ttl": 60})
+        self.assertEqual((status, t["state"]), (200, "open"), t)
+        task = {"op": "attach", "id": self.fleet, "type": "tasks:Task", "values": {"subject": "s", "status": "open"}}
+        status, v = self.order(self.admin, t["id"], [task])
+        self.assertEqual((status, v), (200, {"created": {}}))
+        types = lambda: [p["type"] for p in self.http.call("GET", f"/v1/objects/{self.fleet}",
+                                                           token=self.admin["token"])[1]["parts"]]
+        self.assertNotIn("tasks:Task", types())
+        # nobody else writes the fleet meanwhile, and nobody else sees the transaction
+        status, v = self.call(self.admin, "retireFleet", {"fleet": self.fleet})
+        self.assertEqual((status, v["error_id"]), (409, "lock.held"), v)
+        self.assertEqual(self.tx(self.op, "/" + t["id"], method="GET")[0], 404)
+        self.assertEqual(self.tx(self.op, method="GET")[1], {"items": []})
+        status, v = self.tx(self.admin, f"/{t['id']}/end")
+        self.assertEqual((status, v["_written"]["updated"]), (200, [self.fleet]), v)
+        self.assertIn("tasks:Task", types())
+        self.assertEqual(self.tx(self.admin, "?state=committed", method="GET")[1]["items"][0]["id"], t["id"])
+
+    def test_a_transaction_past_its_deadline_is_gone(self):
+        t = self.tx(self.admin, body={"ttl": 30})[1]["id"]
+        held = self.ctl("hold", {"objects": [self.fleet], "ttl": 30})
+        status, v = self.call(self.admin, "retireFleet", {"fleet": self.fleet})
+        self.assertEqual((status, v["error_id"]), (409, "lock.held"), v)
+        self.ctl("advance", {"ms": 31_000})
+        status, v = self.tx(self.admin, f"/{t}/end")
+        self.assertEqual((status, v["error_id"]), (409, "tx.expired"), v)
+        self.assertEqual(self.tx(self.admin, f"/{t}", method="GET")[1]["cause"], "expired")
+        self.assertEqual(self.tx(self.admin, f"/{held['id']}", method="GET")[0], 404, "the module's own")
+        self.ok(self.admin, "retireFleet", {"fleet": self.fleet})
+
+
 class JobProtocolTests(World):
     """Jobs as parts of the session: read after an event, claimed and reported with the sequence
     number read; jobs replaced under the drone, the kernel's `version.changed`, the reconcile and

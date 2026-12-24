@@ -36,6 +36,10 @@
 //!   attempt; the mock counts attempts, keeps the waiting times and attaches the failure type as the
 //!   kernel does, also for a lock that runs out. `GET /v1/failures`,
 //!   `POST /v1/failures/{id}/{type}/retry` and `…/discard`: the failure list.
+//! - `POST /v1/transactions {"ttl", "expect"}`, `GET /v1/transactions?state=`,
+//!   `GET /v1/transactions/{id}`, `POST /v1/transactions/{id}/locks`, `…/end`, `…/rollback`, and
+//!   `"transaction"` in `POST /v1/orders`: explicit transactions of the caller, as the simulation
+//!   keeps them (`flotte_logic::sim::tx`). Not mocked: `…/resume`, `…/objects` and breaking one.
 //! - `GET /v1/ui/pages`: the module's pages as the kernel would list them for the caller.
 //! - `/mock/...`: test control (accounts, assignments, clock, schedule, audit, events, a dump
 //!   of the tenant with every version for the search of a marker, what a tenant administrator
@@ -48,6 +52,8 @@
 //!     `{"run": op, "as": account, "params"}` an operation, `{"pane": account, "as": account,
 //!     "body"}` the pane keys route, `{"write": [ops]}` an order as the module's carrier,
 //!     `{"mute": bool}` event delivery off or on, `{"advance": ms}` the clock moved forward.
+//!     `{"hold": [object ids], "ttl": seconds}` a transaction of the module's carrier that locks
+//!     the objects, as a run of a schedule does (whoever writes them gets `lock.held`).
 //!     `times: 0` clears the hooks of `op`.
 //!   - `POST /mock/fail-ops {"op", "error_id", "status", "times"}`: the next calls of `op` are
 //!     refused with that error, without running.
@@ -59,6 +65,10 @@
 //!   - `POST /mock/pause {"account", "on"}`: a paused drone gets no lock by filter.
 //!   - `GET /mock/locks`: every lock taken (not the empty answers), refreshed or released, and
 //!     every attempt reported, in order, as `GET /mock/ops`.
+//!   - `POST /mock/hold {"objects", "ttl"}`: that transaction at once; its answer names the `id`.
+//!   - `POST /mock/busy {"objects", "noSlot"}`: another order is writing these objects, so that a
+//!     request of a transaction gets `order.retry`; no slot is free for module code beside its
+//!     order (`server.busy`). Replaces what was set before.
 //!   - `POST /mock/mute-events {"on"}`: long polls answer no events (their cursor stays).
 //!   - `POST /mock/write {"ops"}`: an order as the module's carrier, past the rights.
 //!   - `GET /mock/ops`: every operation called through HTTP, in order, with caller, parameters,
@@ -162,6 +172,12 @@ fn carrier_write(s: &mut State, ops: &Value) -> Result<Value, String> {
     r
 }
 
+/// The strings of a list in a request.
+fn strings(b: &Value, key: &str) -> Vec<String> {
+    let list = b.get(key).and_then(Value::as_array).into_iter().flatten();
+    list.filter_map(|x| x.as_str().map(String::from)).collect()
+}
+
 /// Runs the actions of a hook; their outcomes for the log.
 fn run_actions(s: &mut State, actions: &[Value]) -> Vec<Value> {
     let empty = json!({});
@@ -186,6 +202,9 @@ fn run_actions(s: &mut State, actions: &[Value]) -> Vec<Value> {
             s.k.call(&who, op, params, Via::Request)
         } else if let Some(ops) = a.get("write") {
             carrier_write(s, ops)
+        } else if a.get("hold").is_some() {
+            let ttl = a.get("ttl").and_then(Value::as_i64).unwrap_or(30);
+            s.k.hold(&strings(a, "hold"), ttl)
         } else {
             Err("unknown action".to_string())
         };
@@ -220,6 +239,7 @@ impl State {
         }
         if self.k.now() - self.last_tick >= 60_000 {
             self.last_tick = self.k.now();
+            self.k.w.borrow_mut().sweep_transactions();
             let _ = self.k.schedule();
             let _ = self.k.run_schedule("syncTasks");
             // hourly at minute 30
@@ -522,6 +542,19 @@ fn control(s: &mut State, req: &Request, p: &[&str]) -> Response {
                 Err(e) => fail(&e),
             }
         }
+        ("POST", "hold") => {
+            let ttl = b.get("ttl").and_then(Value::as_i64).unwrap_or(30);
+            match s.k.hold(&strings(b, "objects"), ttl) {
+                Ok(v) => ok(v),
+                Err(e) => fail(&e),
+            }
+        }
+        ("POST", "busy") => {
+            let mut w = s.k.w.borrow_mut();
+            w.busy_rows = strings(b, "objects").into_iter().collect();
+            w.no_slot = b.get("noSlot").and_then(Value::as_bool).unwrap_or(false);
+            ok(json!({}))
+        }
         ("GET", "ops") => ok(json!({ "ops": s.ops_log.clone() })),
         ("GET", "locks") => ok(json!({ "locks": s.locks_log.clone() })),
         ("POST", "pause") => {
@@ -639,13 +672,52 @@ fn handle(s: &mut State, req: &Request) -> Response {
             r
         }
         ("POST", ["v1", "orders"]) => match s.k.order(&who, &req.body) {
-            Ok(v) => ok(json!({ "created": v })),
+            Ok(mut v) => {
+                // the list `conflicts` is part of the answer to module code only
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("conflicts");
+                }
+                ok(json!({ "created": v }))
+            }
+            Err(e) => fail(&e),
+        },
+        (_, ["v1", "transactions", rest @ ..]) => match handle_transaction(s, req, &who, rest) {
+            Ok(v) => ok(v),
             Err(e) => fail(&e),
         },
         _ => match handle_work(s, req, &who, &p) {
             Some(r) => r,
             None => handle_rest(s, req, &who, &p),
         },
+    }
+}
+
+/// The routes below `/v1/transactions`.
+fn handle_transaction(
+    s: &mut State,
+    req: &Request,
+    who: &str,
+    rest: &[&str],
+) -> Result<Value, String> {
+    let empty = json!({});
+    let b = if req.body.is_null() {
+        &empty
+    } else {
+        &req.body
+    };
+    match (req.method.as_str(), rest) {
+        ("POST", []) => s.k.begin_transaction(who, b),
+        ("GET", []) => {
+            s.k.transactions(who, &json!({ "state": req.query.get("state") }))
+        }
+        ("GET", [id]) => s.k.transaction(who, id),
+        ("POST", [id, "locks"]) => s.k.transaction_lock(who, id, b),
+        ("POST", [id, "end"]) => s.k.end_transaction(who, id, b),
+        ("POST", [id, "rollback"]) => s.k.rollback_transaction(who, id),
+        _ => Err(
+            json!({ "error_id": "http.not_found", "status": 404, "description": "no such route" })
+                .to_string(),
+        ),
     }
 }
 

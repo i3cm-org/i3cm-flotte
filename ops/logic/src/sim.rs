@@ -37,6 +37,8 @@
 //! the kernel attaches, changes or takes off a failure type (`failure.kernel_only`). A write lock
 //! stops every writer who does not present it (`lock.held`), the module's carrier included.
 //!
+//! Explicit transactions, for module code and for clients, are in [`tx`].
+//!
 //! It knows only what the module uses, and decides rights the way the kernel's rules describe
 //! them: a right of a profile assigned at room R covers what lies in R or below, whatever `room`
 //! the profile names for the right (only an assignment at the root room gives a right there);
@@ -49,6 +51,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value, json};
 
 use crate::{Host, OpDef, dispatch, error, op_def};
+
+pub mod tx;
+
+use tx::{Held, Owner, Tx};
 
 /// The kernel's rule for one profile: which arts on which types (rights act at the room of the
 /// assignment and below).
@@ -371,6 +377,15 @@ pub const REQUIRED: &[(&str, &str)] = &[
     ("flotte:Screen", "session"),
 ];
 
+/// Errors of a scheduled run that pass by themselves: the kernel does not count them as failures.
+pub const PASSING: &[&str] = &[
+    "lock.held",
+    "lock.expired",
+    "version.changed",
+    "order.retry",
+    "tenant.busy",
+];
+
 /// Milliseconds an operation of module code may take (the kernel's limit for a run).
 pub const OP_LIMIT_MS: i64 = 10_000;
 
@@ -423,7 +438,7 @@ pub struct Generator {
     pub failures: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Link {
     pub reference: String,
     pub from: String,
@@ -550,6 +565,9 @@ pub struct World {
     /// tests: milliseconds each read (and each `account-info`) of module code takes
     pub read_delay: i64,
     pub info_delay: i64,
+    /// tests: this many of the next orders of module code meet a row another order is writing
+    /// (`order.retry`)
+    pub retry_next: u32,
     /// tests: someone else writes this object just before the next order of module code
     pub race: Option<String>,
     /// time spent by reads in the running operation, added to the clock at its end
@@ -566,6 +584,23 @@ pub struct World {
     pub paused: BTreeSet<String>,
     /// every reported attempt as it came in, with its object
     pub reported: Vec<Value>,
+    /// explicit transactions by id, ended ones too
+    pub txs: BTreeMap<String, Tx>,
+    /// while an operation is open: the state outside its order, which side requests work on and a
+    /// failed operation goes back to
+    pub base: Option<Box<World>>,
+    /// the transaction whose order runs, in the state made for it
+    inside: Option<String>,
+    /// a counter for the ends of transactions
+    pub txn: u64,
+    /// tests: objects another order is writing; a side request waits for them in vain
+    pub busy_rows: BTreeSet<String>,
+    /// tests: no slot for side requests of module code comes free
+    pub no_slot: bool,
+    /// tests: milliseconds each side request of module code takes
+    pub side_delay: i64,
+    /// tests: a hook refuses the end of every transaction that wrote the object, with this error id
+    pub refuse_end: BTreeMap<String, String>,
     /// objects written in the open order
     touched: BTreeSet<String>,
     /// filter membership of touched objects when the order first touched them
@@ -1150,7 +1185,13 @@ impl World {
                     json!({ "type": t }),
                 ));
             }
-            self.check_lock(if kind == "link" { "" } else { &id })?;
+            let from = self.resolve(&s("from"));
+            self.check_lock(account, if kind == "link" { &from } else { &id })?;
+            match kind.as_str() {
+                "delete" => self.check_delete_lock(&id)?,
+                "link" => self.check_link_target(&self.resolve(&s("to")))?,
+                _ => {}
+            }
             if account == self.carrier {
                 self.check_carrier(&kind, &id, &written)?;
             }
@@ -1522,25 +1563,9 @@ impl World {
         Ok(())
     }
 
-    /// `lock.held` while a write lock the running request does not present stands on an object.
-    fn check_lock(&self, id: &str) -> Result<(), String> {
-        match self.lock_on(id) {
-            Some((lock, l)) if self.presented.as_ref() != Some(lock) => Err(error(
-                "lock.held",
-                409,
-                "the object is locked by someone else",
-                "",
-                json!({ "id": id, "holder": l.holder, "expires": crate::time::iso(l.expires) }),
-            )),
-            _ => Ok(()),
-        }
-    }
-
-    /// The valid write lock on an object.
-    pub fn lock_on(&self, id: &str) -> Option<(&String, &Lock)> {
-        self.locks
-            .iter()
-            .find(|(_, l)| l.expires > self.clock && l.objects.iter().any(|o| o == id))
+    /// A lock in force on an object that keeps others from locking it for writing.
+    pub fn lock_on(&self, id: &str) -> Option<Held> {
+        self.holds(id).into_iter().find(|h| h.mode != "delete")
     }
 
     /// Whether a lock by filter for the processing type `t` finds the object now: no open failure,
@@ -1563,12 +1588,13 @@ impl World {
             .copied()
             .ok_or_else(|| err("failure.not_processing", 409))?;
         let key = (id.to_string(), t.to_string());
-        let count = self.attempts.get(&key).map_or(0, |a| a.count) + 1;
+        let earlier = self.attempts.get(&key).copied();
+        let count = earlier.map_or(0, |a| a.count) + 1;
         let is_final = report["final"].as_bool().unwrap_or(false);
         let failed = is_final || count >= retries;
         let wait = (60_i64 << (count - 1).min(6)).min(3600);
         self.attempts.insert(
-            key,
+            key.clone(),
             Attempts {
                 count,
                 retry_at: self.clock + wait * 1000,
@@ -1587,7 +1613,14 @@ impl World {
                 } }]),
             );
             self.locks = held;
-            r?;
+            if let Err(e) = r {
+                // nothing is counted without the failure type (a transaction holds the object)
+                match earlier {
+                    Some(a) => self.attempts.insert(key, a),
+                    None => self.attempts.remove(&key),
+                };
+                return Err(e);
+            }
             self.commit();
         }
         Ok(json!({
@@ -1605,13 +1638,22 @@ impl World {
             .map(|(id, _)| id.clone())
             .collect();
         for lock in over {
-            let l = self.locks.remove(&lock).unwrap();
-            let Some(t) = l.work else { continue };
-            for id in l.objects {
-                if self.is(&id, &t) && !self.is(&id, &failure_type(&t)) {
-                    self.count_attempt(&id, &t, &json!({ "message": LOCK_EXPIRED }))
-                        .unwrap_or_else(|e| panic!("counting an expired lock: {e}"));
+            let mut l = self.locks.remove(&lock).unwrap();
+            let Some(t) = l.work.clone() else { continue };
+            // an attempt that cannot be counted now, because a transaction holds the object, is
+            // counted at a later look
+            l.objects.retain(|id| {
+                if !self.is(id, &t) || self.is(id, &failure_type(&t)) {
+                    return false;
                 }
+                match self.count_attempt(id, &t, &json!({ "message": LOCK_EXPIRED })) {
+                    Ok(_) => false,
+                    Err(e) if crate::error_id(&e) == "lock.held" => true,
+                    Err(e) => panic!("counting an expired lock: {e}"),
+                }
+            });
+            if !l.objects.is_empty() {
+                self.locks.insert(lock, l);
             }
         }
     }
@@ -2169,6 +2211,24 @@ impl Host for View<'_> {
     fn generator(&self, req: &Value) -> Result<Value, String> {
         self.w.generator(req)
     }
+    fn begin_transaction(&self, _req: &Value) -> Result<Value, String> {
+        Err(err("module.read_only", 400))
+    }
+    fn order_in(&self, _tx: &str, _ops: &Value) -> Result<Value, String> {
+        Err(err("module.read_only", 400))
+    }
+    fn end_transaction(&self, _tx: &str, _req: &Value) -> Result<Value, String> {
+        Err(err("module.read_only", 400))
+    }
+    fn rollback_transaction(&self, _tx: &str) -> Result<Value, String> {
+        Err(err("module.read_only", 400))
+    }
+    fn transaction_lock(&self, _tx: &str, _req: &Value) -> Result<Value, String> {
+        Err(err("module.read_only", 400))
+    }
+    fn transactions(&self, req: &Value) -> Result<Value, String> {
+        self.w.tx_list(&Owner::module(&self.me), req)
+    }
 }
 
 /// `query` of a handle, on the world as `me` reads it: objects of type `t` or carrying it as a part
@@ -2256,6 +2316,12 @@ impl Handle<'_> {
             Ok(())
         }
     }
+
+    /// The id of a transaction this handle may use for writing.
+    fn tx(&self, id: &str) -> Result<(), String> {
+        self.writable()?;
+        tx::parse_id(id)
+    }
 }
 
 impl Host for Handle<'_> {
@@ -2278,6 +2344,10 @@ impl Host for Handle<'_> {
             && let Some(o) = w.objs.get_mut(&id)
         {
             o.version += 1;
+        }
+        if w.retry_next > 0 {
+            w.retry_next -= 1;
+            return Err(err("order.retry", 409));
         }
         w.apply(&self.me, ops)
     }
@@ -2313,6 +2383,79 @@ impl Host for Handle<'_> {
     fn generator(&self, req: &Value) -> Result<Value, String> {
         self.read(|v| v.generator(req))
     }
+    fn begin_transaction(&self, req: &Value) -> Result<Value, String> {
+        self.writable()?;
+        self.w.borrow_mut().tx_begin(&Owner::module(&self.me), req)
+    }
+    fn order_in(&self, tx: &str, ops: &Value) -> Result<Value, String> {
+        self.writable()?;
+        self.w.borrow_mut().race_outside();
+        self.w.borrow_mut().tx_order(
+            &Owner::module(&self.me),
+            &crate::order_in(tx, ops),
+            &|_, _| Ok(()),
+        )
+    }
+    fn end_transaction(&self, tx: &str, req: &Value) -> Result<Value, String> {
+        self.tx(tx)?;
+        self.w
+            .borrow_mut()
+            .tx_end(&Owner::module(&self.me), tx, req)
+    }
+    fn rollback_transaction(&self, tx: &str) -> Result<Value, String> {
+        self.tx(tx)?;
+        self.w
+            .borrow_mut()
+            .tx_rollback(&Owner::module(&self.me), tx)
+    }
+    fn transaction_lock(&self, tx: &str, req: &Value) -> Result<Value, String> {
+        self.tx(tx)?;
+        self.w
+            .borrow_mut()
+            .tx_lock(&Owner::module(&self.me), tx, req)
+    }
+    fn transactions(&self, req: &Value) -> Result<Value, String> {
+        self.read(|v| v.transactions(req))
+    }
+}
+
+/// The kernel's rights for each operation of an order of `caller`.
+fn allowed(w: &World, caller: &str, list: &[Value]) -> Result<(), String> {
+    for op in list {
+        let s = |k: &str| op.get(k).and_then(Value::as_str).unwrap_or_default();
+        let rooms = |id: &str| w.objs.get(id).map(|o| o.rooms.clone()).unwrap_or_default();
+        let allowed = match s("op") {
+            // write on the declaring type at the datum end; read at the lookup end, or
+            // the caller's own account
+            "link" => {
+                w.may(
+                    caller,
+                    s("from"),
+                    &format!("write@{}", ref_type(s("reference"))),
+                ) && (s("to") == caller || w.reads(caller, s("to")))
+            }
+            "create" => op["types"].as_object().is_some_and(|t| {
+                t.keys()
+                    .all(|t| w.right(caller, "create", t, &[s("room").to_string()]))
+            }),
+            "attach" => {
+                w.reads(caller, s("id")) && w.right(caller, "create", s("type"), &rooms(s("id")))
+            }
+            "detach" => w.may(caller, s("id"), &format!("delete@{}", s("type"))),
+            "update" => op["types"].as_object().is_some_and(|t| {
+                t.keys()
+                    .all(|t| w.may(caller, s("id"), &format!("write@{t}")))
+            }),
+            "unlink" => w
+                .end_reference(s("id"), s("end"))
+                .is_some_and(|r| w.may(caller, s("id"), &format!("write@{}", ref_type(r)))),
+            _ => w.may(caller, s("id"), "write"),
+        };
+        if !allowed {
+            return Err(err("rights.denied", 404));
+        }
+    }
+    Ok(())
 }
 
 /// The kernel around the world: operations with their flags, the pane routes, the schedule,
@@ -2459,10 +2602,34 @@ impl Kernel {
         params: &Value,
         request: Option<(String, bool)>,
     ) -> Result<Value, String> {
-        let saved = self.w.borrow().clone();
+        self.run_code(caller, def, request, |c, s| {
+            let sys = def.impersonates.then_some(s as &dyn Host);
+            dispatch(def.name, c, sys, params)
+        })
+    }
+
+    /// Runs code of the module as one operation of `caller` in an order of its own; it gets the
+    /// caller's handle and the carrier's.
+    pub fn module_code(
+        &self,
+        caller: &str,
+        code: impl FnOnce(&Handle, &Handle) -> Result<Value, String>,
+    ) -> Result<Value, String> {
+        self.run_code(caller, op_def("tick").unwrap(), None, code)
+    }
+
+    fn run_code(
+        &self,
+        caller: &str,
+        def: &OpDef,
+        request: Option<(String, bool)>,
+        code: impl FnOnce(&Handle, &Handle) -> Result<Value, String>,
+    ) -> Result<Value, String> {
         let carrier = self.w.borrow().carrier.clone();
         {
             let mut w = self.w.borrow_mut();
+            // side requests write there too: what they did outlives a failure of the operation
+            w.base = Some(Box::new(w.clone()));
             w.request = request;
             w.secret_op = def.secret_result;
         }
@@ -2476,14 +2643,9 @@ impl Kernel {
             me: carrier,
             read_only: def.data_source,
         };
-        let r = dispatch(
-            def.name,
-            &c,
-            if def.impersonates { Some(&s) } else { None },
-            params,
-        )
-        .map_err(|e| module_status(&e))
-        .and_then(|v| self.w.borrow().end_state().map(|_| v));
+        let r = code(&c, &s)
+            .map_err(|e| module_status(&e))
+            .and_then(|v| self.w.borrow().end_state().map(|_| v));
         // the time the operation's reads took; past the kernel's limit the whole run is lost
         let spent = self.w.borrow().lag.replace(0);
         let r = if spent > OP_LIMIT_MS {
@@ -2492,15 +2654,19 @@ impl Kernel {
             r
         };
         match &r {
-            Ok(_) => self.w.borrow_mut().commit(),
+            Ok(_) => {
+                let mut w = self.w.borrow_mut();
+                w.base = None;
+                w.commit();
+            }
             Err(_) => {
                 // a lost run keeps the schedules' counts and the time that passed
-                let mut back = saved;
-                let w = self.w.borrow();
+                let mut w = self.w.borrow_mut();
+                let mut back = *w.base.take().expect("the state before the operation");
                 back.generators = w.generators.clone();
                 back.race = w.race.clone();
-                drop(w);
-                *self.w.borrow_mut() = back;
+                back.retry_next = w.retry_next;
+                *w = back;
             }
         }
         let mut w = self.w.borrow_mut();
@@ -2574,8 +2740,8 @@ impl Kernel {
     }
 
     /// One run of a schedule of the module, as its carrier, counted as the kernel counts: a failed
-    /// run adds one (a conflict of versions does not count, the kernel runs it again), three in a
-    /// row and the schedule rests; one that works sets the count back. A resting schedule does
+    /// run adds one (a passing conflict, [`PASSING`], does not count, and after `order.retry` the
+    /// kernel runs it once more at once), three in a row and the schedule rests; one that works sets the count back. A resting schedule does
     /// not run (`generator.resting`).
     pub fn run_schedule(&self, op: &str) -> Result<Value, String> {
         let (carrier, state) = {
@@ -2588,16 +2754,18 @@ impl Kernel {
         if state == "resting" {
             return Err(err("generator.resting", 409));
         }
-        let r = self.run(
-            &carrier,
-            op_def(op).unwrap(),
-            &json!({ "scheduled": crate::time::iso(self.now()) }),
-        );
+        let params = json!({ "scheduled": crate::time::iso(self.now()) });
+        let mut r = self.run(&carrier, op_def(op).unwrap(), &params);
+        if r.as_ref()
+            .is_err_and(|e| crate::error_id(e) == "order.retry")
+        {
+            r = self.run(&carrier, op_def(op).unwrap(), &params);
+        }
         let mut w = self.w.borrow_mut();
         let g = w.generators.get_mut(op).unwrap();
         match &r {
             Ok(_) => g.failures = 0,
-            Err(e) if crate::error_id(e) == "version.changed" => {}
+            Err(e) if PASSING.contains(&crate::error_id(e).as_str()) => {}
             Err(_) => {
                 g.failures += 1;
                 if g.failures >= 3 {
@@ -2665,7 +2833,15 @@ impl Kernel {
 
     /// `POST /v1/orders` of an account: the kernel's rights for each operation, then the
     /// module's `before` hook for the module's types.
+    /// With `"transaction"` it is a request of that transaction of the caller.
     pub fn order(&self, caller: &str, ops: &Value) -> Result<Value, String> {
+        if ops.get("transaction").is_some() {
+            return self.w.borrow_mut().tx_order(
+                &Owner::client(caller),
+                ops,
+                &|w: &World, list: &[Value]| allowed(w, caller, list),
+            );
+        }
         let saved = self.w.borrow().clone();
         let list = ops
             .get("ops")
@@ -2673,44 +2849,7 @@ impl Kernel {
             .cloned()
             .or_else(|| ops.as_array().cloned())
             .ok_or_else(|| err("order.bad", 400))?;
-        {
-            let w = self.w.borrow();
-            for op in &list {
-                let s = |k: &str| op.get(k).and_then(Value::as_str).unwrap_or_default();
-                let rooms = |id: &str| w.objs.get(id).map(|o| o.rooms.clone()).unwrap_or_default();
-                let allowed = match s("op") {
-                    // write on the declaring type at the datum end; read at the lookup end, or
-                    // the caller's own account
-                    "link" => {
-                        w.may(
-                            caller,
-                            s("from"),
-                            &format!("write@{}", ref_type(s("reference"))),
-                        ) && (s("to") == caller || w.reads(caller, s("to")))
-                    }
-                    "create" => op["types"].as_object().is_some_and(|t| {
-                        t.keys()
-                            .all(|t| w.right(caller, "create", t, &[s("room").to_string()]))
-                    }),
-                    "attach" => {
-                        w.reads(caller, s("id"))
-                            && w.right(caller, "create", s("type"), &rooms(s("id")))
-                    }
-                    "detach" => w.may(caller, s("id"), &format!("delete@{}", s("type"))),
-                    "update" => op["types"].as_object().is_some_and(|t| {
-                        t.keys()
-                            .all(|t| w.may(caller, s("id"), &format!("write@{t}")))
-                    }),
-                    "unlink" => w
-                        .end_reference(s("id"), s("end"))
-                        .is_some_and(|r| w.may(caller, s("id"), &format!("write@{}", ref_type(r)))),
-                    _ => w.may(caller, s("id"), "write"),
-                };
-                if !allowed {
-                    return Err(err("rights.denied", 404));
-                }
-            }
-        }
+        allowed(&self.w.borrow(), caller, &list)?;
         let r = self.w.borrow_mut().apply(caller, &json!(list));
         let r = r.and_then(|v| self.w.borrow().end_state().map(|_| v));
         match &r {
@@ -2880,6 +3019,10 @@ impl Kernel {
     /// `POST /v1/locks/{id}/refresh`: the lock expires `ttl_s` seconds from now.
     pub fn refresh_lock(&self, caller: &str, lock: &str, ttl_s: i64) -> Result<Value, String> {
         let mut w = self.w.borrow_mut();
+        // the lock of a transaction lasts until its deadline, which nothing moves
+        if lock.starts_with("tx_") {
+            return Err(err("tx.unsupported", 400));
+        }
         let clock = w.clock;
         let l = w
             .locks
@@ -2945,7 +3088,9 @@ impl Kernel {
         if !w.reads(caller, id) || !w.right(caller, "write", &t, &rooms) {
             return Err(err("rights.denied", 404));
         }
-        if w.lock_on(id).is_some_and(|(_, l)| l.holder != caller) {
+        if w.lock_on(id)
+            .is_some_and(|h| h.mode == "write" && h.holder != caller)
+        {
             return Err(err("lock.held", 409));
         }
         if !w.is(id, &t) {
