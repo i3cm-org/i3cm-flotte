@@ -24,6 +24,7 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value, json};
 
 use crate::job::{self, Part};
+use crate::ops::deactivated;
 use crate::rules::{JobState, LATE_REPORT_MS, closed};
 use crate::{
     AGENT, FLEET, Host, ORIGIN, SESSION, TASK, TASK_ROLE, attr, attr_str, attr_time, first_ref,
@@ -529,23 +530,29 @@ fn write(
 
 /// Whom an agent's task names: while an occasion of its session holds, whoever started the
 /// session (kept as a text, so the account may be gone: only a person the carrier reads now is
-/// linked), else the sponsor of the bound account (as the
-/// carrier reads it), else whoever bound it. And the accounts the module itself puts there.
+/// linked), else the sponsor of the bound account (as the carrier reads it), else whoever bound
+/// it; never an account that is switched off. And the accounts the module itself puts there,
+/// switched off or not, so that such a one gives way.
 fn agent_assignee(
     h: &dyn Host,
     agent: &Value,
     session: Option<&Value>,
     from_session: bool,
 ) -> (Option<String>, Vec<String>) {
-    let readable = |id: &str| h.get(id).is_ok();
+    // an account the carrier reads, with what it reads
+    let read = |id: String| h.get(&id).ok().map(|o| (id, o));
+    let active = |x: &Option<(String, Value)>| {
+        x.as_ref()
+            .filter(|(_, o)| !deactivated(o))
+            .map(|(id, _)| id.clone())
+    };
     let started = session
         .map(|s| attr_str(s, SESSION, "starter"))
         .filter(|x| !x.is_empty())
-        .and_then(|a| h.get(&a).ok().map(|o| (a, o)));
+        .and_then(read);
     let starter = started
-        .as_ref()
-        .filter(|(_, o)| has_type(o, "base:PersonAccount"))
-        .map(|(a, _)| a.clone());
+        .clone()
+        .filter(|(_, o)| has_type(o, "base:PersonAccount"));
     let account = first_ref(agent, "account").or_else(|| {
         session
             .map(|s| attr_str(s, SESSION, "accountId"))
@@ -554,20 +561,21 @@ fn agent_assignee(
     let sponsor = account
         .and_then(|a| h.get(&a).ok())
         .and_then(|a| first_ref(&a, "sponsor"))
-        .filter(|a| readable(a));
+        .and_then(read);
     let linker = Some(attr_str(agent, AGENT, "linkedBy"))
         .filter(|x| !x.is_empty())
-        .filter(|a| readable(a));
-    let godparent = sponsor.clone().or(linker.clone());
+        .and_then(read);
+    let godparent = active(&sponsor).or_else(|| active(&linker));
     let want = if from_session {
-        starter.clone().or(godparent)
+        active(&starter).or(godparent)
     } else {
         godparent
     };
     // an earlier version also named a starter that is no person
-    let ours = [started.map(|(a, _)| a), sponsor, linker]
+    let ours = [started, sponsor, linker]
         .into_iter()
         .flatten()
+        .map(|(a, _)| a)
         .collect();
     (want, ours)
 }

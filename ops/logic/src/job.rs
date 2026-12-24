@@ -203,18 +203,25 @@ pub fn update(session_id: &str, part: Part, attrs: Value) -> Value {
     json!({ "op": "update", "id": session_id, "types": { part.ty(): a } })
 }
 
-/// The order operation that takes a part off the session.
+/// Order operations that take a part off the session. The end of versions before 0.6.0 is unlinked
+/// first, seen or not, as long as the type declares it: the kernel refuses to take off a part
+/// that still has a link (`reference.type_lost`), and the whole run of the schedule with it.
+/// After a finished upgrade the end is always empty.
 pub fn detach(session_id: &str, part: Part) -> Vec<Value> {
-    vec![json!({ "op": "detach", "id": session_id, "type": part.ty() })]
+    vec![
+        json!({ "op": "unlink", "id": session_id, "end": part.requested_by() }),
+        json!({ "op": "detach", "id": session_id, "type": part.ty() }),
+    ]
 }
 
 /// Order operations that move the ids of accounts out of the references of versions before 0.6.0
 /// (`Session.startedBy`, `Job.jobRequestedBy`, `ScreenJob.screenRequestedBy`) into the text
-/// attributes, and end those references; and how many ids they move. Every end of a type the
-/// session carries is unlinked, also one that shows nothing: it may name an account the handle
-/// does not read (its id is then lost), and unlinking an empty end does nothing. An end that
-/// shows an account wins over the text: only a version before 0.6.0 links it.
-pub fn references_to_text(session_id: &str, session: &Value) -> (Vec<Value>, i64) {
+/// attributes, and end those references; and how many ids they move. An end that shows an account
+/// wins over the text: only a version before 0.6.0 links it. With `unseen` (the session comes
+/// from such a version) every end of a type the session carries is unlinked, also one that shows
+/// nothing: it may name an account the handle does not read. Its id is then lost, except the
+/// starter's while the session keeps its holders: the starter is their `owner`.
+pub fn references_to_text(session_id: &str, session: &Value, unseen: bool) -> (Vec<Value>, i64) {
     let ends = [
         (SESSION, "startedBy".to_string(), "starter".to_string()),
         (JOB, Part::Run.requested_by(), Part::Run.requester()),
@@ -230,7 +237,18 @@ pub fn references_to_text(session_id: &str, session: &Value) -> (Vec<Value>, i64
         if !has_type(session, t) {
             continue;
         }
-        if let Some(account) = first_ref(session, &end) {
+        let shown = first_ref(session, &end);
+        if shown.is_none() && !unseen {
+            continue;
+        }
+        let owner = || {
+            (t == SESSION && attr(session, t, &attribute).is_none())
+                .then(|| crate::ops::holders(session))?
+                .into_iter()
+                .find(|h| h.mode == "owner" && !h.account.is_empty())
+                .map(|h| h.account)
+        };
+        if let Some(account) = shown.or_else(owner) {
             types.insert(t.into(), json!({ attribute: account }));
         }
         unlinks.push(json!({ "op": "unlink", "id": session_id, "end": end }));

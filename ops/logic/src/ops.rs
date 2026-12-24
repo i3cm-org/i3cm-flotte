@@ -151,7 +151,7 @@ fn account_kind(obj: &Value) -> AccountKind {
     }
 }
 
-fn deactivated(obj: &Value) -> bool {
+pub(crate) fn deactivated(obj: &Value) -> bool {
     any_attr(obj, "deactivated")
         .and_then(Value::as_bool)
         .unwrap_or(false)
@@ -661,14 +661,14 @@ pub fn retire_fleet(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     Ok(json!({ "fleet": fleet_id, "state": "retired" }))
 }
 
-/// 409 `flotte.drone_outdated`: the drone is older than the module's jobs.
+/// 409 `flotte.drone_outdated`: the drone is older than the protocol of the module's jobs.
 fn drone_outdated(version: Option<&str>) -> String {
     error(
         "flotte.drone_outdated",
         409,
-        "the drone is older than the module and cannot carry its jobs",
+        "the drone is too old for the module and cannot carry its jobs",
         "Update the fleet's drone to the module's version.",
-        json!({ "droneVersion": version, "needs": crate::VERSION }),
+        json!({ "droneVersion": version, "needs": rules::OLDEST_DRONE }),
     )
 }
 
@@ -729,7 +729,7 @@ pub fn register_drone(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Va
         ));
     }
     // an older drone would read jobs it cannot claim
-    if !rules::drone_current(version, crate::VERSION) {
+    if !rules::drone_current(version) {
         return Err(drone_outdated(Some(version)));
     }
     let t = now(sys)?;
@@ -2796,14 +2796,16 @@ const MIGRATE_ORDERS: usize = 10;
 /// The upgrade hook, as the module's carrier, in sections: deletes the jobs of versions before
 /// 0.5.0 (objects of their own, which the job part's host requirement no longer allows), settles
 /// what they left as the schedule would have (a start under way stops, a delivery under way
-/// fails, an agent being removed gets its wipe again), and stops every running fleet until its
-/// drone, which must be as new as the module, registers again. Each of these steps finds its work
+/// fails, an agent being removed gets its wipe again), and stops every running fleet whose drone
+/// is older than the protocol ([`rules::OLDEST_DRONE`]) until a newer one registers. Each of these steps finds its work
 /// afresh. The last step walks every session once and turns the references of versions before
 /// 0.6.0 that only noted who did something into texts ([`job::references_to_text`]): a reference
 /// to an account may stop the deletion of that account. An end can name an account the carrier
 /// does not read, so nothing tells which sessions are done; the walk hands on how far it came
 /// (`state.after`, the id of the last session). A section may run twice, and a second run changes
-/// no data.
+/// no data. Unlinking gives a session a new version even where the end is empty, so ends that show
+/// nothing are unlinked only when the upgrade comes from a version before 0.6.0 (`from`, which the
+/// kernel gives in every section; missing or unreadable counts as before).
 pub fn migrate(h: &dyn Host, p: &Value) -> Result<Value, String> {
     let t = now(h)?;
     let state = p.get("state");
@@ -2816,6 +2818,8 @@ pub fn migrate(h: &dyn Host, p: &Value) -> Result<Value, String> {
         .and_then(|s| s.get("moved"))
         .and_then(Value::as_i64)
         .unwrap_or(0);
+    let from = p.get("from").and_then(Value::as_str).unwrap_or_default();
+    let had_references = !rules::at_least(from, "0.6.0");
     let mut work: Vec<Vec<Value>> = Vec::new();
     // 1. old jobs: objects of the job type that are not sessions
     let mut deleted = 0;
@@ -2868,11 +2872,11 @@ pub fn migrate(h: &dyn Host, p: &Value) -> Result<Value, String> {
             work.push(w);
         }
     }
-    // 3. running fleets whose drone is older than this version wait for their new drone
+    // 3. running fleets whose drone does not speak this version's protocol wait for a new drone
     let mut fleets = 0;
     for f in query_all(h, FLEET, json!({ "limit": 500 }))? {
         if attr_str(&f, FLEET, "state") == "running"
-            && !rules::drone_current(&attr_str(&f, FLEET, "droneVersion"), crate::VERSION)
+            && !rules::drone_current(&attr_str(&f, FLEET, "droneVersion"))
         {
             fleets += 1;
             work.push(vec![update(
@@ -2891,12 +2895,15 @@ pub fn migrate(h: &dyn Host, p: &Value) -> Result<Value, String> {
     // order of their ids
     let start = after.clone();
     for (id, s) in sessions.iter().filter(|(id, _)| **id > start) {
+        let (ops, n) = job::references_to_text(id, s, had_references);
+        if ops.is_empty() {
+            continue;
+        }
         if left == 0 {
             more = true;
             break;
         }
         left -= 1;
-        let (ops, n) = job::references_to_text(id, s);
         h.order(&json!(ops))?;
         moved += n;
         after = id.clone();

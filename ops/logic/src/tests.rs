@@ -5482,7 +5482,7 @@ fn a_refusing_tasks_module_stops_writes_of_the_object_with_the_task() {
 }
 
 /// Writing a job keeps who asked for it as a text and touches no end, whether the part is there
-/// or not; taking the part off is one operation.
+/// or not.
 #[test]
 fn the_requester_of_a_job_is_a_text() {
     let session = json!({ "id": "s", "types": ["flotte:Session", "flotte:Job", "flotte:ScreenJob"],
@@ -5501,9 +5501,13 @@ fn the_requester_of_a_job_is_a_text() {
         let (ops, seq) = job::write("s", &bare, part, "stop", "p", 0, Default::default());
         assert_eq!((ops.len(), seq), (1, 1), "{ops:?}");
         assert_eq!(ops[0]["values"][name], json!("p"));
+        // taking the part off ends the end of 0.5.0 unseen: a link left there would stop it
         assert_eq!(
             job::detach("s", part),
-            [json!({ "op": "detach", "id": "s", "type": part.ty() })]
+            [
+                json!({ "op": "unlink", "id": "s", "end": part.requested_by() }),
+                json!({ "op": "detach", "id": "s", "type": part.ty() })
+            ]
         );
     }
 }
@@ -6512,7 +6516,39 @@ fn an_older_drone_is_refused() {
         )
         .unwrap_err();
     assert_eq!(error_id(&e), "flotte.drone_outdated");
+    assert_eq!(params(&e)["needs"], json!(crate::rules::OLDEST_DRONE));
     assert_eq!(t.version(&t.fleet), v);
+}
+
+/// A drone that speaks the protocol registers though it is older than the module, and the upgrade
+/// leaves its fleet and what runs there alone; a drone of 0.4 is refused, and its fleet stops.
+#[test]
+fn the_protocol_not_the_version_decides_about_a_drone() {
+    assert_ne!(crate::VERSION, "0.5.0");
+    let t = T::new();
+    let register = |version: &str| {
+        t.k.call(
+            &t.drone,
+            "registerDrone",
+            json!({ "fleet": t.fleet, "profiles": ["shell", "demo-agent"], "droneVersion": version }),
+            Via::Request,
+        )
+    };
+    ok(register("0.5.0"));
+    t.start(&t.op, REF1);
+    let r = ok(t.k.upgrade_from("0.5.0"));
+    assert_eq!(r["fleetsStopped"], json!(0), "{r}");
+    assert_eq!(t.k.w.borrow().attr(&t.fleet, "state"), json!("running"));
+    assert_eq!(t.state(), "running", "the session goes on");
+    let k = jid(&ok(t.keys(&t.op, "x")));
+    ok(t.claim(&k));
+    ok(t.report(&k, json!({ "outcome": "done" })));
+
+    assert_eq!(eid(register("0.4.3")), "flotte.drone_outdated");
+    t.set(&t.fleet, json!({ "droneVersion": "0.4.3" }));
+    let r = ok(t.k.upgrade_from("0.4.3"));
+    assert_eq!(r["fleetsStopped"], json!(1), "{r}");
+    assert_eq!(t.k.w.borrow().attr(&t.fleet, "state"), json!("stopped"));
 }
 
 #[test]
@@ -7312,4 +7348,122 @@ fn a_section_of_the_upgrade_runs_twice() {
     let op = json!(t.op);
     assert_eq!(t.who(&t.session), [op.clone(), op.clone(), op]);
     assert_eq!(t.who_links(), 0);
+}
+
+/// An upgrade from 0.6.0 or later writes no session: every write gives a session a new version. An
+/// end that shows an account is moved all the same (an upgrade that a newer version overtook).
+#[test]
+fn a_later_upgrade_leaves_the_sessions_alone() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let (v, from) = (t.version(&t.session), t.order_count());
+    for version in ["0.6.0", "0.6.0-rc.1", "0.7.1"] {
+        let r = ok(t.k.upgrade_from(version));
+        assert_eq!(r["accountIdsMoved"], json!(0), "{r}");
+    }
+    assert!(t.orders_since(from).is_empty());
+    assert_eq!(t.version(&t.session), v);
+    // from before 0.6.0, or without a version: every session
+    for version in ["0.5.0", ""] {
+        let v = t.version(&t.session);
+        ok(t.k.upgrade_from(version));
+        assert!(t.version(&t.session) > v, "{version}");
+    }
+    t.as_in_050(&t.session, [Some(&t.op), Some(&t.op), Some(&t.op)]);
+    ok(t.k.upgrade_from("0.6.0"));
+    assert_eq!(t.who_links(), 0);
+    assert_eq!(t.who(&t.session)[0], json!(t.op));
+}
+
+/// A part whose end of 0.5.0 still names an account nobody reads can be taken off.
+#[test]
+fn a_part_with_an_unseen_old_end_is_taken_off() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let hidden = t.k.person("hidden");
+    {
+        let mut w = t.k.w.borrow_mut();
+        w.unseen.insert(hidden.clone());
+        w.link("flotte:Job.jobRequestedBy", &t.session, &hidden);
+    }
+    t.k.advance(crate::time::DAY_MS + 60_000);
+    ok(t.k.schedule());
+    assert!(!t.k.w.borrow().objs[&t.session].carries("flotte:Job"));
+    assert_eq!(t.who_links(), 0);
+}
+
+/// When the old end shows nothing, the starter comes from the holders of the run (its owner).
+#[test]
+fn the_upgrade_takes_the_starter_from_the_holders() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let guest = t.k.person("guest");
+    ok(t.k.call(
+        &t.op,
+        "sharePane",
+        json!({ "agent": t.agent, "to": guest, "mode": "write" }),
+        Via::Request,
+    ));
+    t.k.w.borrow_mut().unseen.insert(t.op.clone());
+    t.as_in_050(&t.session, [Some(&t.op), None, None]);
+    let r = ok(t.k.upgrade());
+    assert_eq!(r["accountIdsMoved"], json!(1), "{r}");
+    assert_eq!(t.who_links(), 0);
+    assert_eq!(t.who(&t.session)[0], json!(t.op));
+    // an end that shows an account wins, and a text that stands is kept
+    let other = t.k.person("other");
+    t.as_in_050(&t.session, [Some(&other), None, None]);
+    ok(t.k.upgrade());
+    assert_eq!(t.who(&t.session)[0], json!(other));
+    ok(t.k.upgrade());
+    assert_eq!(t.who(&t.session)[0], json!(other));
+    // without holders of a run nothing is known
+    t.set(
+        &t.session,
+        json!({ "holders": [format!("write:{guest}:x")] }),
+    );
+    t.as_in_050(&t.session, [None, None, None]);
+    ok(t.k.upgrade());
+    assert_eq!(t.who(&t.session)[0], Value::Null);
+}
+
+/// An account that is switched off is no assignee, whichever way the module came to it: as the
+/// starter, as the sponsor or as whoever linked the account; one named before gives way.
+#[test]
+fn a_switched_off_account_is_no_assignee() {
+    let f = F::new();
+    let t = &f.t;
+    ok(f.link(&t.admin, json!({})));
+    t.k.set_sponsor(&f.acc, &f.admin2);
+    ok(t.k.call(
+        &t.op,
+        "startSession",
+        json!({ "agent": f.agent }),
+        Via::Request,
+    ));
+    t.set(
+        &f.session,
+        json!({ "state": "trust_prompt", "stateSince": crate::time::iso(t.k.now() - 61_000) }),
+    );
+    t.sync();
+    assert_eq!(t.assignees(&f.agent), vec![t.op.clone()], "the starter");
+    t.set(&t.op, json!({ "deactivated": true }));
+    t.sync();
+    assert_eq!(t.assignees(&f.agent), vec![f.admin2.clone()], "the sponsor");
+    t.set(&f.admin2, json!({ "deactivated": true }));
+    t.sync();
+    assert_eq!(
+        t.assignees(&f.agent),
+        vec![t.admin.clone()],
+        "who linked it"
+    );
+    // all three switched off: a new task names nobody
+    t.set(&t.admin, json!({ "deactivated": true }));
+    t.set(&f.session, json!({ "state": "stopped" }));
+    t.sync();
+    assert!(t.task(&f.agent).is_none());
+    t.set(&f.session, json!({ "state": "trust_prompt" }));
+    t.sync();
+    assert!(t.task(&f.agent).is_some());
+    assert!(t.assignees(&f.agent).is_empty());
 }

@@ -473,9 +473,9 @@ pub struct World {
     pub refuse_grant: Option<String>,
     /// tests: the carrier does not see the reference `sponsor` of an agent account
     pub hide_sponsor: bool,
-    /// tests: references protect their target, as a kernel from 0.13 on does: deleting an account
-    /// some object still points to is refused (`object.referenced`). Off, the references to a
-    /// deleted account end with it, as in kernel 0.12
+    /// tests: references protect their target, as announced for kernel 0.13: deleting an account
+    /// some object still points to is refused (`object.referenced`). An assumption: no such kernel
+    /// has been measured. Off, the references to a deleted account end with it, as in kernel 0.12
     pub protect: bool,
     /// tests: objects the module's carrier does not read
     pub unseen: BTreeSet<String>,
@@ -1594,7 +1594,8 @@ impl World {
     }
 
     /// With [`World::protect`]: `object.referenced` while a reference points to an account. The
-    /// assignments it holds do not count, they are deleted with it.
+    /// assignments it holds do not count, they are deleted with it. The error's status and `params`
+    /// and which references count are assumed, not taken from a kernel; the module reads none of it.
     pub fn check_referenced(&self, id: &str) -> Result<(), String> {
         let by: Vec<Value> = self
             .links
@@ -2274,13 +2275,18 @@ impl Kernel {
     /// carrier, again with the state it handed back while it answers `more`; the answer of the
     /// last section.
     pub fn upgrade(&self) -> Result<Value, String> {
+        self.upgrade_from("0.5.0")
+    }
+
+    /// The same from a given version, which the kernel names in every section (`from`).
+    pub fn upgrade_from(&self, from: &str) -> Result<Value, String> {
         let carrier = self.w.borrow().carrier.clone();
         let mut state = Value::Null;
         for _ in 0..100 {
             let r = self.run(
                 &carrier,
                 op_def("migrate").unwrap(),
-                &json!({ "state": state }),
+                &json!({ "on": "upgrade", "module": "flotte", "from": from, "to": crate::VERSION, "state": state }),
             )?;
             if r.get("more") != Some(&json!(true)) {
                 return Ok(r);

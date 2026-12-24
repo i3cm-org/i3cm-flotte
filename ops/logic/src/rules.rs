@@ -387,15 +387,25 @@ pub fn tick(kind: &str, state: JobState, t: JobTimes, now: i64) -> Tick {
     }
 }
 
-/// Whether a drone of `version` speaks the jobs of this module version: its MAJOR.MINOR.PATCH
-/// (anything after it ignored) is at least `module`'s. A missing or unreadable version is older.
-pub fn drone_current(version: &str, module: &str) -> bool {
+/// The oldest drone that speaks the protocol of this module version. Raise it only when the
+/// protocol between module and drone changes, never for a new version alone: raising it stops
+/// every running fleet at the upgrade until its new drone registers.
+pub const OLDEST_DRONE: &str = "0.5.0";
+
+/// Whether a drone of `version` speaks the jobs of this module version ([`OLDEST_DRONE`]).
+pub fn drone_current(version: &str) -> bool {
+    at_least(version, OLDEST_DRONE)
+}
+
+/// Whether the MAJOR.MINOR.PATCH of `version` (anything after it ignored) is at least `least`. A
+/// missing or unreadable version is older.
+pub fn at_least(version: &str, least: &str) -> bool {
     fn parse(v: &str) -> Option<(u64, u64, u64)> {
         let core = v.split(['-', '+']).next()?;
         let mut it = core.split('.').map(|x| x.parse::<u64>().ok());
         Some((it.next()??, it.next()??, it.next()??))
     }
-    match (parse(version), parse(module)) {
+    match (parse(version), parse(least)) {
         (Some(d), Some(m)) => d >= m,
         _ => false,
     }
@@ -821,12 +831,17 @@ mod tests {
 
     #[test]
     fn drone_versions() {
-        assert!(drone_current("0.5.0", "0.5.0"));
-        assert!(drone_current("0.5.1", "0.5.0"));
-        assert!(drone_current("1.0.0-rc.1", "0.5.0"));
-        assert!(!drone_current("0.4.3", "0.5.0"));
-        assert!(!drone_current("", "0.5.0"));
-        assert!(!drone_current("dev", "0.5.0"));
+        assert!(
+            at_least(crate::VERSION, OLDEST_DRONE),
+            "the module's own drone"
+        );
+        assert!(drone_current("0.5.0"));
+        assert!(drone_current("0.5.1"));
+        assert!(drone_current("0.6.0"));
+        assert!(drone_current("1.0.0-rc.1"));
+        assert!(!drone_current("0.4.3"));
+        assert!(!drone_current(""));
+        assert!(!drone_current("dev"));
     }
 
     #[test]

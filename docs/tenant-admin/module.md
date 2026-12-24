@@ -153,8 +153,8 @@ is attached:
 
 | Task at | Assignee |
 |---|---|
-| an agent, while a reason of its session holds (prompt, sign-in, ended program, failed start, pane not registered) | whoever started the session, if that is a person whose account still exists and the module can read it; otherwise as in the next line |
-| an agent, otherwise | the sponsor of the agent's account; if the module cannot read the sponsor, whoever linked the account; if that account is gone too, nobody (the role alone) |
+| an agent, while a reason of its session holds (prompt, sign-in, ended program, failed start, pane not registered) | whoever started the session, if that is a person whose account still exists, is not switched off and can be read by the module; otherwise as in the next line |
+| an agent, otherwise | the sponsor of the agent's account; if the module cannot read the sponsor or the sponsor is switched off, whoever linked the account; if that account is gone or switched off too, nobody (the role alone) |
 | a fleet | whoever bound the drone (`bindDrone`); none for a fleet bound before 0.5.0, until the drone is bound again |
 
 A task has one assignee for all its reasons: while a trust prompt is open, "account off" goes to

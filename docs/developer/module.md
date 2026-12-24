@@ -199,7 +199,8 @@ session's id is called `job` and the number `seq`.
   ([../tenant-admin/module.md](../tenant-admin/module.md#what-is-kept-of-an-input)).
 - **An ended part stays attached** with its outcome: the caller reads the result there, and a
   failed start or wipe is the reason of a task. The schedule takes it off a day after it ended
-  (the end `…RequestedBy` unlinked first, seen or not, then `detach`), unless a new job overwrote
+  (the old end `…RequestedBy` unlinked first, seen or not, then `detach`: the kernel refuses to take
+  off a part that still has a link; after a finished upgrade the end is empty), unless a new job overwrote
   it before. A `wipe` that ended on an agent being removed is not taken off.
 
 **Rights and `guard`.** The kernel's input route (`POST /v1/agents/{account}/pane/keys`) asks
@@ -253,7 +254,7 @@ job's number at that session ([Jobs](#jobs-parts-of-the-session)).
 | `showPane` | reader of the session; only through `GET /v1/agents/{account}/pane` | `agent`, `object` (from the kernel) | the last snapshot in `text` with its age; asks the drone for a new one when it is older than 10 s and no snapshot job is open (a job in the part `flotte:ScreenJob`; the answer then adds `job` and `seq`), within a daily budget of 200 per session and 500 per fleet, counted on the sessions' snapshot parts (`budget: true` when it is used up); without a pane profile no `text`, but `reason: "no_screen_right"` |
 | `sendKeys` | writer of the session, not the session's own agent account; only through `POST /v1/agents/{account}/pane/keys` | `agent`, `object` (from the kernel), `keys` (at most 1,024 characters, no control characters), `enter` | a `keys` job (answer `{job, seq, state: "open"}`); the drone types it only within 30 s. Asks `write` on the session as the route does, on every type it carries. While an earlier input runs it answers `409 flotte.input_pending`, while another job runs `409 flotte.job_pending`. The agent account holds `write` on its session only to register its pane: its own input is refused with `422 flotte.own_pane` |
 | `sharePane`, `unsharePane` | holder of `paneOwner`, person | `agent`, `to` (a person), `mode` (`read`, `write`) | assigns or ends `paneViewer` or `paneWriter` |
-| `registerDrone` | the bound drone | `fleet`, `profiles`, `droneVersion`, `sealKey` | the fleet runs (`state: running`, also from `stopped`); sessions that ran count as `exited`; `sealKey` (the drone's public key for sealed codes, Base64, at most 200 characters) becomes the fleet's. A `droneVersion` whose MAJOR.MINOR.PATCH is below the module's, or that is missing or unreadable, is refused with `409 flotte.drone_outdated` (`params.droneVersion`, `params.needs`), and nothing is written |
+| `registerDrone` | the bound drone | `fleet`, `profiles`, `droneVersion`, `sealKey` | the fleet runs (`state: running`, also from `stopped`); sessions that ran count as `exited`; `sealKey` (the drone's public key for sealed codes, Base64, at most 200 characters) becomes the fleet's. A `droneVersion` whose MAJOR.MINOR.PATCH is below the oldest drone that speaks the module's protocol (0.5.0, `OLDEST_DRONE` in `ops/logic/src/rules.rs`; raised only when the protocol changes), or that is missing or unreadable, is refused with `409 flotte.drone_outdated` (`params.droneVersion`, `params.needs`), and nothing is written |
 | `claimJob` | the bound drone | `job` (the session), `seq` | claims the job of the part `flotte:Job` with that number: `open` → `claimed`. See [The drone's protocol](#the-drones-protocol) |
 | `reportJob` | the bound drone | `job` (the session), `part` (`run`, the default, or `screen`), `seq`; `outcome` (`done`, `failed`), `error`, `state`, `paneRef`, `screen`, `joined` (`enroll` only) | closes the job of that part with that number; a snapshot job is reported without a claim. See [The drone's protocol](#the-drones-protocol) |
 | `reportState` | the bound drone | `session`, `state`, `paneRef`, `mailSince` (missing: unchanged, `null`: cleared), `screen` | a session's state; at most 200 reports per session and UTC day, 30 s apart unless the change needs a person |
@@ -418,7 +419,7 @@ code is `ops/logic/src/tasks.rs`.
 | `subject` | `Fleet <fleet>, agent <agent>: ` or `Fleet <fleet>: `, then one piece per reason in a fixed order, joined by `; `; at most 200 characters (the names in the head are cut to 16, then to 8 characters when needed; the pieces stay whole) |
 | `status` | `open`, when attaching; set back to `open` with a new subject should it stand at `done` or `cancelled` |
 | `role` | `flotte:fleetOperator` |
-| `assignees` | at most one account, linked when attaching, and only if the carrier reads it at that moment (a starter also only if it is a person): the ids the module keeps are texts, and a deleted account never fails a run; replaced only while the task names exactly one assignee and that one is an account the module put there |
+| `assignees` | at most one account, linked when attaching, and only if the carrier reads it at that moment (an agent's also only if the account is not switched off, a starter's only if it is a person): the ids the module keeps are texts, and a deleted account never fails a run; replaced only while the task names exactly one assignee and that one is an account the module put there |
 | `due`, `dueDate`, `deferredTo`, `followUpAt`, `plannedAt`, `doneAt`, `waitingFor`, `origin`, `recurrence`, `advancedAt`, `escalatedAt` | `null` when attaching, never afterwards |
 | `description` | never named, in no order |
 
@@ -560,7 +561,7 @@ Errors carry `error_id`, `description`, `hint`, `params`. The module's own:
 | `flotte.foreign_account` | 409 | `issueCode` for an account the module did not make (`params.origin`); its code comes from the tenant administrator or the module that made it |
 | `flotte.account_not_deleted` | 409 | `removeAgent` or `linkAccount`: the kernel refused to delete the account the module made (`params.kernelError`); nothing is changed. Never for an account of another module or of a tenant administrator: the module does not delete those |
 | `flotte.not_bound`, `flotte.fleet_retired`, `flotte.fleet_not_running` | 409 | the drone is not the fleet's drone, or the fleet is retired or not running: `requested`, or `stopped` after an upgrade until the drone has registered again (`deliverCode`: also when the fleet has no `sealKey`) |
-| `flotte.drone_outdated` | 409 | the drone is older than the module: `registerDrone` with a `droneVersion` below the module's version (`params.droneVersion`, `params.needs`), or `claimJob` or `reportJob` without `seq`. Nothing is written. The module's drone ends with exit code 5 on it |
+| `flotte.drone_outdated` | 409 | the drone is older than the module's protocol: `registerDrone` with a `droneVersion` below 0.5.0 (`params.droneVersion`; `params.needs` is the oldest version taken), or `claimJob` or `reportJob` without `seq`. Nothing is written. The module's drone ends with exit code 5 on it |
 | `flotte.session_running`, `flotte.session_not_running`, `flotte.agent_removed` | 409 | the session or agent cannot do this now (`flotte.session_running` also from `issueCode` without `force`) |
 | `flotte.job_pending` | 409 | another job of the session is under way, or an enrolment hovers: from `startSession`, `sendKeys`, `stopSession`, `deliverCode` ([Jobs](#jobs-parts-of-the-session)). `params.job` (the session), `params.seq`, `params.kind` (the kind of the job that blocks) and `params.retryAfter` (seconds until it ends at the latest, at least 1); the hint names the time |
 | `flotte.input_pending` | 409 | `sendKeys` while an earlier input of the session is open (within 30 s) or claimed; `params.job` (the session), `params.seq` |
@@ -805,6 +806,10 @@ kernel upgrades the module in a tenant. It works in sections of at most 10 order
 `{"more": true, "state": {"after", "moved"}}` and the kernel calls it again with that state). Steps
 1 to 3 find their work afresh each time; step 4 walks the sessions in the order of their ids,
 `after` being the last one done. A section may run twice, and a second run changes no data.
+An upgrade from a version before 0.6.0 gives every session a new version, also where it moves
+nothing, because the kernel counts unlinking an empty end as a write. An upgrade from 0.6.0 or
+later (`from`, which the kernel gives the hook) writes only sessions with an old end that still
+shows an account, so normally none.
 
 1. Every object that carries `flotte:Job` and is not a session is deleted: the job objects of
    0.4. Nothing is carried over. This is required, not tidying: `flotte:Job` now needs a session
@@ -814,14 +819,16 @@ kernel upgrades the module in a tenant. It works in sections of at most 10 order
    `enroll: delivered` becomes `failed` with
    `drone_timeout`, its sealed code goes; an agent being removed whose session carries no job
    gets a new `wipe` (number 1).
-3. Every fleet that is `running` with a `droneVersion` below the module's is set `stopped`. `registerDrone` of the new drone sets it
-   `running` again; the drone does that at its start and, when it ran before the upgrade, at its
+3. Every fleet that is `running` with a `droneVersion` below the oldest drone that speaks the
+   module's protocol (0.5.0) is set `stopped`; every other fleet and its sessions run on.
+   `registerDrone` of a newer drone sets it `running` again; the drone does that at its start and, when it ran before the upgrade, at its
    next reconcile.
 4. In every session the references of 0.5 that only noted who did something become texts:
    `startedBy` → `starter`, `jobRequestedBy` → `jobRequester`, `screenRequestedBy` →
    `screenRequester`, one order per session. Each of these ends is unlinked, also one that shows no
    account: the carrier may be unable to read the account it names. The id of such an account is
-   not carried over. Frozen accounts do not matter: the reference belongs to the session. No
+   not carried over, except a starter's while the session keeps its `holders`: the starter is
+   their `owner`. Frozen accounts do not matter: the reference belongs to the session. No
    reference of these three is left afterwards.
 5. No task is attached here; the first runs of the task schedules do that.
 

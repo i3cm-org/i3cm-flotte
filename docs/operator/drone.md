@@ -1,8 +1,8 @@
 # The fleet drone (manual start)
 
 > **Version 0.6.0, before 1.0.** The drone needs kernel 0.12.8 or later and the module `flotte`
-> 0.6.0: the module takes no drone older than itself, so upgrade both in one go
-> ([../release-notes/0.6.0.md](../release-notes/0.6.0.md#upgrade-from-05)).
+> 0.5.0 or later: their job protocol is the same since 0.5.0, so module and drone can be upgraded
+> one after the other ([../release-notes/0.6.0.md](../release-notes/0.6.0.md#upgrade-from-05)).
 > The drone is tested in CI between the kernel mock
 > (`tests/mock-kernel/`) and a real pane host.
 
@@ -177,7 +177,7 @@ ages in the kernel, and the pane host's enrolment tool still runs to its end (at
 | 2 | wrong arguments |
 | 3 | no fleet: the account is bound to none (or to several and `I3CM_FLOTTE_FLEET` is missing), the fleet is bound to another drone, or it is retired (also while running) |
 | 4 | no token accepted: missing or unreadable file, a file others can read, an account that is not a drone, or a token the kernel refuses (also while running, when reading the token file again brings no accepted token) |
-| 5 | the module takes no drone of this version any more: it answered `409 flotte.drone_outdated`, to `registerDrone` at the start or to any later call. The drone is older than the module; install the drone image of the module's version |
+| 5 | the module takes no drone of this version any more: it answered `409 flotte.drone_outdated`, to `registerDrone` at the start or to any later call. The drone is older than the module's protocol; install the drone image of the module's version |
 
 ## Image
 
