@@ -137,6 +137,7 @@ Fleet build: the drone does not answer since 2026-12-20T10:15Z
 | agent | `token ends <date>` | the token ends within 14 days | a new code is redeemed |
 | agent | `profile ended` | the account's assignment of `flotte:agent` ended outside the module | `linkAccount` again |
 | agent being removed | `removal waiting since <time>` | the drone has not removed the agent's home for 30 minutes, and no failure says why: it does not run, is paused, does not reach the kernel, or ends during each removal ([../operator/drone.md](../operator/drone.md#removing-an-agents-home)) | the agent is gone, or the removal stands in the failure list ([Failed removals](#failed-removals)) |
+| agent being removed | `the order to remove it is missing, an administrator must check the agent` | nothing tells the drone to remove the agent, and the module cannot add it: the agent's session is gone or the module does not read it any more, or the schedule `tick` rests | the order is there again, or the agent is gone ([Failed removals](#failed-removals)) |
 | fleet | `the drone does not answer since <time>` | a job of the fleet timed out because the drone never took it | the drone's next call |
 | fleet | `not started since <time>` (or `not started`) | the fleet was created more than 24 hours ago and its drone never registered | the drone registers, or the fleet is retired |
 
@@ -201,6 +202,14 @@ drone's or the pane host's trouble and then say "Try again".
   attempts and the message. It has no button and reads the same for everyone.
 - **Discarding is refused** (`flotte.wipe_required`): the home would stay on the fleet, and the
   agent would hang in `removing` for good. Removing the agent once more writes nothing.
+- **An assignment made by hand can keep an agent.** When somebody assigned at the agent's room a
+  profile with rights the module does not hold itself, the kernel refuses to delete the room, and
+  the removal fails with `module refused the report`. The home is gone by then. End that assignment
+  (whoever made it, or a tenant administrator), then "Try again".
+- **When the order itself is missing,** nothing stands in the failure list and "Try again" does not
+  help. The agent carries a task, and "Manage fleets" says so. If `tick` rests, resume it
+  ([Schedules](#schedules)). Otherwise the session was deleted or moved past the module: a tenant
+  administrator undoes that, and `tick` adds the order within a minute.
 - The list shows the message and technical details, never the agent's name to someone who does not
   read the session.
 

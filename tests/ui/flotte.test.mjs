@@ -409,8 +409,10 @@ test("manage fleets: where a removal stands, and who can try a failed one again"
   assert.match(box.textContent, /flotte-ui-removal-failed pane host unreachable/);
   assert.match(box.textContent, /flotte-ui-removal-retry/);
   assert.equal(box.querySelector("button"), null, "resolved in the kernel's failure list only");
-  row = await shown({ wipe: null });
-  assert.equal(row.querySelector(".flotte-removal"), null);
+  for (const none of [{ wipe: null }, {}]) {
+    row = await shown(none);
+    assert.match(find(row, "data-removal", "missing").textContent, /flotte-ui-removal-missing/);
+  }
 });
 
 test("manage fleets: a missing right or any other refusal shows no way out", async () => {

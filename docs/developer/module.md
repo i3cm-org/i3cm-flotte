@@ -244,7 +244,7 @@ by whoever wanted it.
 | Step | Who | What |
 |---|---|---|
 | 1 | `removeAgent` | in one order: the job under way ends as `expired` (its input emptied), `flotte:WipeJob` is attached, the agent is `removing`. While an `enroll` is claimed it refuses with `409 flotte.enroll_pending`, while a `start` is claimed with `409 flotte.job_pending`: the drone would make the home again |
-| 2 | drone | once per reconcile, up to five times: `POST /v1/locks {"filter": "@flotte:wipes", "limit": 1, "mode": "write", "ttl": 300}`. Nothing due, or a paused drone: `{"lock": null, "objects": []}` |
+| 2 | drone | once per reconcile, until five are carried out: `POST /v1/locks {"filter": "@flotte:wipes", "limit": 1, "mode": "write", "ttl": 300}`. Nothing due, or a paused drone: `{"lock": null, "objects": []}` |
 | 3 | drone | has the pane host remove the home; an agent the pane host does not know counts as removed |
 | 4 | drone, removed | `reportWipe {session}` with the header `I3cm-Lock`; the lock goes with the session |
 | 4 | drone, not removed | `POST /v1/objects/{session}/fail` with `type: "flotte:WipeJob"`, then `DELETE /v1/locks/{id}` |
@@ -271,7 +271,10 @@ by whoever wanted it.
 - **`removeAgent` once more** writes nothing. It answers `state: "wiping"`, or `"failed"` when the
   failure hangs there. It is no second way to try again.
 - **An agent `removing` without `flotte:WipeJob`** gets it from the schedule `tick`. The schedule
-  touches a session with a removal in no other way and deletes no agent.
+  touches a session with a removal in no other way and deletes no agent. When `tick` cannot add it
+  (the module does not read the session, or `tick` rests), the agent carries a task at once. No time
+  is waited for: at a session the module reads, a `tick` that works adds the part within a minute,
+  so nothing is said there, and no task comes and goes.
 - **`guard`** refuses every write of the part but the carrier's (`422 flotte.managed`), the
   drone's too: it holds `write` only because the lock and `fail` ask for it. Taking the part off is
   refused with `422 flotte.wipe_required`, so **a failed removal cannot be discarded** in the

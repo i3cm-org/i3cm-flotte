@@ -8513,3 +8513,52 @@ fn the_upgrade_leaves_a_locked_removal_alone() {
         .count();
     assert_eq!(to_second, 1);
 }
+
+/// An agent being removed that will never get its removal has a task at once: its session is gone or
+/// not readable, or the schedule that adds the removal rests. One the next run of the schedule takes
+/// care of never shows a task.
+#[test]
+fn a_removal_that_is_missing_for_good_is_told() {
+    let missing = "Fleet alpha, agent builder: the order to remove it is missing, an administrator must check the agent";
+    // the ordinary way: added within a minute, nothing is said before or after
+    let t = T::new();
+    t.set(&t.agent, json!({ "state": "removing" }));
+    t.sync();
+    assert!(t.task(&t.agent).is_none(), "tick has not run yet");
+    assert_eq!(ok(t.k.schedule())["wipesAdded"], json!(1));
+    t.sync();
+    assert!(t.task(&t.agent).is_none());
+
+    // the schedule rests: said until it runs again
+    let t = T::new();
+    let tick = |state: &str| {
+        t.k.w.borrow_mut().generators.get_mut("tick").unwrap().state = state.into();
+    };
+    t.set(&t.agent, json!({ "state": "removing" }));
+    tick("resting");
+    t.sync();
+    assert_eq!(t.subject(&t.agent), missing);
+    tick("active");
+    ok(t.k.schedule());
+    t.sync();
+    assert!(t.task(&t.agent).is_none());
+
+    // no session to put it at: said at once, and for good
+    let t = T::new();
+    t.set(&t.agent, json!({ "state": "removing" }));
+    {
+        let mut w = t.k.w.borrow_mut();
+        w.links.retain(|l| l.from != t.session);
+        w.objs.remove(&t.session);
+    }
+    for _ in 0..2 {
+        t.sync();
+        assert_eq!(t.subject(&t.agent), missing);
+        assert_eq!(ok(t.k.schedule())["wipesAdded"], json!(0));
+    }
+    let ov = ok(t.k.call(&t.admin, "overview", json!({}), Via::Request));
+    let a = &ov["fleets"][0]["agents"][0];
+    assert_eq!(a["state"], json!("removing"));
+    assert_eq!(a.get("wipe").unwrap_or(&Value::Null), &Value::Null);
+    assert_eq!(a["task"]["subject"], json!(missing));
+}

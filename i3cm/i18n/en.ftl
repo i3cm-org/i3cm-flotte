@@ -95,6 +95,7 @@ flotte-ui-remove-confirm-deleted = The agent account is deleted. This cannot be 
 flotte-ui-remove-confirm-maybe-deleted = If this module made the agent account, it is deleted. This cannot be undone: its token ends at once, and a new agent gets a new account.
 flotte-ui-removal-since = Being removed for
 flotte-ui-removal-stuck = The removal does not get on; the task at the agent says what to look at.
+flotte-ui-removal-missing = The order to remove this agent is missing. If it still is after a few minutes, an administrator must check the agent.
 flotte-ui-removal-failed = Removal failed on { $at } after { $attempts } attempts:
 flotte-ui-removal-retry = Whoever holds the profile flotte:failureAdmin at the root room, or a tenant administrator, can try it again in the kernel's failure list (context flotte:jobs).
 flotte-ui-remove-confirm-unbound = An account this module did not make is only unbound and stays as it is.

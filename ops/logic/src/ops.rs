@@ -1763,7 +1763,8 @@ pub fn share_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
         account: to.into(),
         assignment: asg,
     });
-    // a removal (or another share) that came in between is not written over: nothing stays then
+    // a removal (or another share) that came in between is not written over: the kernel then rolls
+    // the whole operation back, the assignment made above with it
     let holders = update(
         &ctx.session_id,
         SESSION,

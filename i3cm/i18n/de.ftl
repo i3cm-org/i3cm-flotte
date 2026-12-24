@@ -95,6 +95,7 @@ flotte-ui-remove-confirm-deleted = Das Agentenkonto wird gelöscht. Das ist nich
 flotte-ui-remove-confirm-maybe-deleted = Hat dieses Modul das Agentenkonto angelegt, wird es gelöscht. Das ist nicht umkehrbar: Sein Token endet sofort, und ein neuer Agent bekommt ein neues Konto.
 flotte-ui-removal-since = Wird entfernt seit
 flotte-ui-removal-stuck = Das Entfernen kommt nicht voran; die Aufgabe am Agenten nennt, was zu prüfen ist.
+flotte-ui-removal-missing = Der Auftrag zum Entfernen dieses Agenten fehlt. Fehlt er nach einigen Minuten noch, muss ein Administrator den Agenten prüfen.
 flotte-ui-removal-failed = Entfernen gescheitert am { $at } nach { $attempts } Versuchen:
 flotte-ui-removal-retry = Erneut versuchen kann es, wer das Profil flotte:failureAdmin am Wurzelraum hält, oder ein Administrator des Mandanten, in der Fehlerliste des Kerns (Kontext flotte:jobs).
 flotte-ui-remove-confirm-unbound = Ein Konto, das nicht dieses Modul angelegt hat, wird nur entbunden und bleibt bestehen.

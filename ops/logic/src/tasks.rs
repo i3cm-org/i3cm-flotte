@@ -98,6 +98,9 @@ fn account_piece(p: &str) -> bool {
 
 /// The last piece of an agent's subject; the pieces of the hourly run stand before it.
 const PROFILE_ENDED: &str = "profile ended";
+/// An agent being removed that has no removal the drone could find, and gets none by itself.
+const REMOVAL_MISSING: &str =
+    "the order to remove it is missing, an administrator must check the agent";
 
 // ---------------------------------------------------------------------------------------------
 // The subject
@@ -151,6 +154,8 @@ pub struct AgentFacts {
     pub job: Option<(String, JobState, Option<i64>)>,
     /// the removal waiting at the session
     pub wipe: Option<job::Wipe>,
+    /// no removal waits, and the schedule `tick` will not add it
+    pub wipe_missing: bool,
     /// the agent's account as the session keeps it (`accountId`)
     pub account_id: String,
     /// whether the carrier reads that account (asked only of a session that runs unregistered)
@@ -176,6 +181,9 @@ pub fn agent_pieces(f: &AgentFacts, now: i64) -> (Vec<String>, bool) {
         // failure list, and no case stands in both for good
         if let Some(w) = f.wipe.as_ref().filter(|w| w.waiting(now)) {
             out.push(format!("removal waiting since {}", minute(w.requested)));
+        }
+        if f.wipe_missing {
+            out.push(REMOVAL_MISSING.into());
         }
         return (out, false);
     }
@@ -375,17 +383,18 @@ pub fn outdated(h: &dyn Host) -> bool {
 /// Whether the module's carrier runs this schedule: the identity of the module's generator
 /// `schedule:<op>`. Any other caller (an account that called the operation itself) is not.
 fn carrier_runs(h: &dyn Host, op: &str) -> bool {
-    let me = h.me();
+    schedule_text(h, op, "identity").is_some_and(|id| id == h.me())
+}
+
+/// A text the kernel keeps of the module's generator `schedule:<op>`.
+fn schedule_text(h: &dyn Host, op: &str, key: &str) -> Option<String> {
     let name = format!("schedule:{op}");
     h.generator(&json!({ "action": "list" }))
-        .ok()
-        .and_then(|l| {
-            l.as_array()?
-                .iter()
-                .find(|g| g.get("name").and_then(Value::as_str) == Some(name.as_str()))
-                .and_then(|g| g.get("identity").and_then(Value::as_str).map(String::from))
-        })
-        .is_some_and(|id| id == me)
+        .ok()?
+        .as_array()?
+        .iter()
+        .find(|g| g.get("name").and_then(Value::as_str) == Some(name.as_str()))
+        .and_then(|g| g.get(key).and_then(Value::as_str).map(String::from))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -631,6 +640,18 @@ fn agent_facts(h: &dyn Host, agent: &Value, session: Option<&Value>, now: i64) -
         code_at: attr_time(agent, AGENT, "codeAt"),
         ..AgentFacts::default()
     };
+    // No attribute of the agent says since when it is being removed, and none is needed. A session
+    // the carrier does not read never gets a removal: said at once. One it reads gets it at the
+    // next run of `tick`, within a minute, unless that schedule rests: only then is it said, so
+    // that no task comes and goes between two runs.
+    f.wipe_missing = f.removing
+        && match session {
+            None => true,
+            Some(s) => {
+                job::wipe(s).is_none()
+                    && schedule_text(h, "tick", "state").as_deref() == Some("resting")
+            }
+        };
     if let Some(s) = session {
         f.session_state = attr_str(s, SESSION, "state");
         f.state_since = attr_time(s, SESSION, "stateSince");

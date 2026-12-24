@@ -72,7 +72,8 @@ export interface AgentView {
   wakerStale?: boolean;
   /** whether the caller linked the account */
   linkedByMe?: boolean;
-  /** the removal of an agent being removed; null when none waits or the caller does not read it */
+  /** the removal of an agent being removed; null when none waits (the page then says so) or the
+   * caller does not read it */
   wipe?: WipeView | null;
   session?: SessionView;
   canStart?: boolean;
@@ -786,8 +787,8 @@ export class FlotteFleets extends FlottePage {
   /** Where a removal stands. A failed one is tried again in the kernel's failure list only, by
    * whoever holds the right at the root room; the page cannot tell who does, so everyone reads the
    * same hint. */
-  private removal(w: WipeView | null | undefined, now: string): HTMLElement | string {
-    if (!w) return "";
+  private removal(w: WipeView | null | undefined, now: string): HTMLElement {
+    if (!w) return el("div", { class: "flotte-removal flotte-warning", "data-removal": "missing" }, this.t("flotte-ui-removal-missing"));
     if (w.failed) {
       return el("div", { class: "flotte-removal flotte-warning", "data-removal": "failed" },
         el("p", {}, this.t("flotte-ui-removal-failed", { at: w.failed.failedAt, attempts: w.failed.attempts }), " ", w.failed.message),
