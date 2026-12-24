@@ -224,6 +224,24 @@ test("a snapshot on its way is followed to its end", async () => {
   assert.equal(api.calls.filter((c) => c.path.endsWith("/ops/jobs")).length, 0, "no list of inputs is read");
 });
 
+test("only an input is said to be possibly not typed", async () => {
+  for (const [kind, error, key] of [
+    ["keys", "not_delivered", "flotte-ui-possibly-not-typed"],
+    ["start", "not_delivered", "flotte-Job-error-not_delivered"],
+    ["enroll", "not_delivered", "flotte-Job-error-not_delivered"],
+    ["keys", "host_down", "flotte-Job-error-host_down"],
+  ]) {
+    const { p } = page({
+      "POST /v1/modules/flotte/ops/overview": { body: overview(agent({ canScreen: true, canWrite: true, job: { kind, state: "failed", seq: 3, requestedAt: "2026-12-07T10:00:00.000Z", closedAt: "2026-12-07T10:00:01.000Z", error, inputLength: null } })) },
+      [`GET /v1/agents/${ACC}/pane`]: { body: { text: "x", ageSeconds: 0 } },
+    });
+    await settle(); await settle();
+    click(find(p, "data-agent", A1));
+    await settle(); await settle();
+    assert.match(p.querySelector(".flotte-job").textContent, new RegExp(`flotte-Job-kind-${kind} → flotte-Job-state-failed \\(${key}\\)`), `${kind} ${error}`);
+  }
+});
+
 test("an open task of the module shows as a mark at the tile, the detail and the fleet", async () => {
   const ov = overview(agent({ task: { subject: "alpha/alpha: trust prompt since 2026-12-07T10:00Z", status: "open" } }));
   ov.fleets[0].task = { subject: "alpha: drone silent since 2026-12-07T09:00Z", status: "in_progress" };
@@ -776,8 +794,11 @@ test("manage fleets: the refusals of linkAccount are told per reason", async () 
     "flotte-ui-seal-error-empty", "flotte-ui-seal-error-too-long", "flotte-ui-seal-error-key",
   ];
   for (const lang of ["en", "de"]) for (const key of keys) assert.match(ftl[lang], new RegExp(`^${key} = `, "m"), `${key} in ${lang}.ftl`);
-  assert.match(ftl.en, /^flotte-Job-error-not_delivered = Possibly not typed$/m);
-  assert.match(ftl.de, /^flotte-Job-error-not_delivered = Möglicherweise nicht getippt$/m);
+  assert.match(ftl.en, /^flotte-ui-possibly-not-typed = Possibly not typed$/m);
+  assert.match(ftl.de, /^flotte-ui-possibly-not-typed = Möglicherweise nicht getippt$/m);
+  // the general text, which also a start shows, does not speak of typing
+  assert.match(ftl.en, /^flotte-Job-error-not_delivered = The drone did not get the job$/m);
+  assert.match(ftl.de, /^flotte-Job-error-not_delivered = Der Auftrag kam nicht bei der Drohne an$/m);
   // both languages carry the same keys
   const keySet = (text) => [...text.matchAll(/^([A-Za-z0-9_-]+) = /gm)].map((m) => m[1]).sort();
   assert.deepEqual(keySet(ftl.de), keySet(ftl.en));

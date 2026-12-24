@@ -287,6 +287,12 @@ const ENROLL_ERRORS = [
   "rate_limited", "rejected", "drone_timeout", "not_joined", "outcome_unknown", "not_delivered",
 ];
 
+/** The text for a job's error. Only an input can be "possibly not typed": nobody knows then who took
+ * it. Any other job whose claim got lost just did not reach the drone. */
+export function jobErrorKey(kind: string, error: string): string {
+  return kind === "keys" && error === "not_delivered" ? "flotte-ui-possibly-not-typed" : `flotte-Job-error-${error}`;
+}
+
 /** Whether a code can be delivered to an agent now: its session is stopped or exited, the fleet
  * runs with a key, and the agent has an account. */
 export function canDeliver(f: FleetView, a: AgentView): boolean {
@@ -589,7 +595,7 @@ export class FlotteMain extends FlottePage {
     return el("div", { class: "flotte-job", "data-job": String(j.seq) },
       el("h4", {}, this.t("flotte-ui-current-job")),
       el("p", {}, this.t(`flotte-Job-kind-${j.kind}`), " → ", this.t(`flotte-Job-state-${j.state}`),
-        j.error ? ` (${this.t(`flotte-Job-error-${j.error}`)})` : "",
+        j.error ? ` (${this.t(jobErrorKey(j.kind, j.error))})` : "",
         j.kind === "keys" && j.inputLength != null ? ` · ${this.t("flotte-ui-input-length", { length: j.inputLength })}` : ""));
   }
 
