@@ -7467,3 +7467,21 @@ fn a_switched_off_account_is_no_assignee() {
     assert!(t.task(&f.agent).is_some());
     assert!(t.assignees(&f.agent).is_empty());
 }
+
+/// Whoever bound the drone is named at the fleet's task only while their account is on.
+#[test]
+fn a_switched_off_account_is_no_assignee_at_a_fleet() {
+    for off in [false, true] {
+        let t = T::new();
+        assert_eq!(t.k.w.borrow().attr(&t.fleet, "boundBy"), json!(t.admin));
+        t.set(&t.admin, json!({ "deactivated": off }));
+        t.set(
+            &t.fleet,
+            json!({ "droneSilentSince": crate::time::iso(t.k.now()) }),
+        );
+        t.sync();
+        assert!(t.task(&t.fleet).is_some());
+        let want = if off { vec![] } else { vec![t.admin.clone()] };
+        assert_eq!(t.assignees(&t.fleet), want, "switched off: {off}");
+    }
+}

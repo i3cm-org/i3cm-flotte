@@ -779,7 +779,8 @@ pub fn sync_tasks(h: &dyn Host, _p: &Value) -> Result<Value, String> {
             &f,
             p,
             Box::new(move |h: &dyn Host, o: &Value| {
-                let bound = Some(bound.as_str()).filter(|a| !a.is_empty() && h.get(a).is_ok());
+                let bound = Some(bound.as_str())
+                    .filter(|a| !a.is_empty() && h.get(a).is_ok_and(|x| !deactivated(&x)));
                 plan(o, wish.as_deref(), bound, &[])
             }),
         );
