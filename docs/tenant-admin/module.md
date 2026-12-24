@@ -200,6 +200,9 @@ drone's or the pane host's trouble and then say "Try again".
 - **What fleet administrators see:** the page "Manage fleets" shows at the agent since when it is
   being removed, that the removal does not get on, or that it failed, with the time, the number of
   attempts and the message. It has no button and reads the same for everyone.
+- **An empty list although the page says "Removal failed"** also comes from an error of kernel
+  0.13.0-alpha.1, when the removal had been tried again before
+  ([release notes](../release-notes/0.7.0.md#known-limits)).
 - **Discarding is refused** (`flotte.wipe_required`): the home would stay on the fleet, and the
   agent would hang in `removing` for good. Removing the agent once more writes nothing.
 - **An assignment made by hand can keep an agent.** When somebody assigned at the agent's room a
