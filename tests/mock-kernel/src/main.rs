@@ -101,7 +101,7 @@
 //! | keys | at most 1,024 characters | `400 pane.keys_too_long` |
 //! | keys | `read` on the session | `404 pane.no_provider` |
 //! | keys | one such session | `409 pane.ambiguous` with `objects` |
-//! | keys | `write` on the session (`paneWriter`, `paneOwner`) | `404 rights.denied` |
+//! | keys | `write` on `flotte:Session` there (`paneWriter`, `paneOwner`), whatever other parts it carries | `404 rights.denied` |
 //!
 //! Redeeming answers `401` for `invitation.used`, `invitation.revoked`, `invitation.expired`,
 //! `invitation.unknown` and `invitation.inactive`, as the kernel does.

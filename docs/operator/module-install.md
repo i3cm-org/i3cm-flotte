@@ -10,15 +10,21 @@ installs packages, and whom it trusts, is in the kernel's own operator guide.
 > at the next start, whenever that is; the kernel then ends with exit status 1, and every module of
 > the instance is gone with it.
 
-flotte 0.8.0 needs kernel 0.13.0 with the feature `module-transactions`. The kernel
-**v0.13.0-alpha.1 does not have it, and `minKernel` does not stop you**: it says `0.13.0`, and
-v0.13.0-alpha.1 passes as that. Do not install flotte 0.8.0 there. The first tag with the feature,
+flotte 0.8.0 needs kernel 0.13.0 with the features `module-transactions` and `pane-typed`. The kernel
+**v0.13.0-alpha.1 does not have them, and `minKernel` does not stop you**: it says `0.13.0`, and
+v0.13.0-alpha.1 passes as that. Do not install flotte 0.8.0 there. The first tag with both,
 v0.13.0-alpha.2, follows.
+
+- Without `module-transactions` the kernel does not start any more.
+- Without `pane-typed` it starts, but nobody can type into a pane that has had a job
+  ([who sees and types](../tenant-admin/module.md#who-sees-and-types-into-a-pane)). **Only the list of
+  features shows that; `module check` does not.** Trying it out proves nothing either: in a fresh
+  session the first input still goes through on an old kernel, and only the next one is refused.
 
 ## Before every installation
 
 1. **Ask the running kernel for its features.** `GET /v1/version` needs no token; `features` must
-   contain `module-transactions`:
+   contain `module-transactions` and `pane-typed`:
 
    ```sh
    curl -fsS https://i3cm.example.com/v1/version
@@ -36,7 +42,7 @@ v0.13.0-alpha.2, follows.
 
    | Answer | Meaning |
    |---|---|
-   | exit status 0, `"ok": true` | the kernel can run the module |
+   | exit status 0, `"ok": true` | the kernel can run the module's code |
    | exit status 1, an error for `flotte` with `module code does not fit the kernel: …` | do not install: the kernel would not start any more (the kernel's own help says only that it would refuse the module or leave it out) |
    | exit status 1, `path.unknown_attribute` | the `tasks` package is missing from the call, or too old. Says nothing about the kernel |
 
@@ -44,7 +50,7 @@ v0.13.0-alpha.2, follows.
      `tasks` 0.6.0 bundled with the kernel and fails on every kernel.
    - The files must be readable for everybody.
    - The version in the report does not tell the states of kernel 0.13.0 apart. What counts is the
-     result, or the feature in `GET /v1/version`.
+     result, and the features in `GET /v1/version`.
    - The check looks neither at the signature nor at the database.
 
 3. **Have the package of the version that runs now at hand**, with its signature:

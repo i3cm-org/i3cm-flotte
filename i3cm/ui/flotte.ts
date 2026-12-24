@@ -80,8 +80,6 @@ export interface AgentView {
   canShare?: boolean;
   canWrite?: boolean;
   canScreen?: boolean;
-  /** the types of parts on the session that keep the caller from typing */
-  writeBlockedBy?: string[] | null;
   /** the session's job under way or its last one, for readers of the job */
   job?: JobView | null;
   /** the module's open task at the agent, for readers of tasks */
@@ -694,9 +692,6 @@ export class FlotteMain extends FlottePage {
         el("button", { type: "button", "data-do": "show", onclick: () => { void this.show(a); void this.reload(); } }, this.t("flotte-ui-refresh"))),
         this.screenOf(a));
       if (a.canWrite) box.append(this.commandLines(a.account));
-      else if (a.writeBlockedBy && a.writeBlockedBy.length > 0) {
-        box.append(el("p", { class: "flotte-write-blocked" }, this.t("flotte-ui-write-blocked"), " ", a.writeBlockedBy.join(", ")));
-      }
     }
     if (a.canShare) box.append(this.share(a));
     box.append(this.currentJob(a.job));

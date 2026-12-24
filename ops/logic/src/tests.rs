@@ -4784,8 +4784,9 @@ fn declared_fields() -> Vec<(String, String, bool)> {
 
 /// Every type of the module some profile other than `system` may write has the hooks `create`,
 /// `update` and `delete`, and one `link` and one `unlink` per end it declares, all on `guard`;
-/// the job parts and the session among them (the pane holders write three, the drone may write
-/// the removal).
+/// the session (written by the pane holders and the agent) and the removal (by the drone) are
+/// all of them. The two job parts nobody but the carrier writes; they have the hooks all the same,
+/// for whoever holds rights from outside the module.
 #[test]
 fn every_written_type_has_its_hooks() {
     let hooks = declared_hooks();
@@ -4795,23 +4796,20 @@ fn every_written_type_has_its_hooks() {
         .filter(|(p, a, t)| p != "system" && a == "write" && t.starts_with("flotte:"))
         .map(|(_, _, t)| t)
         .collect();
-    for t in [
-        "flotte:Session",
-        "flotte:Job",
-        "flotte:ScreenJob",
-        "flotte:WipeJob",
-    ] {
-        assert!(
-            written.contains(t),
-            "{t} is written by a pane holder or a drone"
-        );
-    }
+    assert_eq!(
+        written.iter().map(String::as_str).collect::<Vec<_>>(),
+        ["flotte:Session", "flotte:WipeJob"]
+    );
+    let guarded = written
+        .into_iter()
+        .chain(["flotte:Job".to_string(), "flotte:ScreenJob".to_string()]);
     let has = |t: &str, on: &str, end: Option<&str>| {
         hooks
             .iter()
             .any(|(h, o, e, op)| h == t && o == on && e.as_deref() == end && op == "guard")
     };
-    for t in &written {
+    for t in guarded {
+        let t = &t;
         for on in ["create", "update", "delete"] {
             assert!(has(t, on, None), "no {on} hook on guard for {t}");
         }
@@ -7154,31 +7152,109 @@ fn the_filters_of_the_job_parts() {
     assert!(!ts.contains("where: \"state = 'open'\""));
 }
 
-#[test]
-fn a_part_of_another_module_blocks_typing_and_the_overview_says_so() {
+/// A session with both job parts and a part of another module the pane holders do not write; the
+/// starter, and someone the pane is shared with to write.
+fn a_session_with_a_foreign_part() -> (T, String) {
     let t = T::new();
     t.start(&t.op, REF1);
+    let writer = t.k.person("writer");
+    ok(t.k.call(
+        &t.op,
+        "sharePane",
+        json!({ "agent": t.agent, "to": writer, "mode": "write" }),
+        Via::Request,
+    ));
     let k = jid(&ok(t.keys(&t.op, "x")));
     ok(t.claim(&k));
     ok(t.report(&k, json!({ "outcome": "done" })));
     t.k.advance(11_000);
     ok(t.k.pane_show(&t.op, &t.account));
-    t.session_in("trust_prompt", 61_000);
-    t.sync();
-    let ov = ok(t.k.call(&t.op, "overview", json!({}), Via::Request));
-    assert_eq!(ov["fleets"][0]["agents"][0]["canWrite"], json!(true));
-    ok(t.keys(&t.op, "y"));
-    // a task attached to the session by someone else: the pane holder no longer writes
     {
         let mut w = t.k.w.borrow_mut();
         let o = w.objs.get_mut(&t.session).unwrap();
         o.types.push("tasks:Task".into());
         o.parts.insert("tasks:Task".into(), serde_json::Map::new());
     }
-    t.k.advance(31_000);
-    assert_eq!(eid(t.keys(&t.op, "z")), "rights.denied");
-    let ov = ok(t.k.call(&t.op, "overview", json!({}), Via::Request));
-    assert_eq!(ov["fleets"][0]["agents"][0]["canWrite"], json!(false));
+    for who in [&t.op, &writer] {
+        let w = t.k.w.borrow();
+        for part in ["flotte:Job", "flotte:ScreenJob", "tasks:Task"] {
+            assert!(w.is(&t.session, part), "{part} is on the session");
+            assert!(!w.may(who, &t.session, &format!("write@{part}")), "{part}");
+        }
+    }
+    (t, writer)
+}
+
+/// The entry of the agent in the overview, among the fleets or the sessions shared with the caller.
+fn entry_seen_by(t: &T, who: &str) -> Value {
+    let ov = ok(t.k.call(who, "overview", json!({}), Via::Request));
+    let shared = ov["shared"].as_array().and_then(|s| s.first()).cloned();
+    shared.unwrap_or_else(|| ov["fleets"][0]["agents"][0].clone())
+}
+
+#[test]
+fn parts_on_the_session_do_not_stop_its_holders_from_typing() {
+    let (t, writer) = a_session_with_a_foreign_part();
+    for who in [&t.op, &writer] {
+        let e = entry_seen_by(&t, who);
+        assert_eq!(e["canWrite"], json!(true), "{e}");
+        assert_eq!(e["writeBlockedBy"], json!([]));
+        ok(t.keys(who, "y"));
+        t.k.advance(31_000);
+        t.tick();
+    }
+    // who only reads the pane types nothing
+    let reader = t.k.person("reader");
+    ok(t.k.call(
+        &t.op,
+        "sharePane",
+        json!({ "agent": t.agent, "to": reader, "mode": "read" }),
+        Via::Request,
+    ));
+    assert_eq!(eid(t.keys(&reader, "z")), "rights.denied");
+    let e = entry_seen_by(&t, &reader);
+    assert_eq!(e["canWrite"], json!(false));
+    assert_eq!(e["writeBlockedBy"], json!([]));
+}
+
+/// The profiles need a kernel with the feature `pane-typed`: one that asks `write` on every type
+/// takes the first input, and none once a job is on the session. Nothing is typed or audited then.
+#[test]
+fn a_kernel_that_asks_for_every_type_stops_all_typing() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    t.k.w.borrow_mut().untyped_panes = true;
+    assert!(t.k.w.borrow().is(&t.session, "flotte:Job"), "the start");
+    let before = (t.part("flotte:Job"), t.k.w.borrow().audit.len());
+    assert_eq!(eid(t.keys(&t.op, "x")), "rights.denied");
+    assert_eq!((t.part("flotte:Job"), t.k.w.borrow().audit.len()), before);
+    t.k.w.borrow_mut().untyped_panes = false;
+    ok(t.keys(&t.op, "x"));
+}
+
+/// The agent's account writes its session only to register its pane: the overview offers it no
+/// typing, the route refuses it, and it may register again.
+#[test]
+fn the_agent_is_offered_no_typing_at_its_own_pane() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let me = &t.account;
+    assert!(t.k.w.borrow().may(me, &t.session, "write@flotte:Session"));
+    let e = entry_seen_by(&t, me);
+    assert_eq!(e["session"]["id"], json!(t.session), "{e}");
+    assert_eq!(e["canWrite"], json!(false));
+    assert_eq!(eid(t.keys(me, "ls")), "flotte.own_pane");
+    assert_eq!(entry_seen_by(&t, &t.op)["canWrite"], json!(true));
+    // it registers anew with its own token
+    t.k.w
+        .borrow_mut()
+        .links
+        .retain(|l| !(l.reference == "flotte:Session.account" && l.from == t.session));
+    ok(t.k.order(
+        me,
+        &json!([{ "op": "link", "reference": "flotte:Session.account", "from": t.session, "to": me }]),
+    ));
+    ok(t.keys(&t.op, "ls"));
 }
 
 /// An agent a person invited gives and ends no rights, also not through the module. A start gives
@@ -7234,7 +7310,11 @@ fn an_invited_account_is_refused_by_the_route_though_it_may_write() {
     // pane rights pass on to people only; the test assigns them as an administrator would
     t.k.assign("flotte:paneWriter", &invited, &t.agent_room());
     t.k.assign("flotte:drone", &invited, &t.fleet_room);
-    assert!(t.k.w.borrow().may(&invited, &t.session, "write"));
+    assert!(
+        t.k.w
+            .borrow()
+            .may(&invited, &t.session, "write@flotte:Session")
+    );
     let e = t.keys(&invited, "x").unwrap_err();
     assert_eq!(error_id(&e), "rights.denied");
     assert_eq!(params(&e)["reason"], json!("delegated"));
@@ -7262,6 +7342,13 @@ fn guard_refuses_pane_holders_writing_the_job_parts() {
         json!({ "agent": t.agent, "to": writer, "mode": "write" }),
         Via::Request,
     ));
+    // past the rights, as a tenant administrator's write would come: the hook refuses it
+    let past = |who: &str, ops: &Value| {
+        let saved = t.k.w.borrow().clone();
+        let r = t.k.w.borrow_mut().apply(who, ops);
+        *t.k.w.borrow_mut() = saved;
+        eid(r)
+    };
     for who in [&t.op, &writer] {
         for (ty, attrs) in [
             ("flotte:Job", json!({ "jobKind": "stop" })),
@@ -7271,10 +7358,22 @@ fn guard_refuses_pane_holders_writing_the_job_parts() {
         ] {
             assert_eq!(
                 eid(t.k.patch(who, &t.session, ty, attrs.clone())),
-                "flotte.managed",
+                "rights.denied",
                 "{ty} {attrs}"
             );
+            let order = json!([{ "op": "update", "id": t.session, "types": { ty: attrs } }]);
+            assert_eq!(past(who, &order), "flotte.managed", "{order}");
         }
+        // the one type they may write
+        assert_eq!(
+            eid(t.k.patch(
+                who,
+                &t.session,
+                "flotte:Session",
+                json!({ "state": "stopped" })
+            )),
+            "flotte.managed"
+        );
         for order in [
             json!([{ "op": "detach", "id": t.session, "type": "flotte:Job" }]),
             json!([{ "op": "detach", "id": t.session, "type": "flotte:ScreenJob" }]),
@@ -7285,11 +7384,8 @@ fn guard_refuses_pane_holders_writing_the_job_parts() {
             json!([{ "op": "link", "reference": "flotte:Job.requestedBy", "from": t.session, "to": who }]),
             json!([{ "op": "link", "reference": "flotte:Job.session", "from": t.session, "to": t.session }]),
         ] {
-            let e = eid(t.k.order(who, &order));
-            assert!(
-                e == "flotte.managed" || e == "rights.denied",
-                "{order}: {e}"
-            );
+            assert_eq!(eid(t.k.order(who, &order)), "rights.denied", "{order}");
+            assert_eq!(past(who, &order), "flotte.managed", "{order}");
         }
     }
 }

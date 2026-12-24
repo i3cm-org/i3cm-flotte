@@ -212,7 +212,6 @@ flotte-ui-error-flotte-bad_account-reserved = This account is reserved and canno
 flotte-ui-error-flotte-bad_account-delegated = An agent a person invited cannot be bound.
 flotte-ui-error-flotte-bad_account-assign = An agent a person invited cannot be bound.
 flotte-ui-input-length = { $length } characters
-flotte-ui-write-blocked = Typing is blocked by a part you cannot write:
 flotte-ui-task = Task
 flotte-ui-schedule-resting = Schedule { $op } is resting after repeated failures. A tenant administrator resumes it (POST /v1/generators/{ $id }/resume).
 flotte-ui-tasks-outdated = tasks too old: tasks 0.7.0-alpha.11 or newer is required

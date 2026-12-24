@@ -63,18 +63,18 @@ export const profiles: (ProfileDef & { assign?: Assign })[] = [
     { sign: "+", art: ["read"], types: ["flotte:Session", "flotte:Screen"], room: "flotte" },
   ] },
   /** At an agent's room, assigned by `sharePane` (mode write): reads the snapshot and the jobs,
-   * types into the pane. The kernel's input route asks `write` on every type the session carries,
-   * so the profile writes the job parts too; `guard` refuses every write of them but the
-   * carrier's. */
+   * types into the pane. The kernel's input route asks `write` on the pane type alone
+   * (`flotte:Session`; the kernel's feature `pane-typed`), so the profile writes no job part.
+   * `guard` refuses every write of the session itself but the carrier's. */
   { name: "paneWriter", assign: "data", rights: [
     { sign: "+", art: ["read"], types: ["flotte:Session", "flotte:Screen", "flotte:Job", "flotte:ScreenJob"], room: "flotte" },
-    { sign: "+", art: ["write"], types: ["flotte:Session", "flotte:Job", "flotte:ScreenJob"], room: "flotte" },
+    { sign: "+", art: ["write"], types: ["flotte:Session"], room: "flotte" },
   ] },
   /** At an agent's room, assigned by `startSession` to whoever started the run: as paneWriter;
    * stops the session and passes the right on to people. */
   { name: "paneOwner", assign: "data", rights: [
     { sign: "+", art: ["read"], types: ["flotte:Session", "flotte:Screen", "flotte:Job", "flotte:ScreenJob"], room: "flotte" },
-    { sign: "+", art: ["write"], types: ["flotte:Session", "flotte:Job", "flotte:ScreenJob"], room: "flotte" },
+    { sign: "+", art: ["write"], types: ["flotte:Session"], room: "flotte" },
     { sign: "+", art: ["create"], types: ["flotte:ShareRight"], room: "flotte" },
   ] },
   /** At a fleet's room, assigned by `bindDrone` to the fleet's drone account: reads the fleet's

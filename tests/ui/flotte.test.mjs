@@ -259,7 +259,7 @@ test("an open task of the module shows as a mark at the tile, the detail and the
   assert.equal(q.querySelector(".flotte-task"), null);
 });
 
-test("a part another module put on the session blocks typing, and the page names it", async () => {
+test("who may not type gets no command lines, and no part of the session is blamed", async () => {
   const { p } = page({
     "POST /v1/modules/flotte/ops/overview": { body: overview(agent({ canScreen: true, canWrite: false, writeBlockedBy: ["tasks:Task"] })) },
     [`GET /v1/agents/${ACC}/pane`]: { body: { text: "x", ageSeconds: 1 } },
@@ -268,7 +268,7 @@ test("a part another module put on the session blocks typing, and the page names
   click(find(p, "data-agent", A1));
   await settle(); await settle();
   assert.equal(p.querySelector(".flotte-commands"), null, "no command lines");
-  assert.match(p.querySelector(".flotte-write-blocked").textContent, /tasks:Task/);
+  assert.doesNotMatch(p.querySelector(".flotte-detail").textContent, /tasks:Task|write-blocked/);
 });
 
 test("sessions shared outside the visible fleets come in a list of their own", async () => {
@@ -899,7 +899,7 @@ test("a fleet says which objects a schedule cannot write, after five minutes, an
 test("the hint at the pane says where input stays", async () => {
   const en = (await import("node:fs")).readFileSync("i3cm/i18n/en.ftl", "utf8");
   assert.match(en, /^flotte-ui-input-warning = Do not type secrets: input is kept in object versions and the audit trail\.$/m);
-  for (const key of ["flotte-ui-current-job", "flotte-ui-task", "flotte-ui-schedule-resting", "flotte-ui-tasks-outdated", "flotte-ui-schedule-error", "flotte-ui-schedule-more", "flotte-ui-schedule-overdue", "flotte-ui-write-blocked", "flotte-ui-input-length", "flotte-ScreenJob-name"]) {
+  for (const key of ["flotte-ui-current-job", "flotte-ui-task", "flotte-ui-schedule-resting", "flotte-ui-tasks-outdated", "flotte-ui-schedule-error", "flotte-ui-schedule-more", "flotte-ui-schedule-overdue", "flotte-ui-input-length", "flotte-ScreenJob-name"]) {
     assert.match(en, new RegExp(`^${key} = `, "m"), key);
   }
 });

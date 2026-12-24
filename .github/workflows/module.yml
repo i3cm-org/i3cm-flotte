@@ -122,6 +122,26 @@ jobs:
           node .i3cm-kernel/tools/typecat/typecat.mjs check .i3cm-kernel/types --module "$f" --module . --server none > "$RUNNER_TEMP/typecat.json" || true
           node tests/typecat/compare.mjs "$RUNNER_TEMP/typecat.json" ${{ github.ref_type == 'tag' && '--strict' || '' }}
 
+  features:
+    # minKernel does not tell apart the kernels 0.13.0 with and without what the module needs; the
+    # features of GET /v1/version do. Without pane-typed nobody could type into a pane.
+    name: kernel features
+    # public repository: GitHub-hosted runners only, never the self-hosted ones
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: i3cm-org/i3cm-base
+          ref: ${{ env.KERNEL_REF }}
+      - name: The kernel names the features the module needs
+        run: |
+          missing=0
+          for f in module-transactions pane-typed; do
+            grep -Eq "^ *\"$f\",$" crates/i3cm-api/src/lib.rs || { echo "::error::the kernel lacks the feature $f"; missing=1; }
+          done
+          exit $missing
+
   catalog:
     # The module's writes of tasks:Task follow the pinned tasks catalog (tests/catalog/check.mjs).
     name: catalog
@@ -180,7 +200,7 @@ jobs:
 
   release:
     # only for a version tag, and only once every check of the run has passed
-    needs: [kernel, ci, ui, typecat, catalog, package]
+    needs: [kernel, ci, ui, typecat, features, catalog, package]
     if: github.ref_type == 'tag' && github.event_name == 'push'
     uses: i3cm-org/.github/.github/workflows/release.yml@b52aea1ae3a13e04781df6f322322d20a4ed99de
     permissions:

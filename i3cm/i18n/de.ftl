@@ -212,7 +212,6 @@ flotte-ui-error-flotte-bad_account-reserved = Dieses Konto ist vorbehalten und l
 flotte-ui-error-flotte-bad_account-delegated = Einen Agenten, den eine Person eingeladen hat, bindet man nicht.
 flotte-ui-error-flotte-bad_account-assign = Einen Agenten, den eine Person eingeladen hat, bindet man nicht.
 flotte-ui-input-length = { $length } Zeichen
-flotte-ui-write-blocked = Tippen ist gesperrt durch einen Teil, den Sie nicht schreiben dürfen:
 flotte-ui-task = Aufgabe
 flotte-ui-schedule-resting = Der Zeitplan { $op } ruht nach wiederholten Fehlschlägen. Ein Mandantenadministrator setzt ihn fort (POST /v1/generators/{ $id }/resume).
 flotte-ui-tasks-outdated = tasks zu alt: tasks 0.7.0-alpha.11 oder neuer ist nötig

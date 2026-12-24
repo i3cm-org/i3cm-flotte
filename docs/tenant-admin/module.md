@@ -1,8 +1,8 @@
 # The module `flotte`: profiles and rights
 
-> **Version 0.8.0, before 1.0.** The module needs kernel 0.13.0 or later with the feature
-> `module-transactions` (not v0.13.0-alpha.1:
-> [check before you install](../operator/module-install.md)) and the module `tasks`
+> **Version 0.8.0, before 1.0.** The module needs kernel 0.13.0 or later with the features
+> `module-transactions` and `pane-typed` (`GET /v1/version`; not v0.13.0-alpha.1:
+> [check before you install](../operator/module-install.md)), and the module `tasks`
 > 0.7.0-alpha.11 or newer. What changed in this version, and how to upgrade from 0.7:
 > [../release-notes/0.8.0.md](../release-notes/0.8.0.md).
 
@@ -34,9 +34,9 @@ delete or freeze its objects, and no one but the
 module writes them, with two exceptions: whoever holds `write` on `tasks:Task` works on the task at
 an agent or fleet ([Tasks](#tasks)), and the agent's own account links its own session to itself
 (registering its pane). Not even a tenant administrator can make that link for it. `paneOwner`
-and `paneWriter` hold `write` on the session and on its two job parts only because the kernel's
-input route asks for it; a write of their own there is refused (`flotte.managed`). No profile of
-the module gives `history` on the job parts.
+and `paneWriter` hold `write` on the session only because the kernel's input route asks for it; a
+write of their own there is refused (`flotte.managed`). They read its two job parts and do not
+write them. No profile of the module gives `history` on the job parts.
 
 `fleetAdmin` alone is not enough to name accounts: the module checks that the fleet administrator
 can see the account named, with the kernel's rights.
@@ -76,12 +76,11 @@ both operations answer `flotte.bad_drone` or `flotte.bad_account`, which never s
   agent account, and only when the agent made that link itself. Without an account the detail
   says so; without a registration it says "not registered" and shows no pane.
 
-- **A part of another module on a session blocks typing.** The kernel's input route asks `write`
-  on every type the session carries. When someone attaches a part of another type to a session
-  (a task, or a part type of another module), nobody who does not write that type can type into
-  the pane. The page then says "Typing is blocked by a part you cannot write:" with the types the
-  caller can see. The module itself never attaches a task to a session. Have the part taken off
-  again, or give the people who type `write` on that type.
+- **Typing needs a kernel with the feature `pane-typed`.** Check it before you install this version:
+  `GET /v1/version` (no token needed) lists it under `features`. On a kernel without it nobody can
+  type into a pane that has had a job, not even who started the session: the input is refused with
+  `rights.denied` and nothing is typed. `minKernel` does not catch this. With the feature, a part of
+  another module on a session (a task, for example) no longer stops anyone from typing.
 
 ## What is kept of an input
 

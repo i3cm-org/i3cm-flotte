@@ -82,12 +82,12 @@ pub fn profile_rights(name: &str) -> Vec<(&'static [&'static str], &'static [&'s
         ],
         "flotte:paneViewer" => vec![(R, &["flotte:Session", "flotte:Screen"])],
         "flotte:paneWriter" => vec![
-            (R, &["flotte:Screen"]),
-            (RW, &["flotte:Session", "flotte:Job", "flotte:ScreenJob"]),
+            (R, &["flotte:Screen", "flotte:Job", "flotte:ScreenJob"]),
+            (RW, &["flotte:Session"]),
         ],
         "flotte:paneOwner" => vec![
-            (R, &["flotte:Screen"]),
-            (RW, &["flotte:Session", "flotte:Job", "flotte:ScreenJob"]),
+            (R, &["flotte:Screen", "flotte:Job", "flotte:ScreenJob"]),
+            (RW, &["flotte:Session"]),
             (C, &["flotte:ShareRight"]),
         ],
         "flotte:agent" => vec![(RW, &["flotte:Session"])],
@@ -552,6 +552,9 @@ pub struct World {
     /// some object still points to is refused (`object.referenced`). An assumption: no such kernel
     /// has been measured. Off, the references to a deleted account end with it, as in kernel 0.12
     pub protect: bool,
+    /// tests: a kernel without the feature `pane-typed`: its input route asks `write` on every
+    /// type the session carries
+    pub untyped_panes: bool,
     /// tests: objects the module's carrier does not read
     pub unseen: BTreeSet<String>,
     /// the module's schedules by operation
@@ -2976,7 +2979,7 @@ impl Kernel {
 
     /// `POST /v1/agents/{account}/pane/keys`, with the kernel's order of checks after the token:
     /// the body, the length of the input, the pane object (`pane.no_provider`, `pane.ambiguous`),
-    /// then `write` (`rights.denied`).
+    /// then `write` on the pane type (`rights.denied`).
     pub fn pane_keys(&self, caller: &str, account: &str, body: &Value) -> Result<Value, String> {
         let keys = body
             .get("keys")
@@ -2991,11 +2994,13 @@ impl Kernel {
         if self.w.borrow().attr(caller, "delegated") == json!(true) {
             return Err(json!({ "error_id": "rights.denied", "description": "rights.denied", "status": 404, "params": { "reason": "delegated" } }).to_string());
         }
-        if !self
-            .w
-            .borrow()
-            .may(caller, &session, "write@flotte:Session")
-        {
+        // `write` on the type the module declares as its pane, whatever parts the session carries
+        let asked = if self.w.borrow().untyped_panes {
+            "write"
+        } else {
+            "write@flotte:Session"
+        };
+        if !self.w.borrow().may(caller, &session, asked) {
             return Err(err("rights.denied", 404));
         }
         let enter = body.get("enter").and_then(Value::as_bool).unwrap_or(false);

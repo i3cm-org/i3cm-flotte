@@ -1931,6 +1931,9 @@ pub fn show_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, 
     Ok(out)
 }
 
+/// What typing into a pane takes: `write` on the type the module declares as its pane.
+const WRITE_SESSION: &str = "write@flotte:Session";
+
 pub fn send_keys(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
     let ctx = pane_target(caller, sys, p, &["agent", "object", "keys", "enter"])?;
     let session_id = ctx.session_id.as_str();
@@ -1954,7 +1957,8 @@ pub fn send_keys(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, 
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(bad_parameters("enter", "Give true or false.")),
     };
-    if !caller.may(session_id, "write")? {
+    // as the kernel's input route asks: the pane type alone, whatever else the session carries
+    if !caller.may(session_id, WRITE_SESSION)? {
         return Err(denied("write on the session"));
     }
     if let Err(b) = rules::check_keys(keys) {
@@ -2399,24 +2403,12 @@ fn session_entry(caller: &dyn Host, entry: &mut Value, sid: &str, s: &Value, t: 
     };
     entry["canStart"] = json!(holds(caller, &room, START_RIGHT).unwrap_or(false));
     entry["canShare"] = json!(can_share);
-    // asked as the kernel's input route asks: `write` on every type the session carries
-    let can_write = caller.may(sid, "write").unwrap_or(false);
-    entry["canWrite"] = json!(can_write);
-    // a part of another module on the session blocks typing for whoever does not write it: the
-    // types the caller sees
-    entry["writeBlockedBy"] = if can_write {
-        json!([])
-    } else {
-        json!(
-            s.get("types")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|t| t.get("type").and_then(Value::as_str).or(t.as_str()))
-                .filter(|t| !t.starts_with("flotte:"))
-                .collect::<Vec<_>>()
-        )
-    };
+    // asked as `sendKeys` asks: `write` on the session's own type, and never the agent's account
+    // at its own pane (it holds that right only to register the pane)
+    let own_pane = caller.me() == attr_str(s, SESSION, "accountId");
+    entry["canWrite"] = json!(!own_pane && caller.may(sid, WRITE_SESSION).unwrap_or(false));
+    // kept for callers of earlier versions: no part on the session blocks typing any more
+    entry["writeBlockedBy"] = json!([]);
     entry["canScreen"] = json!(screen_ok);
     // the job under way or the last one, for readers of the session's job part
     entry["job"] = match job::read(s, Part::Run) {
