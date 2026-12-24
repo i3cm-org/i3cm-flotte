@@ -184,8 +184,9 @@ refreshed when a removal takes longer than 4). A removal therefore begins up to 
   removes a home only for a removal, never because of an answer to a job.
 - **When the kernel's answer to the request for the lock gets lost,** the lock stands and nobody uses it.
   It runs out after 5 minutes and counts as an attempt, although nothing was tried.
-- **When the drone ends** in the middle of a removal, its lock runs out and counts as an attempt. A
-  removal is repeated safely: the pane host removes an agent under the same lock as a redemption,
+- **When the drone ends** in the middle of a removal, its lock runs out and counts as an attempt. So
+  does the lock of every removal it had left for a later round: it keeps those, 20 at most, until
+  the round ends. A removal is repeated safely: the pane host removes an agent under the same lock as a redemption,
   so a token a redemption wrote just before is removed with the home, and a redemption made
   earlier is refused afterwards.
 
