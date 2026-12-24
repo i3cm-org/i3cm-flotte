@@ -358,6 +358,17 @@ fn what_an_earlier_run_left_behind_is_rolled_back() {
     assert_eq!((state(&young), state(&other)), ("open", "open"));
 }
 
+/// The kernel's whole seconds can make the lifetime of a run's transaction a second longer.
+#[test]
+fn a_lifetime_rounded_by_a_second_is_a_runs_own() {
+    let f = f(1);
+    let state = |id: &str| f.k.w.borrow().txs[id].state;
+    let (rounded, longer) = (id_of(&begin(&f, 31)), id_of(&begin(&f, 32)));
+    f.k.advance(16_000);
+    f.run();
+    assert_eq!((state(&rounded), state(&longer)), ("rolledBack", "open"));
+}
+
 #[test]
 fn a_run_whose_time_is_up_before_it_begins_is_slow() {
     let f = f(2);

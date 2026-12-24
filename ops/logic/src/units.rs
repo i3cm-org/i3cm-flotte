@@ -425,8 +425,8 @@ fn clear(h: &dyn Host, now: i64) {
     {
         if let (Some(created), Some(deadline)) = (at(t, "created"), at(t, "deadline"))
             && now - created > LEFT_BEHIND_MS
-            // the kernel tells both in whole seconds
-            && (deadline - created - TTL_S * 1_000).abs() < 1_000
+            // the kernel tells both in whole seconds, each cut off: they can be a second further apart
+            && (deadline - created - TTL_S * 1_000).abs() <= 1_000
         {
             let _ = h.rollback_transaction(&crate::id_of(t));
         }
