@@ -1,15 +1,15 @@
 # The module `flotte`: profiles and rights
 
-> **Version 0.6.0, before 1.0.** The module needs kernel 0.12.8 or later and the module `tasks`
-> 0.7.0-alpha.11 or newer. What changed in this version, and how to upgrade from 0.5 or 0.4:
-> [../release-notes/0.6.0.md](../release-notes/0.6.0.md).
+> **Version 0.7.0, before 1.0.** The module needs kernel 0.13.0 or later and the module `tasks`
+> 0.7.0-alpha.11 or newer. What changed in this version, and how to upgrade from 0.6:
+> [../release-notes/0.7.0.md](../release-notes/0.7.0.md).
 
 This page is for tenant administrators and fleet administrators: who sees fleets, who starts
 sessions, who sees a pane and types into it.
 
 | Page | Content |
 |---|---|
-| this page | profiles, who may do what, passing a pane on, tasks, schedules, what is kept of an input, pages, agent accounts, delivering codes |
+| this page | profiles, who may do what, passing a pane on, tasks, schedules, failed removals, what is kept of an input, pages, agent accounts, delivering codes |
 | [../developer/module.md](../developer/module.md) | types and operations |
 | [../operator/drone.md](../operator/drone.md) | running the fleet's drone |
 
@@ -19,6 +19,7 @@ sessions, who sees a pane and types into it.
 |---|---|---|---|
 | `flotte:fleetAdmin` | by a tenant administrator, to people | the room `flotte` | sees every fleet; creates and retires fleets, binds drones, adds and removes agents, makes or links their accounts and issues codes for the accounts it sponsors; reads and works on the module's tasks |
 | `flotte:fleetOperator` | to people | a fleet's room, or the room `flotte` for every fleet | as viewer; reads and works on the module's tasks ([Tasks](#tasks)). Starts nothing and types nothing: give it together with `operator` or `fleetAdmin` |
+| `flotte:failureAdmin` | by a tenant administrator, to people | **the root room** | sees failed removals of agents in the kernel's failure list and tries them again ([Failed removals](#failed-removals)); nothing else. Assigned at the room `flotte` it does nothing |
 | `flotte:viewer` | to people (page "Profiles of flotte") | a fleet's room | sees the fleet, its agents and their sessions' states, not the panes |
 | `flotte:operator` | to people | a fleet's room | as viewer; starts and stops sessions |
 | `flotte:paneOwner` | by the module, to whoever started a session | the agent's room, for that run | reads the snapshot and the session's jobs, types, stops, passes the pane on |
@@ -26,7 +27,8 @@ sessions, who sees a pane and types into it.
 | `flotte:drone` | by the module, to the bound drone account | the fleet's room | the drone's operations |
 | `flotte:agent` | by the module, to the agent's own account (`createAccount`, `linkAccount`; for an account of another module only at its sponsor's request) | the agent's room | reads its session and registers its pane; every other write is refused |
 
-No profile of the module lets anyone grant, delete or freeze its objects, and no one but the
+Apart from `failureAdmin`, which resolves failures, no profile of the module lets anyone grant,
+delete or freeze its objects, and no one but the
 module writes them, with two exceptions: whoever holds `write` on `tasks:Task` works on the task at
 an agent or fleet ([Tasks](#tasks)), and the agent's own account links its own session to itself
 (registering its pane). Not even a tenant administrator can make that link for it. `paneOwner`
@@ -93,8 +95,10 @@ secrets: input is kept in object versions and the audit trail."
   versions. The kernel shows a part's attributes in earlier versions only to whoever reads the
   part type (`flotte:Job`) and also holds `history` on it. No profile of the module gives
   `history` there; a tenant administrator with every right has it.
-- **Stored answers.** The answer of `claimJob` hands the input to the drone, and the kernel stores
-  that answer under the call's `Idempotency-Key`, so that a repeated call gets it again.
+- **No stored answer.** The answer of `claimJob` hands the input to the drone, and the kernel does
+  not keep it. When that answer gets lost, the input is with nobody: the job fails with
+  `not_delivered`, and the page says that the input was possibly not typed. Look at the pane before
+  you type it again.
 - **Where there is another way, use it:** a redemption code goes sealed through "Deliver"
   ([Delivering a code](#delivering-a-code)), never through the pane.
 - **Who sees that something was typed.** Everyone who reads a session can wait on the module's
@@ -132,7 +136,7 @@ Fleet build: the drone does not answer since 2026-12-20T10:15Z
 | agent | `no token` | the account has no valid token, and the last code is older than 60 minutes | a code is redeemed, or a new code is issued |
 | agent | `token ends <date>` | the token ends within 14 days | a new code is redeemed |
 | agent | `profile ended` | the account's assignment of `flotte:agent` ended outside the module | `linkAccount` again |
-| agent being removed | `removal failed <time>` | wiping the agent's home failed for good | a fleet administrator removes the agent again |
+| agent being removed | `removal waiting since <time>` | the drone has not removed the agent's home for 30 minutes, and no failure says why: it does not run, is paused, does not reach the kernel, or ends during each removal ([../operator/drone.md](../operator/drone.md#removing-an-agents-home)) | the agent is gone, or the removal stands in the failure list ([Failed removals](#failed-removals)) |
 | fleet | `the drone does not answer since <time>` | a job of the fleet timed out because the drone never took it | the drone's next call |
 | fleet | `not started since <time>` (or `not started`) | the fleet was created more than 24 hours ago and its drone never registered | the drone registers, or the fleet is retired |
 
@@ -181,6 +185,25 @@ agent). The task follows within about three minutes; `code retried`, `no token` 
 within about three hours. The pages "Fleets" and "Manage fleets" show a mark "Task" with the
 subject at the agent or fleet, to whoever reads the task.
 
+## Failed removals
+
+An agent is gone only once its drone has removed the agent's home. When that has failed five times
+(about 15 minutes), the removal stands in the **failure list of the kernel**, under the context
+`flotte:jobs`. It is not a task: nothing in the fleet's rooms helps, someone must look at the
+drone's or the pane host's trouble and then say "Try again".
+
+- **Who may:** holders of `flotte:failureAdmin` **at the root room**, and tenant administrators.
+  The kernel looks at the right on failures at the root room only, so the profile does nothing
+  when it is assigned at the room `flotte`, and `fleetAdmin` never gives it. Whoever follows the
+  hint without the profile sees an empty list.
+- **What fleet administrators see:** the page "Manage fleets" shows at the agent since when it is
+  being removed, that the removal does not get on, or that it failed, with the time, the number of
+  attempts and the message. It has no button and reads the same for everyone.
+- **Discarding is refused** (`flotte.wipe_required`): the home would stay on the fleet, and the
+  agent would hang in `removing` for good. Removing the agent once more writes nothing.
+- The list shows the message and technical details, never the agent's name to someone who does not
+  read the session.
+
 ## Schedules
 
 The module runs three schedules as its own account. The kernel lists them as generators named
@@ -188,7 +211,7 @@ The module runs three schedules as its own account. The kernel lists them as gen
 
 | Schedule | When | Does |
 |---|---|---|
-| `tick` | every minute | ages jobs, closes what the drone never took or never reported, takes ended jobs off after a day, deletes removed agents, keeps the account marks on agents |
+| `tick` | every minute | ages jobs, closes what the drone never took or never reported, takes ended jobs off after a day, sees to it that every agent being removed has its removal waiting for the drone, keeps the account marks on agents |
 | `syncTasks` | every minute | attaches, updates and takes off the tasks, from what the module itself keeps |
 | `syncAccountTasks` | every hour at minute 30 | the same for agents whose account the module made, with the account's state from the kernel (code tried again, tokens) |
 
@@ -201,8 +224,7 @@ tasks module keeps refusing does not hold up the others for long, and the schedu
 three times in a row.
 
 **A resting schedule.** After three failed runs in a row the kernel lets a schedule rest. Only a
-tenant administrator resumes it; the module cannot. While `tick` rests, jobs do not age and
-removed agents are not deleted; while a task schedule rests, tasks neither appear nor disappear.
+tenant administrator resumes it; the module cannot. While `tick` rests, jobs do not age; while a task schedule rests, tasks neither appear nor disappear.
 
 - **Seeing it:** the page "Manage fleets" shows a warning to fleet administrators, with the
   schedule's name and the generator's id: `Schedule <op> is resting after repeated failures. A
@@ -303,6 +325,8 @@ own rights.
   another module the answer names it (`foreignAccount`), and the page says to remove it in the
   module that made it; otherwise it stays active. While a delivered code is being redeemed the
   removal waits (`flotte.enroll_pending`, at most a few minutes); a code not yet taken is dropped.
+  The agent itself goes within about a minute, when the drone has removed its home
+  ([Failed removals](#failed-removals) if it does not).
   The page asks before it removes.
 - **When the account cannot be deleted:** an account of the module that holds assignments or
   memberships outside the module's rooms (its sponsor can give it some) cannot be deleted by the

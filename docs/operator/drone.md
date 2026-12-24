@@ -1,8 +1,9 @@
 # The fleet drone (manual start)
 
-> **Version 0.6.0, before 1.0.** The drone needs kernel 0.12.8 or later and the module `flotte`
-> 0.5.0 or later: their job protocol is the same since 0.5.0, so module and drone can be upgraded
-> one after the other ([../release-notes/0.6.0.md](../release-notes/0.6.0.md#upgrade-from-05)).
+> **Version 0.7.0, before 1.0.** The drone needs kernel 0.13.0 or later and the module `flotte`
+> 0.7.0: the protocol of removals changed, so the module refuses older drones. Upgrade the kernel,
+> then the module, then the drone
+> ([../release-notes/0.7.0.md](../release-notes/0.7.0.md#upgrade-from-06)).
 > The drone is tested in CI between the kernel mock
 > (`tests/mock-kernel/`) and a real pane host.
 
@@ -71,8 +72,7 @@ token comes from a secret file.
    any more (`flotte.drone_outdated`) ends the drone with exit code 5. Errors other than that, a
    refused token, an unbound or a retired fleet are tried again.
 3. Follows **two event streams**, one per filter, each on a thread of its own: `flotte:jobs` for
-   the sessions with an open job (start, stop, input, wiping an agent's home, redeeming a
-   delivered code) and `flotte:screenJobs` for the sessions with an open snapshot job. So a
+   the sessions with an open job (start, stop, input, redeeming a delivered code) and `flotte:screenJobs` for the sessions with an open snapshot job. So a
    snapshot never waits for a job. For each filter it takes the head of the event stream without
    waiting, reads every session with open work, then waits for new ones after that head (long
    poll, 30 s). So jobs ordered while the drone was down or restarting are taken within seconds
@@ -98,15 +98,20 @@ token comes from a secret file.
    - **A version conflict.** When the kernel answers `version.changed` (the session was written
      between reading and claiming, by a state report for example), the drone reads the session
      and tries again, up to three times per call.
-   - Everything the drone keeps of a job (an enrolment waiting for its turn, a wipe it tries
-     again) is kept by session, part and number. Before it tries such a job again it reads the
-     session, and drops the job without a report when the part carries another one by then.
+   - An enrolment waiting for its turn is kept by session, part and number. Before the drone takes
+     it up it reads the session, and drops the job without a report when the part carries another
+     one by then.
+   - **A lost answer to a claim.** The kernel does not keep the answer of `claimJob` (it carries
+     the input or the sealed code). When the answer gets lost on its way, the repeated claim gets
+     `idempotency.secret_result`: the drone carries out a start or a stop all the same, and reports
+     an input or an enrolment as `not_delivered`, because it typed and redeemed nothing.
 5. **Reconciles every 60 s** (`I3CM_FLOTTE_RECONCILE_S`), whatever the event streams said: it
    reads both filters whole and carries out what is open and not in hand already, so a job it
    missed waits a minute at most. Then it reads its fleet. When the fleet is marked `stopped`, it
    calls `registerDrone` again with the values of its start. That happens after an upgrade of the
    module, which stops every running fleet until its drone has registered again. A failure is
-   logged once per error id and tried again at the next reconcile.
+   logged once per error id and tried again at the next reconcile. Last it carries out up to five
+   removals of agents ([below](#removing-an-agents-home)).
 6. Reads the pane host's listing every 2 s and reports a session's state once it has held for 3 s,
    with a snapshot when the session waits for a person. The kernel limits reports per session; the
    drone keeps only the newest state while it waits.
@@ -148,23 +153,51 @@ drone's key, and the module leaves a job `enroll`. The drone:
     was sent: `redeem_timeout`. The outcome is open: the code may have been redeemed and the
     token lost, so the module drops the code and the sponsor issues a new one if needed;
   - a code it cannot open: `stale_key`;
+  - the answer to its claim got lost, so it has no code: `not_delivered`; the code is kept and can
+    be delivered again;
   - the request did not reach the pane host, it answered 5xx, or it took the request too late
     (`stale`; the code was not used): `host_down`;
   - any other refusal of the pane host (4xx): `rejected`.
 
-### Wiping a removed agent
+### Removing an agent's home
 
-For a job `wipe` (from `removeAgent`) the drone has the pane host remove the agent's tmux server,
-home and slot; an agent the pane host does not know counts as wiped. When the pane host cannot do
-it now (not reachable, held, failing with 5xx, or the drone waits 15 s after a failure of the pane
-host), the job stays claimed and the drone tries again every few seconds, for up to 9 minutes
-after the claim, within the time the module still takes a late report; then it reports
-`host_down`. A wipe that failed for good stays on the agent's session and becomes a task
-(`removal failed`) until a fleet administrator removes the agent again. A wipe is repeated safely: the pane host removes an agent under the same lock as a
-redemption, so a token a redemption wrote just before is removed with the home, and a redemption
-made earlier is refused afterwards. The drone keeps such wipes only in memory: after a restart the
-job ages in the kernel (`unknown`); ten minutes after the claim it counts as failed, becomes the
-same task, and removing the agent again writes a new wipe.
+After `removeAgent` the agent's session carries work the kernel counts
+([../developer/module.md](../developer/module.md#removing-an-agent)). At each reconcile the drone
+takes up to five such removals, one after the other, each with a lock of its own (5 minutes,
+refreshed when a removal takes longer than 4). A removal therefore begins up to 60 s after
+`removeAgent`.
+
+- **It has the pane host remove** the agent's tmux server, home and slot. An agent the pane host does
+  not know counts as removed. Then it tells the module, which deletes the session and the agent.
+- **When that fails** it reports the attempt to the kernel and lets go; it does not try again by
+  itself. The kernel gives the removal out again after 60, 120, 240 and 480 s. After the fifth failed
+  attempt, about 15 minutes, or at once when the pane host refuses the request as invalid, the
+  removal stands in the kernel's **failure list** (context `flotte:jobs`), and the page "Manage
+  fleets" says "Removal failed".
+- **To try it again,** remove the cause, then "Try again" in the failure list. That takes the profile
+  `flotte:failureAdmin` at the root room, or a tenant administrator
+  ([../tenant-admin/module.md](../tenant-admin/module.md#failed-removals)).
+- **When the drone ends** in the middle of a removal, its lock runs out and counts as an attempt. A
+  removal is repeated safely: the pane host removes an agent under the same lock as a redemption,
+  so a token a redemption wrote just before is removed with the home, and a redemption made
+  earlier is refused afterwards.
+
+**"removal waiting since …"** as a task at an agent means that a removal has waited for 30 minutes
+and no failure says why. The drone is not at it: it does not run, it is paused in the kernel, it
+does not reach the kernel, or it ends in the middle of each removal. Look at the fleet on the page
+"Manage fleets" and at the drone's log.
+
+| Message in the failure list | Look at |
+|---|---|
+| `pane host unreachable` | the pane host runs, and the drone reaches its socket; a removal that takes longer than 12 s counts as this too, and the next attempt finds the home gone |
+| `pane host could not remove the home` | the pane host's log: the file system of the homes, or tmux |
+| `pane host refused the removal` | versions of drone and pane host that do not fit together |
+| `module refused the report` | the home is gone, the kernel or the module refused to delete the session; the drone's log names the error id |
+| `the lock expired before the work was done` | the drone ended or hung during the removal |
+
+**A fleet whose drone never comes back** keeps its agents `removing`: nobody else can say that the
+homes are gone. The failure cannot be discarded either. Start a drone 0.7.0 for that fleet, with a
+pane host that knows no such agents, to end them.
 
 On SIGTERM a running redemption is abandoned: the drone does not wait, the job stays claimed and
 ages in the kernel, and the pane host's enrolment tool still runs to its end (at most 30 s).

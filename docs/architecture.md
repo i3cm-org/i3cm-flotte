@@ -168,7 +168,7 @@ hashes of the screen before and after.
 > **In development, not released.** This section describes the specified
 > design of the `flotte` module of i3cm. Nothing in it is part of 0.3.0, names
 > and details may change, and no release date is promised. Built so far for
-> kernel 0.12.8, and tested against a kernel mock and a live kernel 0.12.8:
+> kernel 0.13.0, and tested against a kernel mock (0.5.0 also against a live kernel 0.12.8):
 > the module's pane host (one tmux server per agent, every pane call bound to the
 > exact pane the caller saw, still without a uid per agent;
 > [developer/panehost-api.md](developer/panehost-api.md)); the module's types, operations
