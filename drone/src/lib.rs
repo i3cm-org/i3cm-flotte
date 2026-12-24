@@ -397,18 +397,23 @@ pub fn is_conflict(error_id: &str) -> bool {
 
 /// What the drone keeps of the jobs it works on: the ones in hand (never twice at once), the last
 /// one claimed or reported per session and part (a late read of it as open is not taken again),
-/// and the rounds of reading a session again after a conflict.
+/// the rounds of reading a session again after a conflict, and the removals in hand. A job and the
+/// removal of one agent are never in hand together: a start would make the home again that the
+/// removal takes away.
 #[derive(Debug, Default)]
 pub struct Book {
     busy: BTreeSet<Slot>,
     taken: BTreeMap<(String, Part), (i64, String)>,
     conflicts: BTreeMap<String, u32>,
+    removing: BTreeSet<String>,
 }
 
 impl Book {
-    /// Takes the job in hand; false when it is in hand already or was taken before.
+    /// Takes the job in hand; false when it is in hand already or was taken before, or when the
+    /// removal of the session's agent is in hand.
     pub fn begin(&mut self, k: &JobKey) -> bool {
         if self.busy.contains(&k.slot())
+            || self.removing.contains(&k.session)
             || self.taken.get(&(k.session.clone(), k.part))
                 == Some(&(k.seq, k.requested_at.clone()))
         {
@@ -420,6 +425,16 @@ impl Book {
 
     pub fn end(&mut self, k: &JobKey) {
         self.busy.remove(&k.slot());
+    }
+
+    /// Takes the removal at a session in hand; false while a job of that session is in hand, also one
+    /// the module has closed meanwhile.
+    pub fn begin_removal(&mut self, session: &str) -> bool {
+        !self.busy.iter().any(|(s, _, _)| s == session) && self.removing.insert(session.to_string())
+    }
+
+    pub fn end_removal(&mut self, session: &str) {
+        self.removing.remove(session);
     }
 
     /// The job was claimed (or, a snapshot, reported).
@@ -456,6 +471,15 @@ pub enum Next {
     Done,
     /// the job was replaced: read the session again
     Reread,
+}
+
+/// What becomes of the lock on a removal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Wiped {
+    /// carried out, or an attempt reported: the lock is gone, given back or left to run out
+    Settled,
+    /// nothing was done or nothing is left to do: the lock is given back at the end of the round
+    LeftAlone,
 }
 
 /// The answer to a claim or report.
@@ -780,6 +804,18 @@ fn is_auth(e: &Error) -> bool {
 struct InHand<'a> {
     book: &'a Mutex<Book>,
     key: JobKey,
+}
+
+/// Takes a removal in hand for as long as it lives.
+struct RemovalInHand<'a> {
+    book: &'a Mutex<Book>,
+    session: &'a str,
+}
+
+impl Drop for RemovalInHand<'_> {
+    fn drop(&mut self) {
+        lock(self.book).end_removal(self.session);
+    }
 }
 
 impl Drop for InHand<'_> {
@@ -1281,7 +1317,10 @@ impl Drone {
                     Some(c) => (text(&c, "session"), text(&c, "account")),
                     // the answer got lost: the session names its account itself
                     None => match self.read_session(session) {
-                        Ok(Some(s)) => (session.clone(), attr_str(&s, SESSION, "accountId")),
+                        // the agent may be being removed since: its home is not made again
+                        Ok(Some(s)) if attr(&s, WIPE_JOB, "wipeRequestedAt").is_none() => {
+                            (session.clone(), attr_str(&s, SESSION, "accountId"))
+                        }
                         _ => return self.report(key, Self::failed(NOT_DELIVERED)),
                     },
                 };
@@ -1526,21 +1565,30 @@ impl Drone {
     /// Carries out the removals that wait, one after the other, each with a lock of its own: a
     /// lock that runs out counts an attempt only at the session the drone was at. The kernel
     /// leaves out what is in its waiting time or failed for good, and gives a paused drone nothing.
+    /// What the drone leaves alone without reporting an attempt stays locked until the round ends:
+    /// given free at once, the kernel would hand it out again as the next one.
     pub fn run_wipes(&self) {
+        let mut left: Vec<Granted> = Vec::new();
         for _ in 0..WIPES_PER_RECONCILE {
             let r = self.with_token(|| self.client.lock_by_filter(WIPES_FILTER, 1, WIPE_LOCK_S));
-            match r {
-                Ok(granted) if granted.is_empty() => return,
-                Ok(granted) => {
-                    for g in &granted {
-                        self.holding(&g.lock, || self.wipe(g));
-                    }
-                }
+            let granted = match r {
+                Ok(granted) if granted.is_empty() => break,
+                Ok(granted) => granted,
                 Err(e) => {
                     log(&format!("removals: {e}"));
-                    return;
+                    break;
+                }
+            };
+            for g in granted {
+                let mut after = Wiped::Settled;
+                self.holding(&g.lock, || after = self.wipe(&g));
+                if after == Wiped::LeftAlone {
+                    left.push(g);
                 }
             }
+        }
+        for g in &left {
+            self.release(g);
         }
     }
 
@@ -1565,29 +1613,40 @@ impl Drone {
     }
 
     /// One removal under its lock: has the pane host remove the agent's home and reports it to
-    /// the module, or the failed attempt to the kernel.
-    fn wipe(&self, g: &Granted) {
+    /// the module, or the failed attempt to the kernel. While a job of the agent is still in hand
+    /// the removal waits for a later round, whatever the module says of that job by now.
+    fn wipe(&self, g: &Granted) -> Wiped {
         let session = &g.object;
+        if !lock(&self.book).begin_removal(session) {
+            log(&format!(
+                "removal {session}: a job of the agent still runs; later"
+            ));
+            return Wiped::LeftAlone;
+        }
+        let _in_hand = RemovalInHand {
+            book: &self.book,
+            session,
+        };
         // what cannot be read cannot be judged: the lock runs out and counts as an attempt
         let read = match self.read_session(session) {
             Ok(Some(s)) => s,
-            Ok(None) => return self.release(g),
+            Ok(None) => return Wiped::LeftAlone,
             Err(e) => {
                 log(&format!("removal {session}: {e}"));
-                return;
+                return Wiped::Settled;
             }
         };
         let Some(requested_at) = attr(&read, WIPE_JOB, "wipeRequestedAt").map(text_of) else {
-            return self.release(g);
+            return Wiped::LeftAlone;
         };
         let Some(agent) = self.agent_of(session) else {
             log(&format!("removal {session}: agent not readable"));
-            return;
+            return Wiped::Settled;
         };
         // while the client cools down after a failure of the pane host the call fails at once
         if let Err(f) = wipe_try(self.host.remove(&agent.name)) {
             self.wipe_failed(g, &f);
-            return;
+            return Wiped::Settled;
         }
         let key = idempotency_key(&["flotte", "reportWipe", session, &requested_at]);
         let r = self.op_with(
@@ -1600,21 +1659,21 @@ impl Drone {
             Ok(_) => {
                 log(&format!("removal {session}: done"));
                 lock(&self.agents).remove(session);
-                return;
+                return Wiped::Settled;
             }
             Err(e) => e,
         };
         log(&format!("removal {session}: {e}"));
         match e.error_id() {
             // no removal hangs there any more
-            "flotte.job_closed" => self.release(g),
+            "flotte.job_closed" => return Wiped::LeftAlone,
             // the lock ran out and someone else holds the session
             "lock.held" => {}
             // reported already, or a refusal the kernel hides: the session tells which
             _ if status_of(&e) == Some(404) => match self.read_session(session) {
                 Ok(None) => {
                     lock(&self.agents).remove(session);
-                    self.release(g);
+                    return Wiped::LeftAlone;
                 }
                 Ok(Some(_)) => self.report_refused(g, &e),
                 // nobody knows whether it is done: no report, no release
@@ -1622,6 +1681,7 @@ impl Drone {
             },
             _ => self.report_refused(g, &e),
         }
+        Wiped::Settled
     }
 
     fn report_refused(&self, g: &Granted, e: &Error) {
@@ -2312,7 +2372,14 @@ mod tests {
     struct Script {
         /// sessions whose removal is due, handed out one per lock
         due: Vec<String>,
+        /// a removal stays due until it is reported, and is handed out while nobody holds it
+        stays_due: bool,
+        held: BTreeSet<String>,
         gone: BTreeSet<String>,
+        /// the module has closed every job: a report of one is refused
+        jobs_closed: bool,
+        /// the kernel does not give the answer to a claim again
+        claims_lost: bool,
         /// the next answers of `reportWipe`; then success
         reports: Vec<(u16, &'static str)>,
         /// the next answers of `fail`; then a counted attempt
@@ -2329,10 +2396,15 @@ mod tests {
             let body = r.body.clone();
             self.seen.push(r);
             if line == "POST /v1/locks" {
-                if self.due.is_empty() {
+                let Some(i) = self.due.iter().position(|s| !self.held.contains(s)) else {
                     return (200, json!({ "lock": null, "objects": [], "expires": null }));
-                }
-                let s = self.due.remove(0);
+                };
+                let s = if self.stays_due {
+                    self.held.insert(self.due[i].clone());
+                    self.due[i].clone()
+                } else {
+                    self.due.remove(i)
+                };
                 let lock = format!("lk-{s}");
                 return (
                     200,
@@ -2358,12 +2430,23 @@ mod tests {
                     .collect();
                 return (200, json!({ "objects": objects, "missing": [] }));
             }
+            if let Some(s) = line.strip_prefix("DELETE /v1/locks/lk-") {
+                self.held.remove(s);
+                return (200, json!({}));
+            }
+            if line.ends_with("/ops/claimJob") && self.claims_lost {
+                return refused(409, SECRET_RESULT);
+            }
+            if line.ends_with("/ops/reportJob") && self.jobs_closed {
+                return refused(409, "flotte.job_closed");
+            }
             if line.ends_with("/ops/reportWipe") {
                 if !self.reports.is_empty() {
                     let (status, id) = self.reports.remove(0);
                     return refused(status, id);
                 }
                 let s = body["session"].as_str().unwrap().to_string();
+                self.due.retain(|x| !self.stays_due || *x != s);
                 self.gone.insert(s);
                 return (200, json!({ "agent": "a", "removed": true }));
             }
@@ -2626,7 +2709,7 @@ mod tests {
                 "no removal hangs there",
                 (409, "flotte.job_closed"),
                 false,
-                vec![LOCKS, REPORT, release, LOCKS],
+                vec![LOCKS, REPORT, LOCKS, release],
             ),
             (
                 "the lock is someone else's",
@@ -2679,7 +2762,7 @@ mod tests {
             ..due(&["s1"])
         };
         let seen = wipes(script, &socket, &["s1"]);
-        assert_eq!(lines(&seen), [LOCKS, release, LOCKS]);
+        assert_eq!(lines(&seen), [LOCKS, LOCKS, release]);
         assert_eq!(lock(&asked).len(), 2, "the pane host is not asked");
     }
 
@@ -2709,6 +2792,103 @@ mod tests {
         let many = ["s1", "s2", "s3", "s4", "s5", "s6"];
         let seen = wipes(due(&many), &socket, &many);
         assert_eq!(lines(&seen).iter().filter(|l| **l == LOCKS).count(), 5);
+    }
+
+    /// What the drone leaves alone is not handed out again in the same round, and the removals
+    /// behind it are carried out.
+    #[test]
+    fn a_removal_left_alone_holds_up_no_other() {
+        let (socket, asked) = pane_host(vec![(200, "")], Duration::ZERO);
+        let script = Script {
+            stays_due: true,
+            gone: BTreeSet::from(["s1".to_string()]),
+            ..due(&["s1", "s2"])
+        };
+        let seen = wipes(script, &socket, &["s1", "s2"]);
+        assert_eq!(
+            lines(&seen),
+            [LOCKS, LOCKS, REPORT, LOCKS, "DELETE /v1/locks/lk-s1"]
+        );
+        assert_eq!(lock(&asked).len(), 1);
+    }
+
+    /// A start still in hand keeps the home of its agent, also when the module has closed that
+    /// start; the answer to its report removes nothing. A later round removes the home.
+    #[test]
+    fn a_removal_waits_for_the_start_in_hand() {
+        let (socket, asked) = pane_host(
+            vec![(409, "pane_changed"), (200, "")],
+            Duration::from_millis(700),
+        );
+        let (base, shared) = kernel(Script {
+            stays_due: true,
+            jobs_closed: true,
+            ..due(&[S])
+        });
+        let d = drone_at(&base, &socket, &[S]);
+        let start = session(Some((1, "open", "start", "t")), None);
+        std::thread::scope(|s| {
+            s.spawn(|| d.handle_session(&start, &[Part::Run]));
+            for _ in 0..200 {
+                if !lock(&asked).is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            d.run_wipes();
+            assert_eq!(
+                *lock(&asked),
+                ["POST /v1/sessions"],
+                "the start is not done"
+            );
+        });
+        assert_eq!(*lock(&asked), ["POST /v1/sessions"]);
+        let calls = |line: &str| {
+            let seen = &lock(&shared).seen;
+            seen.iter().filter(|s| s.line == line).count()
+        };
+        let report_job = "POST /v1/modules/flotte/ops/reportJob";
+        assert_eq!((calls(report_job), calls(REPORT)), (1, 0));
+        assert_eq!(calls(&format!("DELETE /v1/locks/lk-{S}")), 1);
+        d.run_wipes();
+        assert_eq!(
+            *lock(&asked),
+            ["POST /v1/sessions", "DELETE /v1/agents/alpha"]
+        );
+        assert_eq!(calls(REPORT), 1);
+    }
+
+    /// The other way round: no job of an agent begins while its removal is in hand.
+    #[test]
+    fn a_job_and_a_removal_of_one_agent_are_never_in_hand_together() {
+        let mut b = Book::default();
+        let k = key(Part::Run, 1, "t1");
+        assert!(b.begin(&k));
+        assert!(!b.begin_removal(S));
+        assert!(b.begin_removal("another"));
+        b.end(&k);
+        assert!(b.begin_removal(S));
+        assert!(!b.begin(&key(Part::Run, 2, "t2")));
+        b.end_removal(S);
+        assert!(b.begin(&key(Part::Run, 2, "t2")));
+    }
+
+    /// The claim's answer got lost, and the agent is being removed by now: its home is not made
+    /// again.
+    #[test]
+    fn a_start_whose_claim_got_lost_makes_no_home_at_a_removal() {
+        let (socket, asked) = pane_host(Vec::new(), Duration::ZERO);
+        let (base, _) = kernel(Script {
+            claims_lost: true,
+            jobs_closed: true,
+            ..Script::default()
+        });
+        let d = drone_at(&base, &socket, &[S]);
+        d.handle_session(
+            &session(Some((1, "open", "start", "t")), None),
+            &[Part::Run],
+        );
+        assert!(lock(&asked).is_empty());
     }
 
     #[test]
