@@ -161,7 +161,11 @@ pub const OPERATIONS: &[OpDef] = &[
     op("sendKeys", true, true, false),
     op("sharePane", true, true, true),
     op("unsharePane", true, true, true),
-    op("claimJob", true, true, false),
+    OpDef {
+        // the answer carries the input or the sealed code: the kernel never keeps it
+        secret_result: true,
+        ..op("claimJob", true, true, false)
+    },
     op("reportJob", true, true, false),
     op("reportState", true, true, false),
     OpDef {

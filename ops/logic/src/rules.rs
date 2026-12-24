@@ -110,6 +110,7 @@ pub const JOB_ERRORS: &[&str] = &[
     "token_lost",
     "rate_limited",
     "redeem_timeout",
+    "not_delivered",
 ];
 
 // ---------------------------------------------------------------------------------------------
@@ -129,6 +130,7 @@ pub const ENROLL_ERRORS: &[&str] = &[
     "rejected",
     "drone_timeout",
     "redeem_timeout",
+    "not_delivered",
 ];
 /// The longest sealed code (Base64 characters).
 pub const MAX_SEALED: usize = 512;
@@ -141,12 +143,13 @@ pub const ENROLL_GAP_MS: i64 = 15_000;
 pub const ENROLL_OPEN_TIMEOUT_MS: i64 = OPEN_TIMEOUT_MS + MAX_AGENTS_LIMIT * ENROLL_GAP_MS;
 
 /// Whether a failed enrolment leaves the sealed code in place, to be delivered again
-/// (`deliverCode` without `sealed`): the code was surely not used. After a timeout of the drone
-/// nobody knows, and the code goes.
+/// (`deliverCode` without `sealed`): the code was not used. After a timeout of the drone nobody
+/// knows, and the code goes. With `not_delivered` the drone that reports never saw the code; only a
+/// second process of the same drone can have used it, and then the next delivery is refused.
 pub fn code_stays(error: &str) -> bool {
     matches!(
         error,
-        "host_down" | "not_writable" | "rate_limited" | "rejected"
+        "host_down" | "not_writable" | "rate_limited" | "rejected" | "not_delivered"
     )
 }
 

@@ -149,7 +149,7 @@ export class Job {
   /** Characters of the input of `keys`, and when it was given: what stays of an input. */
   jobInputLength?: Int;
   jobInputAt?: DateTime;
-  jobError?: Enum<"pane_changed" | "host_down" | "rejected" | "not_running" | "drone_timeout" | "stale_key" | "code_expired" | "wrong_account" | "not_writable" | "token_lost" | "rate_limited" | "redeem_timeout">;
+  jobError?: Enum<"pane_changed" | "host_down" | "rejected" | "not_running" | "drone_timeout" | "stale_key" | "code_expired" | "wrong_account" | "not_writable" | "token_lost" | "rate_limited" | "redeem_timeout" | "not_delivered">;
   /** The account (an id) that asked for the job; a text, never a reference. */
   jobRequester?: string;
   // before 0.6.0, for the upgrade only, never linked
@@ -179,7 +179,7 @@ export class ScreenJob {
   screenClosedAt?: DateTime;
   /** The session's pane when the job was written: the drone takes the snapshot of this pane. */
   screenPaneRef?: string;
-  screenError?: Enum<"pane_changed" | "host_down" | "rejected" | "not_running" | "drone_timeout" | "stale_key" | "code_expired" | "wrong_account" | "not_writable" | "token_lost" | "rate_limited" | "redeem_timeout">;
+  screenError?: Enum<"pane_changed" | "host_down" | "rejected" | "not_running" | "drone_timeout" | "stale_key" | "code_expired" | "wrong_account" | "not_writable" | "token_lost" | "rate_limited" | "redeem_timeout" | "not_delivered">;
   /** The account (an id) that asked for the snapshot; a text, never a reference. */
   screenRequester?: string;
   // before 0.6.0, for the upgrade only, never linked

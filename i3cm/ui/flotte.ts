@@ -269,12 +269,12 @@ export async function seal(sealKey: string, agent: string, code: string): Promis
 }
 
 /** Enrolment errors after which the sealed code is kept and can be delivered again. */
-export const DELIVER_AGAIN = ["host_down", "not_writable", "rate_limited", "rejected"];
+export const DELIVER_AGAIN = ["host_down", "not_writable", "rate_limited", "rejected", "not_delivered"];
 
 /** Enrolment errors the page explains in its own words. */
 const ENROLL_ERRORS = [
   "stale_key", "code_expired", "host_down", "wrong_account", "not_writable", "token_lost",
-  "rate_limited", "rejected", "drone_timeout", "not_joined", "outcome_unknown",
+  "rate_limited", "rejected", "drone_timeout", "not_joined", "outcome_unknown", "not_delivered",
 ];
 
 /** Whether a code can be delivered to an agent now: its session is stopped or exited, the fleet

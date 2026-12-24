@@ -45,6 +45,8 @@
 //!     `times: 0` clears the hooks of `op`.
 //!   - `POST /mock/fail-ops {"op", "error_id", "status", "times"}`: the next calls of `op` are
 //!     refused with that error, without running.
+//!   - `POST /mock/lose-answers {"op", "times"}`: the next successful calls of `op` run, but their
+//!     answer gets lost on the way (`502`), so that the caller repeats them.
 //!   - `POST /mock/delay-ops {"op", "ms", "times"}`: the next calls of `op` wait that long before
 //!     they run (outside the lock: other requests go on meanwhile).
 //!   - `POST /mock/mute-events {"on"}`: long polls answer no events (their cursor stays).
@@ -120,6 +122,8 @@ struct State {
     hooks: Vec<Hook>,
     /// refusals of the next calls of an operation: op → (error id, status, times)
     fail_ops: BTreeMap<String, (String, u16, u32)>,
+    /// answers of the next calls of an operation that get lost after it ran: op → times
+    lose_answers: BTreeMap<String, u32>,
     /// waits before the next calls of an operation: op → (ms, times)
     delays: BTreeMap<String, (u64, u32)>,
     /// long polls answer no events
@@ -482,6 +486,12 @@ fn control(s: &mut State, req: &Request, p: &[&str]) -> Response {
                 .insert(op.clone(), (str_of("error_id"), status, times));
             ok(json!({ "op": op, "times": times }))
         }
+        ("POST", "lose-answers") => {
+            let op = str_of("op");
+            let times = b.get("times").and_then(Value::as_u64).unwrap_or(1) as u32;
+            s.lose_answers.insert(op.clone(), times);
+            ok(json!({ "op": op, "times": times }))
+        }
         ("POST", "delay-ops") => {
             let op = str_of("op");
             let times = b.get("times").and_then(Value::as_u64).unwrap_or(1) as u32;
@@ -660,6 +670,13 @@ fn run_op(s: &mut State, req: &Request, who: &str, op: &str, key: Option<String>
     {
         let kept = if secret { Value::Null } else { r.body.clone() };
         s.replay.insert((who, k), (r.status, kept));
+    }
+    if r.status == 200
+        && let Some(n) = s.lose_answers.get_mut(op)
+        && *n > 0
+    {
+        *n -= 1;
+        return refuse(502, "gateway.lost", "the answer got lost (test control)");
     }
     r
 }
@@ -951,6 +968,7 @@ fn main() {
         fail_lists: None,
         hooks: Vec::new(),
         fail_ops: BTreeMap::new(),
+        lose_answers: BTreeMap::new(),
         delays: BTreeMap::new(),
         mute_events: false,
         ops_log: Vec::new(),

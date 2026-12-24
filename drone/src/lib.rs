@@ -372,6 +372,12 @@ pub fn after_version_changed(
     }
 }
 
+/// The kernel's answer to a repeated call whose answer it does not keep (`claimJob` carries the
+/// input or the sealed code): the call went through, the answer is gone.
+pub const SECRET_RESULT: &str = "idempotency.secret_result";
+/// The outcome of a job whose claim's answer got lost: this drone carried nothing out.
+pub const NOT_DELIVERED: &str = "not_delivered";
+
 /// Whether an error says that the job was replaced under the drone.
 pub fn is_conflict(error_id: &str) -> bool {
     matches!(error_id, "flotte.job_taken" | "flotte.job_closed")
@@ -444,6 +450,8 @@ pub enum Next {
 #[derive(Debug)]
 enum Answer {
     Ok(Value),
+    /// an earlier call with the same key went through, and its answer is not given again
+    Lost,
     Conflict,
     Failed,
 }
@@ -1018,6 +1026,11 @@ impl Drone {
                     log(&format!("{op} {key}: {}", e.error_id()));
                     return Answer::Conflict;
                 }
+                Err(e) if e.error_id() == SECRET_RESULT => {
+                    log(&format!("{op} {key}: the answer got lost"));
+                    lock(&self.book).succeeded(&key.session);
+                    return Answer::Lost;
+                }
                 Err(e) if e.error_id() == "version.changed" => {
                     let read = self
                         .read_session(&key.session)
@@ -1047,12 +1060,18 @@ impl Drone {
         }
     }
 
-    /// Claims a job; the claim's answer, or what to do instead.
-    fn claim(&self, key: &JobKey) -> Result<Value, Next> {
+    /// Claims a job; the claim's answer, or what to do instead. `None`: the job is claimed, but
+    /// the answer got lost on its way. The kernel never gives it again (it carries the input or
+    /// the sealed code), so nothing is typed and nothing redeemed.
+    fn claim(&self, key: &JobKey) -> Result<Option<Value>, Next> {
         match self.job_call("claimJob", key, key.claim_body(), &key.claim_key()) {
             Answer::Ok(v) => {
                 lock(&self.book).taken(key);
-                Ok(v)
+                Ok(Some(v))
+            }
+            Answer::Lost => {
+                lock(&self.book).taken(key);
+                Ok(None)
             }
             Answer::Conflict => Err(Next::Reread),
             Answer::Failed => Err(Next::Done),
@@ -1078,7 +1097,7 @@ impl Drone {
                 Next::Done
             }
             Answer::Conflict => Next::Reread,
-            Answer::Failed => Next::Done,
+            Answer::Lost | Answer::Failed => Next::Done,
         }
     }
 
@@ -1183,8 +1202,16 @@ impl Drone {
                     Err(n) => return n,
                 };
                 // ids of the kernel, no secrets: the agent registers its pane with them
-                let text = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-                let (sid, account) = (text("session"), text("account"));
+                let text =
+                    |c: &Value, k: &str| c.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                let (sid, account) = match c {
+                    Some(c) => (text(&c, "session"), text(&c, "account")),
+                    // the answer got lost: the session names its account itself
+                    None => match self.read_session(session) {
+                        Ok(Some(s)) => (session.clone(), attr_str(&s, SESSION, "accountId")),
+                        _ => return self.report(key, Self::failed(NOT_DELIVERED)),
+                    },
+                };
                 let create = || {
                     self.host
                         .create(&agent.name, agent.slot, &agent.profile, &sid, &account)
@@ -1227,7 +1254,8 @@ impl Drone {
             }
             "keys" => {
                 let c = match self.claim(key) {
-                    Ok(c) => c,
+                    Ok(Some(c)) => c,
+                    Ok(None) => return self.report(key, Self::failed(NOT_DELIVERED)),
                     Err(n) => return n,
                 };
                 let payload = c.get("payload").and_then(Value::as_str).unwrap_or("");
@@ -1293,7 +1321,12 @@ impl Drone {
         let claimed = self.claim(key);
         lock(&self.deferred).remove(&key.slot());
         let c = match claimed {
-            Ok(c) => c,
+            Ok(Some(c)) => c,
+            // nothing is redeemed: the turn is free, the code stays with the module
+            Ok(None) => {
+                lock(&self.enroll_turn).give_back(previous);
+                return self.report(key, Self::failed(NOT_DELIVERED));
+            }
             Err(n) => {
                 lock(&self.enroll_turn).give_back(previous);
                 return n;

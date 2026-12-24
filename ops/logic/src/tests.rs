@@ -4135,6 +4135,11 @@ fn enrolment_outcomes() {
             json!({ "outcome": "failed", "error": "redeem_timeout" }),
             ("failed", json!("outcome_unknown"), false),
         ),
+        // the claim's answer got lost: the drone never had the code
+        (
+            json!({ "outcome": "failed", "error": "not_delivered" }),
+            ("failed", json!("not_delivered"), true),
+        ),
     ];
     for (outcome, (enroll, err, stays)) in rows {
         let f = F::new();

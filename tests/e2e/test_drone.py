@@ -610,6 +610,50 @@ class JobProtocolTests(World):
                          [(409, "version.changed"), (409, "version.changed"), (200, None)])
         self.assertEqual(len({o["key"] for o in claims}), 1, claims)
 
+    def lost_claims(self, session, seq):
+        """The claims of one job: the first went through, its answer got lost; the repeat with the
+        same key gets no answer."""
+        claims = [o for o in self.ops_log("claimJob", session) if o["params"].get("seq") == seq]
+        self.assertEqual([(o["status"], o.get("error_id")) for o in claims],
+                         [(502, "gateway.lost"), (409, "idempotency.secret_result")])
+        self.assertEqual(len({o["key"] for o in claims}), 1, claims)
+
+    def outcomes(self, session, seq):
+        return [(o["params"].get("outcome"), o["params"].get("error"), o["status"])
+                for o in self.ops_log("reportJob", session)
+                if o["params"].get("part") == "run" and o["params"].get("seq") == seq]
+
+    def test_a_lost_answer_of_the_claim_types_nothing(self):
+        p, r = self.started()
+        s = r["session"]
+        self.ctl("lose-answers", {"op": "claimJob"})
+        v = self.keys("never-typed-marker")
+        self.assertTrue(wait_for(lambda: self.job(s).get("jobState") == "failed"), self.output(p))
+        self.assertEqual(self.job(s).get("jobError"), "not_delivered")
+        self.lost_claims(s, v["seq"])
+        self.assertEqual(self.outcomes(s, v["seq"]), [("failed", "not_delivered", 200)])
+        # the pane goes on, and never shows the lost input
+        v = self.keys("typed-after-it")
+        self.assertTrue(wait_for(lambda: self.job_done(s, v["seq"])), self.output(p))
+        text = self.pane(self.agent_account["id"])[1].get("text") or ""
+        self.assertIn("typed-after-it", text)
+        self.assertNotIn("never-typed-marker", text)
+
+    def test_a_lost_answer_of_the_claim_does_not_stop_a_start_or_a_stop(self):
+        p = self.running_drone()
+        r = self.add_agent("alpha", "shell")
+        s = r["session"]
+        self.ctl("lose-answers", {"op": "claimJob", "times": 1})
+        v = self.ok(self.op, "startSession", {"agent": r["agent"]})
+        self.wait_state(self.op, s, "running")
+        self.lost_claims(s, v["seq"])
+        self.assertEqual(self.outcomes(s, v["seq"]), [("done", None, 200)])
+        self.ctl("lose-answers", {"op": "claimJob", "times": 1})
+        v = self.ok(self.op, "stopSession", {"agent": r["agent"]})
+        self.wait_state(self.op, s, "stopped")
+        self.lost_claims(s, v["seq"])
+        self.assertEqual(self.outcomes(s, v["seq"]), [("done", None, 200)])
+
     def test_the_reconcile_finds_an_open_job_within_a_minute_without_an_event(self):
         p, r = self.started()
         s = r["session"]
@@ -1014,6 +1058,19 @@ class EnrolmentTests(World):
             self.assertNotIn(token, text, f"the token in {where}")
         self.assertEqual(self.files_with(code), [])
         self.assertEqual(self.files_with(token), [os.path.join("homes", "nu", ".config", "i3cm", "token")])
+
+    def test_a_code_whose_claim_lost_its_answer_is_delivered_again(self):
+        self.drone_proc = self.running_drone()
+        r, acct, code = self.new_agent("psi")
+        self.ctl("lose-answers", {"op": "claimJob"})
+        self.ok(self.admin, "deliverCode", {"agent": r["agent"], "sealed": seal(self.seal_key(), r["agent"], code)})
+        entry = self.wait_enroll(r["agent"], "failed")
+        self.assertEqual((entry.get("enrollError"), entry.get("codeWaiting")), ("not_delivered", True), entry)
+        self.assertFalse(os.path.exists(self.token_file("psi")))
+        # the module kept the sealed code: it goes out again without a new one
+        self.ok(self.admin, "deliverCode", {"agent": r["agent"]})
+        self.wait_enroll(r["agent"], "enrolled")
+        self.assertTrue(os.path.isfile(self.token_file("psi")))
 
     def test_a_code_sealed_for_another_agent_is_a_stale_key(self):
         self.drone_proc = self.running_drone()

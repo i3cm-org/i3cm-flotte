@@ -102,7 +102,7 @@ export const carriers: CarrierDef[] = [ { name: "system", profiles: ["system"] }
 
 /** `directOnly`: run only when an account called it itself, never through `call`, a hook or a
  * schedule. `humanOnly`: only person accounts. `secretResult`: the answer carries a secret (a
- * redemption code) that the kernel never keeps. */
+ * redemption code, or the input of a job) that the kernel never keeps. */
 type Op = OperationDef & { directOnly?: boolean; humanOnly?: boolean; secretResult?: boolean };
 
 export const operations: Op[] = [
@@ -131,7 +131,9 @@ export const operations: Op[] = [
   { name: "sendKeys", impersonates: ["system"], directOnly: true },
   { name: "sharePane", impersonates: ["system"], directOnly: true, humanOnly: true },
   { name: "unsharePane", impersonates: ["system"], directOnly: true, humanOnly: true },
-  { name: "claimJob", impersonates: ["system"], directOnly: true },
+  /** The drone takes a job. The answer carries the input or the sealed code, which the kernel must
+   * not keep beside the job. */
+  { name: "claimJob", impersonates: ["system"], directOnly: true, secretResult: true },
   { name: "reportJob", impersonates: ["system"], directOnly: true },
   { name: "reportState", impersonates: ["system"], directOnly: true },
   { name: "overview", dataSource: true },

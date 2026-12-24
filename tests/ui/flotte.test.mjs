@@ -617,7 +617,7 @@ test("manage fleets: Deliver again with a kept code after host_down, without a c
   const k = await fleetKey();
   const failed = (enrollError, codeWaiting) => withSession("stopped", { enroll: "failed", enrollError, codeWaiting });
   for (const [a, again] of [
-    [failed("host_down", true), true], [failed("not_writable", true), true], [failed("rate_limited", true), true], [failed("rejected", true), true],
+    [failed("host_down", true), true], [failed("not_writable", true), true], [failed("rate_limited", true), true], [failed("rejected", true), true], [failed("not_delivered", true), true],
     [failed("host_down", false), false], [failed("code_expired", false), false], [failed("drone_timeout", false), false], [failed("outcome_unknown", false), false],
     [withSession("stopped", { enroll: "delivered", codeWaiting: true }), false],
   ]) {
@@ -749,11 +749,13 @@ test("manage fleets: the refusals of linkAccount are told per reason", async () 
     ...BAD_ACCOUNT.map((r) => `flotte-ui-error-flotte-bad_account-${r}`), "flotte-ui-error-flotte-bad_account",
     "flotte-ui-error-flotte-bad_parameters", "flotte-ui-error-flotte-bad_parameters-memberTaken",
     ...["session_busy", "no_account", "fleet_not_running", "enroll_pending", "no_code", "bad_starter", "foreign_account"].map((id) => `flotte-ui-error-flotte-${id}`),
-    ...["stale_key", "code_expired", "host_down", "wrong_account", "not_writable", "token_lost", "rate_limited", "rejected", "drone_timeout", "not_joined", "outcome_unknown"].map((id) => `flotte-ui-enroll-error-${id}`),
+    ...["stale_key", "code_expired", "host_down", "wrong_account", "not_writable", "token_lost", "rate_limited", "rejected", "drone_timeout", "not_joined", "outcome_unknown", "not_delivered"].map((id) => `flotte-ui-enroll-error-${id}`),
     "flotte-ui-foreign-account", "flotte-ui-stale-wakers", "flotte-ui-account-kind-admin", "flotte-ui-account-kind-module",
     "flotte-ui-seal-error-empty", "flotte-ui-seal-error-too-long", "flotte-ui-seal-error-key",
   ];
   for (const lang of ["en", "de"]) for (const key of keys) assert.match(ftl[lang], new RegExp(`^${key} = `, "m"), `${key} in ${lang}.ftl`);
+  assert.match(ftl.en, /^flotte-Job-error-not_delivered = Possibly not typed$/m);
+  assert.match(ftl.de, /^flotte-Job-error-not_delivered = Möglicherweise nicht getippt$/m);
   // both languages carry the same keys
   const keySet = (text) => [...text.matchAll(/^([A-Za-z0-9_-]+) = /gm)].map((m) => m[1]).sort();
   assert.deepEqual(keySet(ftl.de), keySet(ftl.en));
