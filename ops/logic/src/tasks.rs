@@ -497,35 +497,63 @@ fn write(
             c.deferred += places.len() - done;
             break;
         }
-        let w = &waiting[*i];
-        let Ok(obj) = run.h.get(&w.id) else {
-            continue;
-        };
-        let p = (w.fresh)(run.h, &obj);
-        if p.ops.is_empty() {
-            c.foreign += usize::from(p.foreign);
-            c.blocked += usize::from(p.blocked);
-            continue;
-        }
-        if !run.h.may(&w.id, p.art)? {
-            c.denied += 1;
-            continue;
-        }
-        if written > 0 && run.spent() {
-            c.deferred += places.len() - done;
-            break;
-        }
-        written += 1;
-        run.h.order(
-            &json!({ "ops": p.ops, "expectVersions": { w.id.as_str(): version_of(&obj) } }),
-        )?;
-        match p.what {
-            "attached" => c.attached += 1,
-            "updated" => c.updated += 1,
-            _ => c.detached += 1,
+        match write_one(run, &waiting[*i], written > 0)? {
+            Wrote::Nothing => {}
+            Wrote::Foreign => c.foreign += 1,
+            Wrote::Blocked => c.blocked += 1,
+            Wrote::Denied => c.denied += 1,
+            Wrote::TimeUp => {
+                c.deferred += places.len() - done;
+                break;
+            }
+            Wrote::Order(what) => {
+                written += 1;
+                match what {
+                    "attached" => c.attached += 1,
+                    "updated" => c.updated += 1,
+                    _ => c.detached += 1,
+                }
+            }
         }
     }
     Ok(())
+}
+
+/// What became of one waiting object.
+enum Wrote {
+    Nothing,
+    Foreign,
+    Blocked,
+    Denied,
+    /// the time was up before its order
+    TimeUp,
+    /// an order: `attached`, `updated` or `detached`
+    Order(&'static str),
+}
+
+/// Writes one waiting object: reads it afresh, plans, asks for the right and orders with the
+/// version it read. `timed`: only while the run has time left.
+fn write_one(run: &Run, w: &Waiting, timed: bool) -> Result<Wrote, String> {
+    let Ok(obj) = run.h.get(&w.id) else {
+        return Ok(Wrote::Nothing);
+    };
+    let p = (w.fresh)(run.h, &obj);
+    if p.ops.is_empty() {
+        return Ok(match (p.foreign, p.blocked) {
+            (true, _) => Wrote::Foreign,
+            (_, true) => Wrote::Blocked,
+            _ => Wrote::Nothing,
+        });
+    }
+    if !run.h.may(&w.id, p.art)? {
+        return Ok(Wrote::Denied);
+    }
+    if timed && run.spent() {
+        return Ok(Wrote::TimeUp);
+    }
+    run.h
+        .order(&json!({ "ops": p.ops, "expectVersions": { w.id.as_str(): version_of(&obj) } }))?;
+    Ok(Wrote::Order(p.what))
 }
 
 /// Whom an agent's task names: while an occasion of its session holds, whoever started the
@@ -766,24 +794,7 @@ pub fn sync_tasks(h: &dyn Host, _p: &Value) -> Result<Value, String> {
     let mut agents = query_all(h, AGENT, json!({ "references": true, "limit": 500 }))?;
     agents.sort_by_key(id_of);
     for f in fleets {
-        let now = start;
-        let wish = {
-            let p = fleet_pieces(&f, now);
-            (!p.is_empty()).then(|| subject(&attr_str(&f, FLEET, "name"), None, &p))
-        };
-        let bound = attr_str(&f, FLEET, "boundBy");
-        let p = plan(&f, wish.as_deref(), None, &[]);
-        push_waiting(
-            &mut waiting,
-            &mut c,
-            &f,
-            p,
-            Box::new(move |h: &dyn Host, o: &Value| {
-                let bound = Some(bound.as_str())
-                    .filter(|a| !a.is_empty() && h.get(a).is_ok_and(|x| !deactivated(&x)));
-                plan(o, wish.as_deref(), bound, &[])
-            }),
-        );
+        plan_fleet(&f, start, &mut waiting, &mut c);
     }
     // single reads take at most half of what is left; the agents that miss them wait, and each
     // run begins at another agent. Minute 30, in which the hourly run writes the agents whose
@@ -798,23 +809,59 @@ pub fn sync_tasks(h: &dyn Host, _p: &Value) -> Result<Value, String> {
             c.deferred += 1;
             continue;
         }
-        let facts = agent_facts(h, a, session.as_ref(), start);
-        let (pieces, from_session) = agent_pieces(&facts, start);
-        let work = AgentWork {
-            fleet: first_ref(a, "fleet")
-                .and_then(|f| names.get(&f).cloned())
-                .unwrap_or_default(),
-            session,
-            pieces,
-            from_session,
-            keep: own_account(a),
-        };
+        let work = plan_agent(h, a, session, &names, None, start);
         work.enlist(&run, a, &mut waiting, &mut c);
     }
     // a fixed order, so that the places of the rotation stay put
     waiting.sort_by(|a, b| a.id.cmp(&b.id));
     write(&run, phase, cycle, waiting, &mut c)?;
     Ok(answer(phase, &c))
+}
+
+/// One fleet: puts it among those that wait for a write, if its task is not in step.
+fn plan_fleet(f: &Value, now: i64, waiting: &mut Vec<Waiting>, c: &mut Counts) {
+    let wish = {
+        let p = fleet_pieces(f, now);
+        (!p.is_empty()).then(|| subject(&attr_str(f, FLEET, "name"), None, &p))
+    };
+    let bound = attr_str(f, FLEET, "boundBy");
+    let p = plan(f, wish.as_deref(), None, &[]);
+    push_waiting(
+        waiting,
+        c,
+        f,
+        p,
+        Box::new(move |h: &dyn Host, o: &Value| {
+            let bound = Some(bound.as_str())
+                .filter(|a| !a.is_empty() && h.get(a).is_ok_and(|x| !deactivated(&x)));
+            plan(o, wish.as_deref(), bound, &[])
+        }),
+    );
+}
+
+/// One agent: what is to be said about it now. `info`: what the kernel tells about its account
+/// (the hourly run, which writes the whole subject).
+fn plan_agent(
+    h: &dyn Host,
+    a: &Value,
+    session: Option<Value>,
+    names: &BTreeMap<String, String>,
+    info: Option<Value>,
+    now: i64,
+) -> AgentWork {
+    let keep = info.is_none() && own_account(a);
+    let mut facts = agent_facts(h, a, session.as_ref(), now);
+    facts.info = info;
+    let (pieces, from_session) = agent_pieces(&facts, now);
+    AgentWork {
+        fleet: first_ref(a, "fleet")
+            .and_then(|f| names.get(&f).cloned())
+            .unwrap_or_default(),
+        session,
+        pieces,
+        from_session,
+        keep,
+    }
 }
 
 fn push_waiting(waiting: &mut Vec<Waiting>, c: &mut Counts, obj: &Value, p: Plan, fresh: Fresh) {
@@ -891,18 +938,7 @@ pub fn sync_account_tasks(h: &dyn Host, _p: &Value) -> Result<Value, String> {
             continue;
         };
         let session = first_ref(a, "session").and_then(|s| sessions.get(&s).cloned());
-        let mut facts = agent_facts(h, a, session.as_ref(), start);
-        facts.info = Some(info);
-        let (pieces, from_session) = agent_pieces(&facts, start);
-        let work = AgentWork {
-            fleet: first_ref(a, "fleet")
-                .and_then(|f| names.get(&f).cloned())
-                .unwrap_or_default(),
-            session,
-            pieces,
-            from_session,
-            keep: false,
-        };
+        let work = plan_agent(h, a, session, &names, Some(info), start);
         work.enlist(&run, a, &mut waiting, &mut c);
     }
     waiting.sort_by(|a, b| a.id.cmp(&b.id));

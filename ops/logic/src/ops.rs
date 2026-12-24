@@ -2541,248 +2541,301 @@ pub fn guard(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, Stri
 /// drops a sealed code older than its code. It ends or removes nothing because of these.
 pub fn tick(h: &dyn Host, _p: &Value) -> Result<Value, String> {
     let t = now(h)?;
-    let mut ops = Vec::new();
-    // the versions of the sessions this run writes, as it read them: a job that came in between
-    // is not closed or taken off unseen; the kernel runs the schedule again
-    let mut expect = Map::new();
-    let mut changed = 0;
-    let mut detached = 0;
-    let mut wiped = Vec::new();
-    // changes to agents, one update per agent
-    let mut agents: std::collections::BTreeMap<String, Map<String, Value>> = Default::default();
-    // the fleet of each agent, and whether its drone is already marked silent
-    let mut fleet_of = std::collections::BTreeMap::new();
-    let mut removing = std::collections::BTreeSet::new();
-    for a in query_all(h, AGENT, json!({ "references": true, "limit": 500 }))? {
-        if attr_str(&a, AGENT, "state") == "removing" {
-            removing.insert(id_of(&a));
-        }
-        if let Some(f) = first_ref(&a, "fleet") {
-            fleet_of.insert(id_of(&a), f);
-        }
-    }
-    let mut silent = std::collections::BTreeSet::new();
-    for f in query_all(h, FLEET, json!({ "limit": 500 }))? {
-        if attr(&f, FLEET, "droneSilentSince").is_some() {
-            silent.insert(id_of(&f));
-        }
-    }
+    let mut seen = Seen::read(h)?;
+    let mut out = TickPlan::default();
     for s in query_all(h, SESSION, json!({ "references": true, "limit": 500 }))? {
-        let sid = id_of(&s);
-        let agent = first_ref(&s, "agent").unwrap_or_default();
-        let before = ops.len();
-        let mut session_set = Map::new();
-        for part in [Part::Run, Part::Screen] {
-            let Some(j) = job::read(&s, part) else {
-                continue;
-            };
-            let kind = j.kind.as_str();
-            if kind == "wipe" && j.state == JobState::Done {
-                wiped.push(sid.clone());
-                continue;
-            }
-            match rules::tick(kind, j.state, j.times, t) {
-                rules::Tick::Keep => {}
-                rules::Tick::Set(to, err) => {
-                    changed += 1;
-                    let mut set =
-                        json!({ "state": to.as_str(), "error": err, "closedAt": time::iso(t) });
-                    if kind == "keys"
-                        && let Some(m) = set.as_object_mut()
-                    {
-                        m.extend(job::input_taken());
-                    }
-                    ops.push(job::update(&sid, part, set));
-                    // a job the drone never took: the fleet's drone is silent since now
-                    if err == Some("drone_timeout")
-                        && let Some(f) = fleet_of.get(&agent)
-                        && silent.insert(f.clone())
-                    {
-                        ops.push(update(
-                            f,
-                            FLEET,
-                            json!({ "droneSilentSince": time::iso(t) }),
-                        ));
-                    }
-                    if kind == "start"
-                        && matches!(to, JobState::Failed | JobState::Expired)
-                        && attr_str(&s, SESSION, "state") == "starting"
-                    {
-                        session_set.insert("state".into(), json!("stopped"));
-                        session_set.insert("stateSince".into(), json!(time::iso(t)));
-                    }
-                    // an enrolment the drone never took, or never reported: nobody knows whether
-                    // the code was used, so it goes
-                    if kind == "enroll" && !agent.is_empty() {
-                        let e = err.unwrap_or(match to {
-                            JobState::Unknown => "outcome_unknown",
-                            _ => "drone_timeout",
-                        });
-                        let m = agents.entry(agent.clone()).or_default();
-                        m.insert("enroll".into(), json!("failed"));
-                        m.insert("enrollError".into(), json!(e));
-                        m.insert("sealedCode".into(), Value::Null);
-                        m.insert("sealedAt".into(), Value::Null);
-                    }
-                }
-                rules::Tick::Detach => {
-                    // a failed wipe stays on an agent being removed: it is what asks for help
-                    if kind == "wipe" && removing.contains(&agent) {
-                        continue;
-                    }
-                    detached += 1;
-                    ops.extend(job::detach(&sid, part));
-                }
-            }
-        }
-        // a session starting with no start under way (a stop displaced it and was never
-        // reported): nothing dates it any more
-        let start_running = job::read(&s, Part::Run).is_some_and(|j| {
-            j.kind == "start" && matches!(j.state, JobState::Open | JobState::Claimed)
-        });
-        if attr_str(&s, SESSION, "state") == "starting"
-            && !start_running
-            && attr_time(&s, SESSION, "stateSince")
-                .is_none_or(|since| t - since > rules::STARTING_ORPHAN_MS)
-        {
-            session_set.insert("state".into(), json!("stopped"));
-            session_set.insert("stateSince".into(), json!(time::iso(t)));
-        }
-        if !session_set.is_empty() {
-            ops.push(update(&sid, SESSION, Value::Object(session_set)));
-        }
-        if ops.len() > before {
-            expect.insert(sid, version_of(&s));
-        }
+        plan_session(&mut seen, &s, t, &mut out);
     }
-    let mut cleared = 0;
-    let mut shown = 0;
     for a in query_all(h, AGENT, json!({ "references": true, "limit": 500 }))? {
-        if attr_str(&a, AGENT, "state") != "active" {
-            continue;
-        }
-        let aid = id_of(&a);
-        let Some(account) = first_ref(&a, "account") else {
-            // an agent whose account was deleted outside the module (the kernel ended the
-            // references with it, without a hook): the copy of the account's id on the session
-            // and the id of the assignment on the agent go too, so that no page shows the
-            // account as the agent's
-            let Some(s) = first_ref(&a, "session").and_then(|sid| h.get(&sid).ok()) else {
-                continue;
-            };
-            if attr_str(&s, SESSION, "accountId").is_empty() {
-                continue;
-            }
-            cleared += 1;
-            expect.entry(id_of(&s)).or_insert_with(|| version_of(&s));
-            ops.push(update(&id_of(&s), SESSION, json!({ "accountId": null })));
-            if !attr_str(&a, AGENT, "accountAssignment").is_empty() {
-                agents
-                    .entry(aid)
-                    .or_default()
-                    .insert("accountAssignment".into(), Value::Null);
-            }
-            continue;
-        };
-        let mut m = Map::new();
-        // 1. the assignment of `flotte:agent` ended outside the module
-        let asg = attr_str(&a, AGENT, "accountAssignment");
-        if !asg.is_empty() && h.get(&asg).is_err() {
-            m.insert("accountAssignment".into(), Value::Null);
-        }
-        let acc = h.get(&account).ok();
-        // an agent bound before the origin was kept: once, from the account
-        let mut origin = attr_str(&a, AGENT, "accountOrigin");
-        if origin.is_empty()
-            && let Some(acc) = &acc
-        {
-            origin = match origin_of(acc) {
-                o if o.is_empty() => "tenant".into(),
-                o => o,
-            };
-            m.insert("accountOrigin".into(), json!(origin));
-        }
-        // 2. the account switched off or on
-        if let Some(acc) = &acc {
-            let active = !deactivated(acc);
-            let was = attr(&a, AGENT, "accountActive")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            if was != active {
-                m.insert("accountActive".into(), json!(active));
-            }
-        }
-        // 3. a sealed code older than the code inside
-        let sealed_at = attr_time(&a, AGENT, "sealedAt");
-        if !attr_str(&a, AGENT, "sealedCode").is_empty()
-            && sealed_at.is_none_or(|at| t - at > rules::SEALED_TTL_MS)
-        {
-            m.insert("sealedCode".into(), Value::Null);
-            m.insert("sealedAt".into(), Value::Null);
-            // a job this run ended already named the reason (drone_timeout, outcome_unknown)
-            if attr_str(&a, AGENT, "enroll") == "delivered"
-                && !agents
-                    .get(&aid)
-                    .is_some_and(|x| x.contains_key("enrollError"))
-            {
-                m.insert("enroll".into(), json!("failed"));
-                m.insert("enrollError".into(), json!("code_expired"));
-            }
-        }
-        // 5. the sponsor of an account of another module is no longer whoever linked it; only
-        // while the carrier reads the account's sponsor, otherwise nothing is written
-        let linker = attr_str(&a, AGENT, "linkedBy");
-        if !linker.is_empty()
-            && foreign_origin(&origin)
-            && let Some(sponsor) = acc.as_ref().and_then(|x| first_ref(x, "sponsor"))
-        {
-            let now_changed = sponsor != linker;
-            let was = attr(&a, AGENT, "sponsorChanged")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if was != now_changed {
-                m.insert("sponsorChanged".into(), json!(now_changed));
-            }
-        }
-        // 6. the waker the sponsor named is not (or again) the fleet's drone: kept up to date
-        // here too, should the fleet's drone change other than by `bindDrone`
-        let fleet_drone = first_ref(&a, "fleet")
-            .and_then(|fid| h.get(&fid).ok())
-            .and_then(|f| first_ref(&f, "drone"));
-        let stale = waker_stale(&attr_str(&a, AGENT, "wakerDrone"), fleet_drone.as_deref());
-        if marked_stale(&a) != stale {
-            m.insert("wakerStale".into(), json!(stale));
-        }
-        if !m.is_empty() {
-            shown += 1;
-            agents.entry(aid).or_default().extend(m);
-        }
+        plan_agent(h, &a, t, &mut out);
     }
-    for (id, m) in agents {
-        ops.push(update(&id, AGENT, Value::Object(m)));
-    }
-    let mut removed = 0;
-    for session_id in wiped {
+    for session_id in std::mem::take(&mut out.wiped) {
+        // an agent whose home was wiped: its objects and its room go
         let Ok(ctx) = ctx_of_session(h, &session_id) else {
             continue;
         };
         if attr_str(&ctx.agent, AGENT, "state") != "removing" {
             continue;
         }
-        removed += 1;
+        out.removed += 1;
         // the session's parts go with it, the agent's task with the agent
         if let Some(s) = &ctx.screen_id {
-            ops.push(json!({ "op": "delete", "id": s }));
+            out.gone.push(json!({ "op": "delete", "id": s }));
         }
-        ops.push(json!({ "op": "delete", "id": ctx.session_id }));
-        ops.push(json!({ "op": "delete", "id": ctx.agent_id }));
-        ops.push(json!({ "op": "delete", "id": ctx.agent_room }));
+        out.gone
+            .push(json!({ "op": "delete", "id": ctx.session_id }));
+        out.gone.push(json!({ "op": "delete", "id": ctx.agent_id }));
+        out.gone
+            .push(json!({ "op": "delete", "id": ctx.agent_room }));
     }
+    write_tick(h, out)
+}
+
+/// What a run of `tick` knows of the fleets and agents before it looks at the sessions.
+struct Seen {
+    /// the fleet of each agent
+    fleet_of: std::collections::BTreeMap<String, String>,
+    /// the agents being removed
+    removing: std::collections::BTreeSet<String>,
+    /// the fleets whose drone is already marked silent, also by this run
+    silent: std::collections::BTreeSet<String>,
+}
+
+impl Seen {
+    fn read(h: &dyn Host) -> Result<Seen, String> {
+        let mut seen = Seen {
+            fleet_of: Default::default(),
+            removing: Default::default(),
+            silent: Default::default(),
+        };
+        for a in query_all(h, AGENT, json!({ "references": true, "limit": 500 }))? {
+            if attr_str(&a, AGENT, "state") == "removing" {
+                seen.removing.insert(id_of(&a));
+            }
+            if let Some(f) = first_ref(&a, "fleet") {
+                seen.fleet_of.insert(id_of(&a), f);
+            }
+        }
+        for f in query_all(h, FLEET, json!({ "limit": 500 }))? {
+            if attr(&f, FLEET, "droneSilentSince").is_some() {
+                seen.silent.insert(id_of(&f));
+            }
+        }
+        Ok(seen)
+    }
+}
+
+/// What a run of `tick` writes, collected object by object.
+#[derive(Default)]
+struct TickPlan {
+    ops: Vec<Value>,
+    /// the versions of the sessions this run writes, as it read them: a job that came in between
+    /// is not closed or taken off unseen; the kernel runs the schedule again
+    expect: Map<String, Value>,
+    /// changes to agents, one update per agent
+    agents: std::collections::BTreeMap<String, Map<String, Value>>,
+    /// sessions whose wipe is done
+    wiped: Vec<String>,
+    /// deletions of the objects of removed agents
+    gone: Vec<Value>,
+    changed: usize,
+    detached: usize,
+    removed: usize,
+    cleared: usize,
+    shown: usize,
+}
+
+/// One session: ages its jobs, and settles a start that nothing dates any more.
+fn plan_session(seen: &mut Seen, s: &Value, t: i64, out: &mut TickPlan) {
+    let sid = id_of(s);
+    let agent = first_ref(s, "agent").unwrap_or_default();
+    let before = out.ops.len();
+    let mut session_set = Map::new();
+    for part in [Part::Run, Part::Screen] {
+        let Some(j) = job::read(s, part) else {
+            continue;
+        };
+        let kind = j.kind.as_str();
+        if kind == "wipe" && j.state == JobState::Done {
+            out.wiped.push(sid.clone());
+            continue;
+        }
+        match rules::tick(kind, j.state, j.times, t) {
+            rules::Tick::Keep => {}
+            rules::Tick::Set(to, err) => {
+                out.changed += 1;
+                let mut set =
+                    json!({ "state": to.as_str(), "error": err, "closedAt": time::iso(t) });
+                if kind == "keys"
+                    && let Some(m) = set.as_object_mut()
+                {
+                    m.extend(job::input_taken());
+                }
+                out.ops.push(job::update(&sid, part, set));
+                // a job the drone never took: the fleet's drone is silent since now
+                if err == Some("drone_timeout")
+                    && let Some(f) = seen.fleet_of.get(&agent)
+                    && seen.silent.insert(f.clone())
+                {
+                    out.ops.push(update(
+                        f,
+                        FLEET,
+                        json!({ "droneSilentSince": time::iso(t) }),
+                    ));
+                }
+                if kind == "start"
+                    && matches!(to, JobState::Failed | JobState::Expired)
+                    && attr_str(s, SESSION, "state") == "starting"
+                {
+                    session_set.insert("state".into(), json!("stopped"));
+                    session_set.insert("stateSince".into(), json!(time::iso(t)));
+                }
+                // an enrolment the drone never took, or never reported: nobody knows whether
+                // the code was used, so it goes
+                if kind == "enroll" && !agent.is_empty() {
+                    let e = err.unwrap_or(match to {
+                        JobState::Unknown => "outcome_unknown",
+                        _ => "drone_timeout",
+                    });
+                    let m = out.agents.entry(agent.clone()).or_default();
+                    m.insert("enroll".into(), json!("failed"));
+                    m.insert("enrollError".into(), json!(e));
+                    m.insert("sealedCode".into(), Value::Null);
+                    m.insert("sealedAt".into(), Value::Null);
+                }
+            }
+            rules::Tick::Detach => {
+                // a failed wipe stays on an agent being removed: it is what asks for help
+                if kind == "wipe" && seen.removing.contains(&agent) {
+                    continue;
+                }
+                out.detached += 1;
+                out.ops.extend(job::detach(&sid, part));
+            }
+        }
+    }
+    // a session starting with no start under way (a stop displaced it and was never
+    // reported): nothing dates it any more
+    let start_running = job::read(s, Part::Run).is_some_and(|j| {
+        j.kind == "start" && matches!(j.state, JobState::Open | JobState::Claimed)
+    });
+    if attr_str(s, SESSION, "state") == "starting"
+        && !start_running
+        && attr_time(s, SESSION, "stateSince")
+            .is_none_or(|since| t - since > rules::STARTING_ORPHAN_MS)
+    {
+        session_set.insert("state".into(), json!("stopped"));
+        session_set.insert("stateSince".into(), json!(time::iso(t)));
+    }
+    if !session_set.is_empty() {
+        out.ops
+            .push(update(&sid, SESSION, Value::Object(session_set)));
+    }
+    if out.ops.len() > before {
+        out.expect.insert(sid, version_of(s));
+    }
+}
+
+/// One active agent: what changed at its account outside the module.
+fn plan_agent(h: &dyn Host, a: &Value, t: i64, out: &mut TickPlan) {
+    if attr_str(a, AGENT, "state") != "active" {
+        return;
+    }
+    let aid = id_of(a);
+    let Some(account) = first_ref(a, "account") else {
+        // an agent whose account was deleted outside the module (the kernel ended the
+        // references with it, without a hook): the copy of the account's id on the session
+        // and the id of the assignment on the agent go too, so that no page shows the
+        // account as the agent's
+        let Some(s) = first_ref(a, "session").and_then(|sid| h.get(&sid).ok()) else {
+            return;
+        };
+        if attr_str(&s, SESSION, "accountId").is_empty() {
+            return;
+        }
+        out.cleared += 1;
+        out.expect
+            .entry(id_of(&s))
+            .or_insert_with(|| version_of(&s));
+        out.ops
+            .push(update(&id_of(&s), SESSION, json!({ "accountId": null })));
+        if !attr_str(a, AGENT, "accountAssignment").is_empty() {
+            out.agents
+                .entry(aid)
+                .or_default()
+                .insert("accountAssignment".into(), Value::Null);
+        }
+        return;
+    };
+    let mut m = Map::new();
+    // 1. the assignment of `flotte:agent` ended outside the module
+    let asg = attr_str(a, AGENT, "accountAssignment");
+    if !asg.is_empty() && h.get(&asg).is_err() {
+        m.insert("accountAssignment".into(), Value::Null);
+    }
+    let acc = h.get(&account).ok();
+    // an agent bound before the origin was kept: once, from the account
+    let mut origin = attr_str(a, AGENT, "accountOrigin");
+    if origin.is_empty()
+        && let Some(acc) = &acc
+    {
+        origin = match origin_of(acc) {
+            o if o.is_empty() => "tenant".into(),
+            o => o,
+        };
+        m.insert("accountOrigin".into(), json!(origin));
+    }
+    // 2. the account switched off or on
+    if let Some(acc) = &acc {
+        let active = !deactivated(acc);
+        let was = attr(a, AGENT, "accountActive")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if was != active {
+            m.insert("accountActive".into(), json!(active));
+        }
+    }
+    // 3. a sealed code older than the code inside
+    let sealed_at = attr_time(a, AGENT, "sealedAt");
+    if !attr_str(a, AGENT, "sealedCode").is_empty()
+        && sealed_at.is_none_or(|at| t - at > rules::SEALED_TTL_MS)
+    {
+        m.insert("sealedCode".into(), Value::Null);
+        m.insert("sealedAt".into(), Value::Null);
+        // a job this run ended already named the reason (drone_timeout, outcome_unknown)
+        if attr_str(a, AGENT, "enroll") == "delivered"
+            && !out
+                .agents
+                .get(&aid)
+                .is_some_and(|x| x.contains_key("enrollError"))
+        {
+            m.insert("enroll".into(), json!("failed"));
+            m.insert("enrollError".into(), json!("code_expired"));
+        }
+    }
+    // 5. the sponsor of an account of another module is no longer whoever linked it; only
+    // while the carrier reads the account's sponsor, otherwise nothing is written
+    let linker = attr_str(a, AGENT, "linkedBy");
+    if !linker.is_empty()
+        && foreign_origin(&origin)
+        && let Some(sponsor) = acc.as_ref().and_then(|x| first_ref(x, "sponsor"))
+    {
+        let now_changed = sponsor != linker;
+        let was = attr(a, AGENT, "sponsorChanged")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if was != now_changed {
+            m.insert("sponsorChanged".into(), json!(now_changed));
+        }
+    }
+    // 6. the waker the sponsor named is not (or again) the fleet's drone: kept up to date
+    // here too, should the fleet's drone change other than by `bindDrone`
+    let fleet_drone = first_ref(a, "fleet")
+        .and_then(|fid| h.get(&fid).ok())
+        .and_then(|f| first_ref(&f, "drone"));
+    let stale = waker_stale(&attr_str(a, AGENT, "wakerDrone"), fleet_drone.as_deref());
+    if marked_stale(a) != stale {
+        m.insert("wakerStale".into(), json!(stale));
+    }
+    if !m.is_empty() {
+        out.shown += 1;
+        out.agents.entry(aid).or_default().extend(m);
+    }
+}
+
+/// Writes what the run collected, in one order.
+fn write_tick(h: &dyn Host, out: TickPlan) -> Result<Value, String> {
+    let mut ops = out.ops;
+    for (id, m) in out.agents {
+        ops.push(update(&id, AGENT, Value::Object(m)));
+    }
+    // the objects of removed agents last
+    ops.extend(out.gone);
     if !ops.is_empty() {
-        h.order(&json!({ "ops": ops, "expectVersions": expect }))?;
+        h.order(&json!({ "ops": ops, "expectVersions": out.expect }))?;
     }
     Ok(
-        json!({ "changed": changed, "detached": detached, "removedAgents": removed, "accountsGone": cleared, "agentsShown": shown }),
+        json!({ "changed": out.changed, "detached": out.detached, "removedAgents": out.removed, "accountsGone": out.cleared, "agentsShown": out.shown }),
     )
 }
 
