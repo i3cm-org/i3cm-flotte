@@ -629,6 +629,10 @@ Their bodies are `<template data-page="flotte" data-name="...">` in `i3cm/ui/flo
 administrative operations check, so it shows exactly to those who may use it: holders of
 `fleetAdmin` and tenant administrators. Every call a page makes is checked again by the operations.
 
+`main` names its icon in the sidebar, `i3cm/ui/icons/fleet.svg` (`icon` of the `PageDef`). `typecat` of
+the kernel this version needs refuses a `work` page without one (`page.no_icon`); an earlier one
+refuses the field (`page.unknown_field`).
+
 What the pages show of 0.5.0, all from `overview`:
 
 - a mark "Task" with the subject at an agent or a fleet, when the caller reads the task (both

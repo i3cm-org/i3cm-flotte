@@ -202,9 +202,10 @@ export const schedules: ScheduleDef[] = [
 /** Pages of the module, listed in the order declared here. `main` for whoever holds a profile of
  * the module at any room (visibility only; the operations check every call). `fleets` for whoever
  * may call the administrative operations: the same right `createFleet` and the others ask for,
- * `create` on the marker `flotte:AdminRight` at the module's room (tenant administrators pass it). */
+ * `create` on the marker `flotte:AdminRight` at the module's room (tenant administrators pass it).
+ * `icon` is a file of `ui/icons/`: a work page needs one, it is its row in the sidebar. */
 export const pages: PageDef[] = [
-  { name: "main", level: "work", title: "Fleets", titleKey: "flotte-page-main",
+  { name: "main", level: "work", title: "Fleets", titleKey: "flotte-page-main", icon: "fleet.svg",
     requires: { profiles: ["viewer", "operator", "fleetAdmin", "fleetOperator", "paneViewer", "paneWriter", "paneOwner"] } },
   { name: "fleets", level: "moduleadmin", title: "Manage fleets", titleKey: "flotte-page-fleets",
     requires: { may: { art: "create", type: "flotte:AdminRight", room: "flotte" } } },
