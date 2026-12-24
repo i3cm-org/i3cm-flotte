@@ -179,7 +179,8 @@ refreshed when a removal takes longer than 4). A removal therefore begins up to 
   `flotte:failureAdmin` at the root room, or a tenant administrator
   ([../tenant-admin/module.md](../tenant-admin/module.md#failed-removals)).
 - **No job of the agent runs beside it.** While the drone still has one in hand, a start above all,
-  it leaves the removal to a later round, also when the module has given that job up meanwhile. It
+  it leaves the removal to a later round, also when the module has given that job up meanwhile. Such
+  a removal takes none of the round's five places. It
   removes a home only for a removal, never because of an answer to a job.
 - **When the kernel's answer to the request for the lock gets lost,** the lock stands and nobody uses it.
   It runs out after 5 minutes and counts as an attempt, although nothing was tried.

@@ -87,6 +87,8 @@ pub const DEFERRED_EVERY: Duration = Duration::from_secs(1);
 pub const WIPES_FILTER: &str = "@flotte:wipes";
 /// Removals carried out per reconcile, one after the other.
 pub const WIPES_PER_RECONCILE: usize = 5;
+/// Removals the drone leaves alone, and keeps locked, before it ends a round.
+pub const LEFT_PER_RECONCILE: usize = 20;
 /// Seconds a removal's lock holds; one that runs out counts as an attempt.
 pub const WIPE_LOCK_S: u32 = 300;
 /// How long a removal may take before its lock is refreshed, and again after that.
@@ -1567,9 +1569,11 @@ impl Drone {
     /// leaves out what is in its waiting time or failed for good, and gives a paused drone nothing.
     /// What the drone leaves alone without reporting an attempt stays locked until the round ends:
     /// given free at once, the kernel would hand it out again as the next one.
+    /// It takes none of the round's places, up to [`LEFT_PER_RECONCILE`].
     pub fn run_wipes(&self) {
         let mut left: Vec<Granted> = Vec::new();
-        for _ in 0..WIPES_PER_RECONCILE {
+        let mut settled = 0;
+        while settled < WIPES_PER_RECONCILE && left.len() < LEFT_PER_RECONCILE {
             let r = self.with_token(|| self.client.lock_by_filter(WIPES_FILTER, 1, WIPE_LOCK_S));
             let granted = match r {
                 Ok(granted) if granted.is_empty() => break,
@@ -1582,8 +1586,9 @@ impl Drone {
             for g in granted {
                 let mut after = Wiped::Settled;
                 self.holding(&g.lock, || after = self.wipe(&g));
-                if after == Wiped::LeftAlone {
-                    left.push(g);
+                match after {
+                    Wiped::LeftAlone => left.push(g),
+                    Wiped::Settled => settled += 1,
                 }
             }
         }
@@ -2810,6 +2815,27 @@ mod tests {
             [LOCKS, LOCKS, REPORT, LOCKS, "DELETE /v1/locks/lk-s1"]
         );
         assert_eq!(lock(&asked).len(), 1);
+    }
+
+    /// Nor does it take one of the round's five places.
+    #[test]
+    fn removals_left_alone_take_no_place() {
+        let (socket, asked) = pane_host(Vec::new(), Duration::ZERO);
+        let gone = ["g1", "g2", "g3", "g4", "g5", "g6"];
+        let script = Script {
+            stays_due: true,
+            gone: gone.iter().map(|s| s.to_string()).collect(),
+            ..due(&[
+                "g1", "g2", "g3", "g4", "g5", "g6", "s1", "s2", "s3", "s4", "s5", "s6",
+            ])
+        };
+        let known = ["s1", "s2", "s3", "s4", "s5", "s6"];
+        let seen = wipes(script, &socket, &known);
+        assert_eq!(lines(&seen).iter().filter(|l| **l == REPORT).count(), 5);
+        assert_eq!(lock(&asked).len(), 5);
+        for g in gone {
+            assert!(lines(&seen).contains(&format!("DELETE /v1/locks/lk-{g}").as_str()));
+        }
     }
 
     /// A start still in hand keeps the home of its agent, also when the module has closed that
