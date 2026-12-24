@@ -443,9 +443,46 @@ these events, also without a right on the job parts: when a job opens, never wha
 | `syncTasks` | `FREQ=MINUTELY` | the module's tasks, from its own attributes ([Tasks](#tasks)) |
 | `syncAccountTasks` | `FREQ=HOURLY;BYMINUTE=30` | the tasks of agents whose account the module made, with `account-info` ([Tasks](#tasks)) |
 
+**How a schedule runs.** Every session, agent or fleet a schedule writes is a unit of its own, in an
+explicit transaction of its own: begin, lock, read again, plan from that, one order, end. A unit
+that fails or is held by someone else is counted and costs nobody else anything. The kernel gives
+a run ten seconds; the code is `ops/logic/src/units.rs`, with its times in one place:
+
+- The run reads first which transactions of the carrier an earlier run left open: a run that was cut
+  off leaves its transaction, and with it the locks. One older than 15 s is rolled back. Otherwise
+  it ends by itself after a good 30 s.
+- Then it reads its lists, and for up to 2 s the single objects a decision needs.
+- Units begin up to 3.5 s after the start. The rest is `deferred` to the next run. Each run starts
+  at another place, so none is always the last.
+- `lock.held`, `order.retry`, `version.changed` and `tenant.busy` defer the unit. `server.busy` and
+  `tx.too_many` end the run without an error. Every other error is a failure of that unit.
+- What fails is noted at the fleet (`scheduleErrors`, below).
+
+The answer of each run ends with `{deferred, failed, firstError, noteFailed}`. A run as a whole
+fails, and three in a row make the kernel rest the schedule, only when
+
+- it had something to do and could not begin a single unit because reading alone took too long, or no
+  transaction can be begun (`flotte.schedule_slow`, `flotte.schedule_failed`), or
+- not one unit worked, units of at least two fleets failed, and none of these fleets says so in
+  `scheduleErrors` (`flotte.schedule_failed`).
+
+**`flotte:Fleet.scheduleErrors`** is a text with JSON: `{"<schedule>": {"items": [{"object",
+"error", "since"}], "more": n}}`. `tick` and `syncTasks` have two places, `syncAccountTasks` one;
+`more` counts the others. It holds ids and times only, since everyone who reads the fleet reads it.
+An entry goes when its object works again, needs no write any more, is gone or left the schedule's
+set. A run writes at most two such notes, in a transaction each, and only on a change.
+
+`overview` gives it parsed per fleet (`scheduleErrors`, or null), with `scheduleOverdue`: true when
+a job of the fleet should have ended at least five minutes ago, told from the sessions and job parts
+the caller reads. The second says so also when the first cannot be written. The pages show an entry
+once it is five minutes old.
+
+Tenant administrators read the answers of the last runs in `GET /v1/generators/{id}`
+(`created.result`).
+
 `tick` reads every session with its two job parts: open inputs older than 30 s expire; other
 jobs still open after 5 minutes fail with `drone_timeout` (the fleet's `droneSilentSince` is then
-set, if it is empty); claimed jobs become `unknown` after 2 minutes (a report is still taken up to
+set in the same transaction, if it is empty: both or neither); claimed jobs become `unknown` after 2 minutes (a report is still taken up to
 10 minutes after the claim); a session `starting` whose start failed or expired is set `stopped`,
 and so is one that has been `starting` for more than 7 minutes with no start open or claimed (a
 stop displaced the start and was never reported); every end of a `keys` job empties `jobPayload`;
@@ -520,49 +557,29 @@ carries a task, also when the module writes only its own attributes there. While
 refuses or times out at an agent or fleet, an operation that writes that object (`claimJob` of a
 drone that was silent, `linkAccount`, `tick` when it marks an agent) fails with it.
 
-Each run, in this order:
+Each run goes as described under [Filters and schedules](#filters-and-schedules), with these
+additions:
 
 1. **Carrier check**, as above.
-2. **Phase**, from the kernel's clock alone: `n` is the number of the minute (`syncTasks`) or the
-   hour (`syncAccountTasks`) since 1970, `c = n / 3`.
-
-   | `n mod 3` | Phase | Does |
-   |---|---|---|
-   | 0 | `idle` | answers `{phase: "idle"}`: no read, no order |
-   | 1 | `normal` | up to 20 orders, from the place `c mod K` round |
-   | 2 | `single` | exactly one order, the one at the place `c mod K` |
-
-   K is the number of objects that need a write in this run, in a fixed order. After
-   three failed runs in a row the kernel lets a schedule rest, and only a tenant administrator
-   resumes it. The idle run cannot fail on the tasks module, so there are never three failures in
-   a row from it; and since a failed order drops every order of its run, the single run lets the
-   others get their task when the tasks module keeps refusing one object.
-3. **Probe:** `query("tasks:Task", {"where": "role.exists()", "limit": 1})`. An error means the
-   tasks module does not know `role` (it is too old); the run answers `{phase, tasksOutdated:
-   true}` without an order. The probe does not tell a `tasks` that knows `role` from
+2. **Probe:** `query("tasks:Task", {"where": "role.exists()", "limit": 1})`. An error means the
+   tasks module does not know `role` (it is too old); the run answers `{tasksOutdated:
+   true}` without a transaction. The probe does not tell a `tasks` that knows `role` from
    0.7.0-alpha.11. It is a second line only: with such a `tasks` the kernel already refuses to
    install the module, because the filter `flotte:fleetTasks` names `role`
    (`path.unknown_attribute`).
-4. **Reading:** both read fleets, sessions and agents with one query per type.
+3. **Reading:** both read fleets, sessions and agents with one query per type.
    `syncAccountTasks` keeps the active agents whose account the module made (`accountOrigin`
-   `module:flotte`), sorted by id, and asks one `account-info` for each, from the place
-   `(10 · c) mod M` round; an agent the kernel gives no answer for keeps its task as it is.
+   `module:flotte`), sorted by id, and asks one `account-info` for each, from another place in every
+   run; an agent the kernel refuses an answer for counts as failed and keeps its task as it is.
    Accounts are read one by one only where the answer depends on them: at a session that runs
    unregistered, and at a task whose only possible change is its one assignee. Whom a new task
    names is read when it is written.
-5. **Writing**, one order per object: the object is read again, the plan made from that read,
-   `may` asked for the right the order needs (`create@tasks:Task`, `write@tasks:Task` or
-   `delete@tasks:Task`; a "no" is counted `denied` and skipped), and the order names the version
-   read in `expectVersions`. A run whose write meets a change in between ends with the kernel's
-   `version.changed`; the kernel does not count that as a failure and runs the occurrence again.
-6. **Time:** the kernel gives a run ten seconds for all of it. The run stops after six seconds;
-   what is left is counted `deferred` and waits for a later run. Single reads that decide what to
-   write end earlier (`syncTasks`: half of what the queries left; `syncAccountTasks`: after five
-   seconds), and the first waiting object is written in any case. So slow reads delay tasks but
-   never keep them away.
+4. **Writing**, one transaction per object: the object is locked and read again, the plan made from
+   that read, and `may` asked for the right the order needs (`create@tasks:Task`,
+   `write@tasks:Task` or `delete@tasks:Task`; a "no" is counted `denied` and skipped).
 
-A run without a change writes nothing. The answer, in the schedule's trace only:
-`{phase, attached, updated, detached, foreign, blocked, denied, deferred, tasksOutdated}`.
+A run without a change writes nothing. The answer is `{attached, updated, detached, foreign,
+blocked, denied, tasksOutdated, deferred, failed, firstError, noteFailed}`.
 
 **Two schedules, one task.** The task of an agent whose account the module made belongs to both
 runs. `syncAccountTasks` builds its whole subject. `syncTasks` does not know the three pieces that
@@ -570,8 +587,8 @@ come from `account-info` (`code retried`, `no token`, `token ends …`): it take
 task's present subject (the text after the first `: `, split at `; `), keeps those three word for
 word in their place: after its own, before `profile ended`. Both runs give the pieces the same
 order. A subject someone changed so that it has no `: ` has no pieces;
-such a piece is then missing until the hourly run reads the agent again. Minute 30 of an hour is
-always an idle one for `syncTasks`, so the two never write at the same time.
+such a piece is then missing until the hourly run reads the agent again. Should the
+two runs meet at an agent, the lock decides: the later one waits for its next run.
 
 **In `overview`.** `task` per fleet and agent is the task part as the caller reads it. `health`,
 for callers with the fleet administrator's right: `schedules`, one `{op, id, state, failures}` per
@@ -581,8 +598,8 @@ each schedule with `state: "resting"` and for `tasksOutdated: true`. A resting s
 by a tenant administrator with `POST /v1/generators/<id>/resume`; the module cannot do it. The
 kernel's own notice is under `GET /v1/generators/notices`.
 
-Delay: a new reason is in the task list within about three minutes, the three account pieces
-within about three hours.
+Delay: a new reason is in the task list within about a minute, the three account pieces within
+about an hour; longer only while there is more to do than fits into a run, or an object is held.
 
 ## Pages
 
@@ -613,7 +630,9 @@ What the pages show of 0.5.0, all from `overview`:
 - on `fleets`, from `health`: for each schedule with `state: "resting"` the text `Schedule <op>
   is resting after repeated failures. A tenant administrator resumes it (POST
   /v1/generators/<id>/resume).` and for `tasksOutdated: true` the text `tasks too old: tasks
-  0.7.0-alpha.11 or newer is required`.
+  0.7.0-alpha.11 or newer is required`;
+- on both pages at a fleet, `scheduleErrors` older than five minutes and `scheduleOverdue`
+  ([Filters and schedules](#filters-and-schedules)).
 
 ## Errors
 
@@ -647,6 +666,8 @@ Errors carry `error_id`, `description`, `hint`, `params`. The module's own:
 | `flotte.job_closed` | 409 | `reportJob`: the job is in an end state, or the part carries another number (`params.job`, `params.seq`). Nothing is written |
 | `flotte.job_expired`, `flotte.job_not_claimed` | 409 | `claimJob` of an input older than 30 s; `reportJob` on a job that must be claimed first |
 | `flotte.report_budget` | 409 | too many reports; `params.retryAfter` in seconds |
+| `flotte.schedule_slow` | 409 | a run of a schedule: reading took so long that nothing could begin ([Filters and schedules](#filters-and-schedules)) |
+| `flotte.schedule_failed` | 409 | a run of a schedule: nothing worked, and no fleet says so; `params.firstError` is the first error |
 
 `params.reason` of `flotte.bad_account`:
 

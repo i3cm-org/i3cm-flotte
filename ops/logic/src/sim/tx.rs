@@ -475,6 +475,9 @@ impl World {
                 }
             });
         }
+        if let Some(e) = self.refuse_begin.as_ref().filter(|_| who.module.is_some()) {
+            return Err(err(e, 500));
+        }
         let r = object(req, F)?;
         let ttl = match r.get("ttl") {
             None | Some(Value::Null) => TX_TTL_S,
@@ -883,6 +886,9 @@ impl World {
         let r = object(req, "transactions")?;
         let state = r.get("state").and_then(Value::as_str);
         self.side(who)?;
+        if self.refuse_list {
+            return Err(err("tx.broken", 500));
+        }
         let mut found: Vec<&Tx> = self
             .txs
             .values()

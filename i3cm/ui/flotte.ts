@@ -123,7 +123,18 @@ export interface FleetView {
   droneVersion: string;
   droneSilentSince?: string | null;
   task?: TaskView | null;
+  /** per schedule the objects it cannot write */
+  scheduleErrors?: Record<string, { items?: ScheduleError[]; more?: number }> | null;
+  /** true when a job of the fleet should have ended at least five minutes ago */
+  scheduleOverdue?: boolean;
   agents: AgentView[];
+}
+
+/** An object (a session, an agent or the fleet) a schedule cannot write. */
+export interface ScheduleError {
+  object: string;
+  error: string;
+  since: string;
 }
 
 /** The answer of `removeAgent`: an account another module made, which stays active. */
@@ -380,6 +391,9 @@ export function since(iso: string | null, now: string): string {
   return `${Math.round(s / 86400)} d`;
 }
 
+/** How long a schedule fails at an object before the pages say so. */
+const SCHEDULE_ERROR_MS = 5 * 60_000;
+
 const READS = ["overview"];
 /** How often the overview is read again, and how a new snapshot is waited for. */
 export const TICK_MS = 15_000;
@@ -532,6 +546,28 @@ abstract class FlottePage extends I3cmElement {
     return this.t(`flotte-${prefix}-state-${value}`);
   }
 
+  /** What keeps the module's schedules from this fleet. A failure is told once it lasts five
+   * minutes: most pass by themselves. */
+  protected scheduleWarnings(f: FleetView, now: string): HTMLElement[] {
+    const out: HTMLElement[] = [];
+    if (f.scheduleOverdue === true) {
+      out.push(el("p", { class: "flotte-warning", "data-schedule": "overdue" }, this.t("flotte-ui-schedule-overdue")));
+    }
+    for (const [op, slot] of Object.entries(f.scheduleErrors ?? {})) {
+      const old = (slot?.items ?? []).filter((e) => Date.parse(now) - Date.parse(e.since) >= SCHEDULE_ERROR_MS);
+      for (const e of old) {
+        const a = f.agents.find((x) => x.id === e.object || x.session?.id === e.object);
+        out.push(el("p", { class: "flotte-warning", "data-schedule": `${op}-${e.object}` },
+          this.t("flotte-ui-schedule-error", { op, name: a?.name ?? (e.object === f.id ? f.name : e.object), error: e.error, since: since(e.since, now) })));
+      }
+      if (old.length > 0 && (slot.more ?? 0) > 0) {
+        out.push(el("p", { class: "flotte-warning", "data-schedule": `${op}-more` },
+          this.t("flotte-ui-schedule-more", { op, count: String(slot.more) })));
+      }
+    }
+    return out;
+  }
+
   /** The mark "Task" with the subject of the module's open task, as text. */
   protected taskMark(task: TaskView | null | undefined): HTMLElement[] {
     if (!task || !task.subject || task.status === "done" || task.status === "cancelled") return [];
@@ -561,6 +597,7 @@ export class FlotteMain extends FlottePage {
         el("section", { class: "flotte-fleet", "data-fleet": f.id },
           el("h3", {}, link(f.id, f.name), " · ", this.state("Fleet", f.state)),
           ...this.taskMark(f.task),
+          ...this.scheduleWarnings(f, d.now),
           tiles),
       );
     }
@@ -783,6 +820,7 @@ export class FlotteFleets extends FlottePage {
     const box = el("section", { class: "flotte-fleet", "data-fleet": f.id },
       el("h3", {}, link(f.id, f.name), " · ", this.state("Fleet", f.state)),
       ...this.taskMark(f.task),
+      ...this.scheduleWarnings(f, d.now),
       el("p", {}, `${this.t("flotte-ui-slots")}: ${f.maxAgents} · ${this.t("flotte-ui-drone")}: `,
         f.drone ? link(f.drone, f.drone) : "–",
         f.droneVersion ? ` · ${this.t("flotte-ui-drone-version")} ${f.droneVersion}` : "",

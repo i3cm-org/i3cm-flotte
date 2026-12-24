@@ -215,3 +215,6 @@ flotte-ui-write-blocked = Tippen ist gesperrt durch einen Teil, den Sie nicht sc
 flotte-ui-task = Aufgabe
 flotte-ui-schedule-resting = Der Zeitplan { $op } ruht nach wiederholten Fehlschlägen. Ein Mandantenadministrator setzt ihn fort (POST /v1/generators/{ $id }/resume).
 flotte-ui-tasks-outdated = tasks zu alt: tasks 0.7.0-alpha.11 oder neuer ist nötig
+flotte-ui-schedule-overdue = Der Zeitplan dieser Flotte ist im Rückstand: Ein Auftrag hätte vor mindestens fünf Minuten enden müssen.
+flotte-ui-schedule-error = Der Zeitplan { $op } kann { $name } nicht schreiben: { $error }, seit { $since }
+flotte-ui-schedule-more = Der Zeitplan { $op } kann { $count } weitere nicht schreiben.

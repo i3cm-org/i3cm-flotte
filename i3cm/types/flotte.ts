@@ -26,6 +26,10 @@ export class Fleet {
   /** Since when a job of the fleet stayed unanswered (a job the schedule ended with
    * `drone_timeout`); emptied by the drone's next call. */
   droneSilentSince?: DateTime;
+  /** What the module's schedules could not write at this fleet: JSON, per schedule the ids of the
+   * objects with the error and since when, and how many more. Ids and times only: everyone who
+   * reads the fleet reads it. Written by the schedules on a change only. */
+  scheduleErrors?: string;
   /** The account (an id) whose call of `bindDrone` bound the drone; a text, never a reference. */
   boundBy?: string;
   /** When the fleet was created; empty for fleets made before 0.5.0. */

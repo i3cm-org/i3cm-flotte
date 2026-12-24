@@ -182,8 +182,8 @@ another role (or of none) that someone else attached to an agent or fleet, a tas
 or subtasks, or a recurring one; it then writes no task of its own there.
 
 **When they appear.** The pages show a state at once ("Needs attention", the warnings per
-agent). The task follows within about three minutes; `code retried`, `no token` and `token ends`
-within about three hours. The pages "Fleets" and "Manage fleets" show a mark "Task" with the
+agent). The task follows within about a minute; `code retried`, `no token` and `token ends`
+within about an hour. The pages "Fleets" and "Manage fleets" show a mark "Task" with the
 subject at the agent or fleet, to whoever reads the task.
 
 ## Failed removals
@@ -228,14 +228,23 @@ The module runs three schedules as its own account. The kernel lists them as gen
 | `syncAccountTasks` | every hour at minute 30 | the same for agents whose account the module made, with the account's state from the kernel (code tried again, tokens) |
 
 The two task schedules are apart from `tick` on purpose: when the tasks module refuses a write,
-only that run of a task schedule is lost. (Where a task already hangs at an agent or fleet, the
+only that one task waits. (Where a task already hangs at an agent or fleet, the
 kernel asks the tasks module about the fleet's own writes there too; a tasks module that refuses
-those holds them up.) Every third run of a task
-schedule does nothing, the next writes up to 20 tasks, the third exactly one; so one task the
-tasks module keeps refusing does not hold up the others for long, and the schedule does not fail
-three times in a row.
+those holds them up.) Each session, agent and fleet is
+written by itself: one that somebody holds this moment waits for the next run, and one that fails
+holds up no other.
 
-**A resting schedule.** After three failed runs in a row the kernel lets a schedule rest. Only a
+**When one of them keeps failing,** the schedule goes on. After five minutes the pages "Fleets" and
+"Manage fleets" show at the fleet `Schedule <op> cannot write <agent>: <error>, for <time>`, to
+everyone who sees the fleet; it goes when the write works again. `The schedule of this fleet is
+behind` means that a job should have ended at least five minutes ago: the schedule rests, or it cannot
+write that session. A tenant administrator finds the answers of the last runs in
+`GET /v1/generators/<id>` (`created.result`): `deferred` (waits for the next run), `failed`,
+`firstError` (the first error id) and `noteFailed` (a fleet that could not be marked).
+
+**A resting schedule.** After three failed runs in a row the kernel lets a schedule rest. A run fails
+as a whole when it can begin nothing (`flotte.schedule_slow`: reading takes too long), or when nothing
+works and no fleet can be marked (`flotte.schedule_failed`). Only a
 tenant administrator resumes it; the module cannot. While `tick` rests, jobs do not age; while a task schedule rests, tasks neither appear nor disappear.
 
 - **Seeing it:** the page "Manage fleets" shows a warning to fleet administrators, with the

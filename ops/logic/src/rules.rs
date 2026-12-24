@@ -190,6 +190,8 @@ pub const KEEP_MS: i64 = time::DAY_MS;
 /// A removal open this long without a failure does not get on: a working drone uses up all its
 /// attempts in about 15 minutes, and the kernel then says so itself.
 pub const WIPE_WAITS_MS: i64 = 30 * 60_000;
+/// A job that should have ended this long ago shows that the schedule is behind.
+pub const SCHEDULE_BEHIND_MS: i64 = 5 * 60_000;
 /// A session `starting` this long without a start under way is set `stopped`.
 pub const STARTING_ORPHAN_MS: i64 = OPEN_TIMEOUT_MS + CLAIM_TIMEOUT_MS;
 

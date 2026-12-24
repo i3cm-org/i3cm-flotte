@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 
 use crate::job::{self, Job, Part};
 use crate::rules::{self, Fetch, JobState, Report, Standing};
-use crate::units::{Objects, Run, Step, Unit, Work, first_look, look};
+use crate::units::{self, Notes, Objects, Run, Step, Unit, Work, first_look, look};
 use crate::{
     ACCOUNTS_ROOM, ADMIN_RIGHT, AGENT, AGENT_PROFILE, CODE_MINUTES, DRONE, DRONE_RIGHT, FLEET,
     Host, JOB, MARKERS, MODULE_ORIGIN_PREFIX, MODULE_ROOM, OPERATOR, ORIGIN, PANE_OWNER,
@@ -2471,6 +2471,7 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
             continue;
         }
         let mut agents = Vec::new();
+        let mut overdue = false;
         for aid in refs(&f, "agents") {
             let Ok(a) = caller.get(&aid) else { continue };
             let text = |k: &str| {
@@ -2516,6 +2517,7 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
             {
                 seen.insert(sid.clone());
                 session_entry(caller, &mut entry, &sid, &s, t);
+                overdue |= job_overdue(&s, t);
             }
             agents.push(entry);
         }
@@ -2527,6 +2529,8 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
             "droneVersion": attr_str(&f, FLEET, "droneVersion"), "startedAt": attr(&f, FLEET, "startedAt"),
             "droneSilentSince": attr(&f, FLEET, "droneSilentSince"),
             "task": task_of(&f),
+            "scheduleErrors": Some(units::stored(&f)).filter(|m| !m.is_empty()),
+            "scheduleOverdue": overdue,
             "agents": agents,
         }));
     }
@@ -2555,6 +2559,18 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
     Ok(
         json!({ "fleets": fleets, "shared": shared, "canAdmin": can_admin, "health": health, "now": time::iso(t) }),
     )
+}
+
+/// Whether `tick` should have ended a job of the session at least five minutes ago: that schedule
+/// rests or cannot write the session. Told from what the caller reads.
+fn job_overdue(s: &Value, now: i64) -> bool {
+    [Part::Run, Part::Screen]
+        .into_iter()
+        .filter_map(|p| job::read(s, p))
+        .any(|j| {
+            let then = rules::tick(&j.kind, j.state, j.times, now - rules::SCHEDULE_BEHIND_MS);
+            matches!(then, rules::Tick::Set(..))
+        })
 }
 
 /// The jobs of a session, for readers of its job parts: `{session, job, screen}`, each the part
@@ -2699,6 +2715,7 @@ pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
         .collect();
     found.extend(sessions.into_values().map(|s| (Some(s), None)));
     let mut waiting = Vec::new();
+    let mut members = std::collections::BTreeMap::new();
     for (s, a) in &found {
         let mut u = TickUnit {
             session: s.as_ref().map(id_of),
@@ -2709,6 +2726,7 @@ pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
                 .unwrap_or_default(),
             silent: false,
         };
+        members.insert(u.id().to_string(), u.fleet.clone());
         // jobs age without a single read; only what changed at the account takes some
         let reads = a.as_ref().is_some_and(|a| {
             attr_str(a, AGENT, "state") == "active" && first_ref(a, "account").is_some()
@@ -2730,8 +2748,7 @@ pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
             Err(e) => run.error(u.id(), &u.fleet, &e),
         }
     }
-    run.write(&mut work, waiting, &Default::default())?;
-    run.verdict(&Default::default())?;
+    run.finish(&mut work, waiting, &Notes::new(&fleets, members))?;
     let c = &work.count;
     Ok(run.answer(json!({
         "changed": c.changed, "detached": c.detached, "wipesAdded": c.wipes,

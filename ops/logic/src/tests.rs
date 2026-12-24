@@ -3410,6 +3410,7 @@ fn one_place_deletes_an_account() {
         ("job.rs", include_str!("job.rs")),
         ("tasks.rs", include_str!("tasks.rs")),
         ("units.rs", include_str!("units.rs")),
+        ("notes.rs", include_str!("units/notes.rs")),
         ("component", include_str!("../../component/src/lib.rs")),
     ];
     // every source file of the logic is in the list: a new one must be added above
@@ -8659,7 +8660,8 @@ fn a_busy_session_holds_up_no_other_fleet() {
     let r = ok(t.k.schedule());
     assert_eq!(t.order_count(), count, "at rest nothing is written");
     let zero = json!({ "changed": 0, "detached": 0, "wipesAdded": 0, "accountsGone": 0,
-        "agentsShown": 0, "deferred": 0, "failed": 0, "firstError": null });
+        "agentsShown": 0, "deferred": 0, "failed": 0, "firstError": null,
+        "noteFailed": 0 });
     assert_eq!(r, zero);
 }
 
@@ -8828,4 +8830,254 @@ fn a_full_kernel_is_no_failure_of_the_schedule() {
     }
     assert_eq!(t.k.generator("tick"), ("active".to_string(), 0));
     assert!(!t.timed_out(&f[0]));
+}
+
+// ---------------------------------------------------------------------------------------------
+// What a fleet says about its schedules
+
+impl T {
+    /// What the fleet says for a schedule: the objects in their order, and how many more.
+    fn noted(&self, fleet: &str, schedule: &str) -> (Vec<String>, u64) {
+        let text = self.k.w.borrow().attr(fleet, "scheduleErrors");
+        let v: Value = serde_json::from_str(text.as_str().unwrap_or("{}")).unwrap();
+        let objects = v[schedule]["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|e| s(e, "object"))
+            .collect();
+        (objects, v[schedule]["more"].as_u64().unwrap_or(0))
+    }
+    /// Every end that wrote the object is refused.
+    fn refuse(&self, id: &str, on: bool) {
+        let mut w = self.k.w.borrow_mut();
+        if on {
+            w.refuse_end.insert(id.into(), "some.hook".into());
+        } else {
+            w.refuse_end.remove(id);
+        }
+    }
+    fn fleet_view(&self, who: &str, fleet: &str) -> Value {
+        let ov = ok(self
+            .k
+            .call(who, "overview", json!({ "fleet": fleet }), Via::Request));
+        ov["fleets"][0].clone()
+    }
+    /// A run of `tick` in the next minute.
+    fn tick(&self) -> Value {
+        self.next_minute();
+        ok(self.k.schedule())
+    }
+}
+
+#[test]
+fn a_unit_that_keeps_failing_is_noted_at_its_fleet_once() {
+    let t = T::new();
+    let f = fleets_with_starts(&t, 2);
+    let (fleet, session) = &f[0];
+    t.k.advance(crate::rules::OPEN_TIMEOUT_MS + 1);
+    t.refuse(session, true);
+    let r = t.tick();
+    assert_eq!((&r["failed"], &r["changed"]), (&json!(1), &json!(1)), "{r}");
+    assert_eq!(t.noted(fleet, "tick"), (vec![session.clone()], 0));
+    assert_eq!(t.noted(&f[1].0, "tick").0.len(), 0);
+    // everyone who reads the fleet reads ids and a time, nothing else
+    let viewer = t.k.person("viewer");
+    t.k.assign("flotte:viewer", &viewer, "flotte");
+    let e = t.fleet_view(&viewer, fleet)["scheduleErrors"]["tick"]["items"][0].clone();
+    let keys: Vec<&String> = e.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["error", "object", "since"]);
+    assert_eq!(e["error"], json!("some.hook"));
+    // unchanged: no new version, the same time
+    let v = t.version(fleet);
+    for _ in 0..5 {
+        assert_eq!(t.tick()["failed"], json!(1));
+    }
+    assert_eq!(t.version(fleet), v);
+    assert_eq!(
+        t.fleet_view(&t.admin, fleet)["scheduleErrors"]["tick"]["items"][0],
+        e
+    );
+    assert_eq!(t.k.generator("tick"), ("active".to_string(), 0));
+    // held by someone, so not tried: it stays noted
+    ok(t.k.hold(std::slice::from_ref(session), 90));
+    assert_eq!(t.tick()["deferred"], json!(1));
+    assert_eq!(t.version(fleet), v);
+    t.k.advance(90_000);
+    // it works again
+    t.refuse(session, false);
+    assert_eq!(t.tick()["changed"], json!(1));
+    assert_eq!(t.fleet_view(&t.admin, fleet)["scheduleErrors"], Value::Null);
+    assert!(t.k.w.borrow().attr(fleet, "scheduleErrors").is_null());
+}
+
+/// All units of one fleet fail, and nothing else waits: the schedule goes on, whether the note can
+/// be written or not; the overview shows the delay in any case.
+#[test]
+fn one_disturbed_fleet_never_makes_the_schedule_rest() {
+    let t = T::new();
+    let f = fleets_with_starts(&t, 1);
+    let (fleet, session) = &f[0];
+    t.k.advance(crate::rules::OPEN_TIMEOUT_MS + 1);
+    t.refuse(session, true);
+    t.refuse(fleet, true);
+    assert_eq!(
+        t.fleet_view(&t.admin, fleet)["scheduleOverdue"],
+        json!(false)
+    );
+    for _ in 0..5 {
+        let r = t.tick();
+        assert_eq!(
+            (&r["failed"], &r["noteFailed"]),
+            (&json!(1), &json!(1)),
+            "{r}"
+        );
+        assert_eq!(t.k.generator("tick"), ("active".to_string(), 0));
+    }
+    assert_eq!(t.noted(fleet, "tick").0.len(), 0);
+    t.next_minute();
+    let v = t.fleet_view(&t.admin, fleet);
+    assert_eq!(v["scheduleOverdue"], json!(true), "{v}");
+    assert_eq!(v["scheduleErrors"], Value::Null);
+    t.refuse(fleet, false);
+    t.tick();
+    assert_eq!(t.noted(fleet, "tick").0.len(), 1);
+}
+
+/// Two fleets fail and neither can say so: now the run fails, and the schedule rests after three.
+/// As soon as one of them says so, it does not.
+#[test]
+fn a_schedule_fails_when_no_fleet_can_say_so() {
+    let t = T::new();
+    let f = fleets_with_starts(&t, 2);
+    t.k.advance(crate::rules::OPEN_TIMEOUT_MS + 1);
+    for (fleet, session) in &f {
+        t.refuse(fleet, true);
+        t.refuse(session, true);
+    }
+    t.next_minute();
+    assert_eq!(eid(t.k.schedule()), "flotte.schedule_failed");
+    assert_eq!(t.k.generator("tick").1, 1);
+    t.refuse(&f[1].0, false);
+    t.tick();
+    assert_eq!(t.k.generator("tick").1, 0);
+    assert_eq!(t.noted(&f[1].0, "tick").0, [f[1].1.clone()]);
+    // the note stands: that is enough, also when it cannot be written any more
+    t.refuse(&f[1].0, true);
+    t.tick();
+    t.k.w
+        .borrow_mut()
+        .objs
+        .get_mut(&f[1].0)
+        .unwrap()
+        .attrs
+        .remove("scheduleErrors");
+    for _ in 0..3 {
+        t.next_minute();
+        assert_eq!(eid(t.k.schedule()), "flotte.schedule_failed");
+    }
+    assert_eq!(t.k.generator("tick").0, "resting");
+}
+
+/// No transaction can be begun at all: the run fails at once.
+#[test]
+fn a_schedule_fails_when_nothing_can_begin() {
+    let t = T::new();
+    fleets_with_starts(&t, 1);
+    t.k.advance(crate::rules::OPEN_TIMEOUT_MS + 1);
+    t.k.w.borrow_mut().refuse_begin = Some("tx.broken".into());
+    let e = t.k.schedule().unwrap_err();
+    let v: Value = serde_json::from_str(&e).unwrap();
+    assert_eq!(v["error_id"], json!("flotte.schedule_failed"));
+    assert_eq!(v["params"]["firstError"], json!("tx.broken"));
+    // but a list of open transactions that fails costs nothing
+    let mut w = t.k.w.borrow_mut();
+    w.refuse_begin = None;
+    w.refuse_list = true;
+    drop(w);
+    assert_eq!(ok(t.k.schedule())["changed"], json!(1));
+}
+
+/// Places are fixed per schedule, and none touches what another says.
+#[test]
+fn the_places_of_a_note() {
+    let t = T::new();
+    let agents = agents_without_token(&t, 3);
+    let fleet = t.k.w.borrow().targets(&agents[0], "fleet")[0].clone();
+    let sessions: Vec<String> = agents
+        .iter()
+        .map(|a| t.k.w.borrow().targets(a, "session")[0].clone())
+        .collect();
+    for a in &agents {
+        ok(t.k.call(
+            &t.admin,
+            "startSession",
+            json!({ "agent": a }),
+            Via::Request,
+        ));
+    }
+    t.k.advance(crate::rules::OPEN_TIMEOUT_MS + 1);
+    for a in &agents {
+        t.set(a, json!({ "sponsorChanged": true }));
+    }
+    for x in agents.iter().chain(&sessions) {
+        t.refuse(x, true);
+    }
+    let sorted = |v: &[String]| {
+        let mut v = v.to_vec();
+        v.sort();
+        v
+    };
+    t.tick();
+    t.sync();
+    t.sync_accounts();
+    let (tick, sync, hourly) = (
+        t.noted(&fleet, "tick"),
+        t.noted(&fleet, "syncTasks"),
+        t.noted(&fleet, "syncAccountTasks"),
+    );
+    assert_eq!(tick, (sorted(&sessions)[..2].to_vec(), 1));
+    assert_eq!((sync.0.len(), sync.1), (2, 1));
+    assert_eq!((hourly.0.len(), hourly.1), (1, 2));
+    let v = t.version(&fleet);
+    t.tick();
+    t.sync();
+    t.sync_accounts();
+    assert_eq!(t.version(&fleet), v, "the same: nothing written");
+    // an agent leaves the set of one schedule: that schedule's entry goes, the others stay
+    let gone = hourly.0[0].clone();
+    t.set(&gone, json!({ "accountOrigin": "module:elsewhere" }));
+    t.sync_accounts();
+    let now = t.noted(&fleet, "syncAccountTasks");
+    assert_eq!(now.0.len(), 1);
+    assert_ne!(now.0[0], gone);
+    assert_eq!(t.noted(&fleet, "tick"), tick);
+    assert_eq!(t.noted(&fleet, "syncTasks"), sync);
+    // the object is gone: its entry goes with the next run, though it never worked
+    let gone = tick.0[0].clone();
+    t.forget_session(&gone);
+    t.tick();
+    let now = t.noted(&fleet, "tick");
+    assert!(
+        !now.0.contains(&gone) && now.0.len() == 2 && now.1 == 0,
+        "{now:?}"
+    );
+}
+
+/// Two notes a run, the others in the next ones.
+#[test]
+fn two_notes_a_run() {
+    let t = T::new();
+    let f = fleets_with_starts(&t, 5);
+    t.k.advance(crate::rules::OPEN_TIMEOUT_MS + 1);
+    f.iter().for_each(|(_, session)| t.refuse(session, true));
+    let count = || {
+        f.iter()
+            .filter(|(fleet, _)| !t.noted(fleet, "tick").0.is_empty())
+            .count()
+    };
+    for n in [2, 4, 5, 5] {
+        t.tick();
+        assert_eq!(count(), n);
+    }
 }

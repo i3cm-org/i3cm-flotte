@@ -215,3 +215,6 @@ flotte-ui-write-blocked = Typing is blocked by a part you cannot write:
 flotte-ui-task = Task
 flotte-ui-schedule-resting = Schedule { $op } is resting after repeated failures. A tenant administrator resumes it (POST /v1/generators/{ $id }/resume).
 flotte-ui-tasks-outdated = tasks too old: tasks 0.7.0-alpha.11 or newer is required
+flotte-ui-schedule-overdue = The schedule of this fleet is behind: a job should have ended at least five minutes ago.
+flotte-ui-schedule-error = Schedule { $op } cannot write { $name }: { $error }, for { $since }
+flotte-ui-schedule-more = Schedule { $op } cannot write { $count } more.

@@ -143,7 +143,7 @@ impl F {
 fn each_unit_is_written_in_a_transaction_of_its_own() {
     let f = f(3);
     let r = f.run();
-    let a = json!({ "deferred": 0, "failed": 0, "firstError": null });
+    let a = json!({ "deferred": 0, "failed": 0, "firstError": null, "noteFailed": 0 });
     assert_eq!(r.r, Ok(a.clone()));
     assert_eq!(f.written(), f.ids);
     assert_eq!(f.k.w.borrow().txs.len(), 3);
@@ -244,7 +244,7 @@ fn an_error_costs_its_unit_alone() {
     };
     f.at(0, 4);
     let r = f.run_with(work, &[], &[]);
-    let v = json!({ "deferred": 1, "failed": 2, "firstError": "some.error" });
+    let v = json!({ "deferred": 1, "failed": 2, "firstError": "some.error", "noteFailed": 0 });
     assert_eq!(r.r, Ok(v));
     assert_eq!(f.written(), [f.ids[0].clone()]);
     assert_eq!(f.open(), 0);
@@ -280,7 +280,7 @@ fn no_transaction_to_be_had_ends_the_run_without_an_error() {
     let f = f(3);
     let others: Vec<String> = (0..16).map(|_| id_of(&begin(&f, 600))).collect();
     let r = f.run();
-    let none = json!({ "deferred": 3, "failed": 0, "firstError": null });
+    let none = json!({ "deferred": 3, "failed": 0, "firstError": null, "noteFailed": 0 });
     assert_eq!(r.r, Ok(none.clone()));
     for id in others {
         f.k.module_code(&f.me, |_, h| h.rollback_transaction(&id))
@@ -393,4 +393,29 @@ fn every_object_is_looked_at_first_at_some_time() {
         assert_eq!(seen.len(), m, "{m}");
     }
     assert_eq!(first_look(7, 0), 0);
+}
+
+/// The first note begins before 4.7 s, a second one before 4.5 s; one that is late waits for the
+/// next run and is no failure.
+#[test]
+fn notes_begin_in_time_or_wait() {
+    for (at, n) in [(4_400, 2), (4_600, 1), (4_700, 0)] {
+        let f = f(3);
+        let r = f.k.module_code(&f.me, |_, h| {
+            let fleets: Vec<Value> = f.ids.iter().map(|i| h.get(i).unwrap()).collect();
+            let members = f.ids.iter().map(|i| (i.clone(), i.clone())).collect();
+            let notes = Notes::new(&fleets, members);
+            let mut run = Run::new(h, "tick", MINUTE, &json!({}))?;
+            for i in &f.ids {
+                run.error(i, i, &error("some.error", 409, "", "", json!({})));
+            }
+            f.k_slow(h, at);
+            assert_eq!(run.note(&notes).len(), n, "{at}");
+            Ok(run.answer(json!({})))
+        });
+        assert_eq!(r.unwrap()["noteFailed"], json!(0));
+        let w = f.k.w.borrow();
+        let noted = |i: &&String| w.attr(i, "scheduleErrors").is_string();
+        assert_eq!(f.ids.iter().filter(noted).count(), n, "{at}");
+    }
 }

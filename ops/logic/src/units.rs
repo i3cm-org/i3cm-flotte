@@ -21,6 +21,11 @@ pub const READ_END_MS: i64 = 2_000;
 /// A unit begins before this: after a wait of five seconds 1.5 s are left for it.
 pub const UNIT_START_MS: i64 = 3_500;
 
+/// The first note about failed units (`scheduleErrors`) begins before this,
+pub const NOTE_LAST_MS: i64 = 4_700;
+/// a second one before this.
+pub const NOTE_START_MS: i64 = 4_500;
+
 /// How long a unit's transaction lives at most, should its run be cut off.
 const TTL_S: i64 = 30;
 /// An open transaction of a run is at most this old; an older one was left behind.
@@ -135,6 +140,8 @@ pub struct Run<'a> {
     worked: usize,
     /// ended early because no transaction was to be had
     full: bool,
+    /// notes at fleets that could not be written
+    note_failed: usize,
 }
 
 impl<'a> Run<'a> {
@@ -169,6 +176,7 @@ impl<'a> Run<'a> {
             begun: 0,
             worked: 0,
             full: false,
+            note_failed: 0,
         })
     }
 
@@ -308,7 +316,20 @@ impl<'a> Run<'a> {
             "firstError".into(),
             json!(self.first.as_ref().map(|(e, _)| e)),
         );
+        m.insert("noteFailed".into(), json!(self.note_failed));
         Value::Object(m)
+    }
+
+    /// Writes the units that wait, says at their fleets which ones fail, and ends the run.
+    pub fn finish<W: Work>(
+        &mut self,
+        work: &mut W,
+        waiting: Vec<W::Unit>,
+        notes: &Notes,
+    ) -> Result<(), String> {
+        self.write(work, waiting, &notes.objects(self.schedule))?;
+        let seen = self.note(notes);
+        self.verdict(&seen)
     }
 }
 
@@ -410,5 +431,7 @@ pub fn first_look(n: i64, m: usize) -> usize {
     (n.rem_euclid(m) * step).rem_euclid(m) as usize
 }
 
+mod notes;
+pub use notes::{Notes, stored};
 #[cfg(test)]
 mod tests;

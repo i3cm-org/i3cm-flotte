@@ -565,9 +565,6 @@ pub struct World {
     /// tests: milliseconds each read (and each `account-info`) of module code takes
     pub read_delay: i64,
     pub info_delay: i64,
-    /// tests: this many of the next orders of module code meet a row another order is writing
-    /// (`order.retry`)
-    pub retry_next: u32,
     /// tests: someone else writes this object just before the next order of module code
     pub race: Option<String>,
     /// time spent by reads in the running operation, added to the clock at its end
@@ -601,6 +598,9 @@ pub struct World {
     pub no_slot: bool,
     /// tests: milliseconds each side request of module code takes
     pub side_delay: i64,
+    /// tests: no transaction of module code can be begun (this error), or listed
+    pub refuse_begin: Option<String>,
+    pub refuse_list: bool,
     /// tests: a hook refuses the end of every transaction that wrote the object, with this error id
     pub refuse_end: BTreeMap<String, String>,
     /// objects written in the open order
@@ -2347,10 +2347,6 @@ impl Host for Handle<'_> {
         {
             o.version += 1;
         }
-        if w.retry_next > 0 {
-            w.retry_next -= 1;
-            return Err(err("order.retry", 409));
-        }
         w.apply(&self.me, ops)
     }
     fn text(&self, id: &str, text_type: &str) -> Result<String, String> {
@@ -2667,7 +2663,6 @@ impl Kernel {
                 let mut back = *w.base.take().expect("the state before the operation");
                 back.generators = w.generators.clone();
                 back.race = w.race.clone();
-                back.retry_next = w.retry_next;
                 *w = back;
             }
         }

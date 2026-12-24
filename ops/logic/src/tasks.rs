@@ -22,7 +22,7 @@ use serde_json::{Map, Value, json};
 use crate::job::{self, Part};
 use crate::ops::deactivated;
 use crate::rules::JobState;
-use crate::units::{Objects, Run, Step, Unit, Work, first_look, look};
+use crate::units::{Notes, Objects, Run, Step, Unit, Work, first_look, look};
 use crate::{
     AGENT, FLEET, Host, ORIGIN, SESSION, TASK, TASK_ROLE, attr, attr_str, attr_time, first_ref,
     has_type, id_of, query_all, refs, time,
@@ -471,9 +471,13 @@ impl Work for Counts {
 }
 
 /// Writes what waits, and the answer of the run.
-fn write(mut run: Run, waiting: Vec<Waiting>, mut c: Counts) -> Result<Value, String> {
-    run.write(&mut c, waiting, &Default::default())?;
-    run.verdict(&Default::default())?;
+fn write(
+    mut run: Run,
+    waiting: Vec<Waiting>,
+    mut c: Counts,
+    notes: &Notes,
+) -> Result<Value, String> {
+    run.finish(&mut c, waiting, notes)?;
     Ok(run.answer(json!({
         "attached": c.attached, "updated": c.updated, "detached": c.detached,
         "foreign": c.foreign, "blocked": c.blocked, "denied": c.denied, "tasksOutdated": false,
@@ -708,7 +712,9 @@ pub fn sync_tasks(h: &dyn Host, p: &Value) -> Result<Value, String> {
             Err(e) => run.error(&id_of(a), &first_ref(a, "fleet").unwrap_or_default(), &e),
         }
     }
-    write(run, waiting, c)
+    let mut objects = members(&agents);
+    objects.extend(fleets.iter().map(|f| (id_of(f), id_of(f))));
+    write(run, waiting, c, &Notes::new(&fleets, objects))
 }
 
 /// All fleets, sessions (by id) and agents (in the order of their ids), read to the end.
@@ -721,6 +727,14 @@ fn lists(h: &dyn Host) -> Result<Lists, String> {
     let mut agents = all(AGENT)?;
     agents.sort_by_key(id_of);
     Ok((fleets, sessions, agents))
+}
+
+/// The agents a schedule looks at, each with its fleet.
+fn members(agents: &[Value]) -> BTreeMap<String, String> {
+    agents
+        .iter()
+        .map(|a| (id_of(a), first_ref(a, "fleet").unwrap_or_default()))
+        .collect()
 }
 
 /// The names of the fleets by their ids.
@@ -824,7 +838,8 @@ pub fn sync_account_tasks(h: &dyn Host, p: &Value) -> Result<Value, String> {
             Err(e) => run.error(&id_of(a), &first_ref(a, "fleet").unwrap_or_default(), &e),
         }
     }
-    write(run, waiting, c)
+    let objects = members(&agents);
+    write(run, waiting, c, &Notes::new(&fleets, objects))
 }
 
 #[cfg(test)]

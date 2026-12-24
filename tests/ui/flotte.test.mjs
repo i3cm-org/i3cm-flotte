@@ -859,10 +859,33 @@ test("manage fleets: a resting schedule and a tasks module that is too old are w
   assert.equal(find(q, "data-health", "tasks-outdated"), null);
 });
 
+test("a fleet says which objects a schedule cannot write, after five minutes, and that it is behind", async () => {
+  const session = "00000000-0000-4000-8000-0000000000e1";
+  const slot = (since, more = 0) => ({ items: [{ object: session, error: "some.hook", since }], more });
+  const told = async (make, scheduleErrors, scheduleOverdue) => {
+    const body = { ...overview(agent({})), canAdmin: true };
+    Object.assign(body.fleets[0], { scheduleErrors, scheduleOverdue });
+    const { p } = make({ "POST /v1/modules/flotte/ops/overview": { body } });
+    await settle(); await settle();
+    return p;
+  };
+  for (const make of [page, fleetsPage]) {
+    const p = await told(make, { tick: slot("2026-12-07T09:55:00.000Z", 3), syncTasks: slot("2026-12-07T09:55:01.000Z", 3) }, true);
+    assert.match(find(p, "data-schedule", `tick-${session}`).getAttribute("class"), /flotte-warning/);
+    assert.ok(find(p, "data-schedule", "tick-more"));
+    assert.ok(find(p, "data-schedule", "overdue"));
+    assert.equal(find(p, "data-schedule", `syncTasks-${session}`), null, "too young");
+    assert.equal(find(p, "data-schedule", "syncTasks-more"), null);
+    const q = await told(make, null, false);
+    assert.equal(find(q, "data-schedule", "overdue"), null);
+    assert.equal(find(q, "data-schedule", `tick-${session}`), null);
+  }
+});
+
 test("the hint at the pane says where input stays", async () => {
   const en = (await import("node:fs")).readFileSync("i3cm/i18n/en.ftl", "utf8");
   assert.match(en, /^flotte-ui-input-warning = Do not type secrets: input is kept in object versions and the audit trail\.$/m);
-  for (const key of ["flotte-ui-current-job", "flotte-ui-task", "flotte-ui-schedule-resting", "flotte-ui-tasks-outdated", "flotte-ui-write-blocked", "flotte-ui-input-length", "flotte-ScreenJob-name"]) {
+  for (const key of ["flotte-ui-current-job", "flotte-ui-task", "flotte-ui-schedule-resting", "flotte-ui-tasks-outdated", "flotte-ui-schedule-error", "flotte-ui-schedule-more", "flotte-ui-schedule-overdue", "flotte-ui-write-blocked", "flotte-ui-input-length", "flotte-ScreenJob-name"]) {
     assert.match(en, new RegExp(`^${key} = `, "m"), key);
   }
 });
