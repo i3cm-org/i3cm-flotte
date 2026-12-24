@@ -166,7 +166,10 @@ request line was not complete.
 - A process of the agent that runs under another account cannot be ended by
   the pane host. The removal waits five seconds for it, then answers 502 with
   `a process of the agent runs under another account and did not end`; the slot
-  stays taken, and the removal can be repeated.
+  stays taken. At the pane host the call can be repeated as often as you like;
+  a removal ordered through the module ends for good after five failed attempts
+  and then waits in the kernel's failure list
+  ([drone.md](drone.md#removing-an-agents-home)).
 - Stopping a session (`DELETE /v1/sessions/<agent>`) whose home somebody
   deleted beside the pane host is answered with 502, since tmux runs in the
   home. Remove the agent instead: that works without the home.

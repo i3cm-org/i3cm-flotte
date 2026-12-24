@@ -37,7 +37,7 @@ v0.13.0-alpha.2, follows.
    | Answer | Meaning |
    |---|---|
    | exit status 0, `"ok": true` | the kernel can run the module |
-   | exit status 1, an error for `flotte` with `module code does not fit the kernel: …` | do not install: the kernel would not start any more |
+   | exit status 1, an error for `flotte` with `module code does not fit the kernel: …` | do not install: the kernel would not start any more (the kernel's own help says only that it would refuse the module or leave it out) |
    | exit status 1, `path.unknown_attribute` | the `tasks` package is missing from the call, or too old. Says nothing about the kernel |
 
    - **Always give the `tasks` package that runs on the instance.** Without it the check takes the
@@ -47,8 +47,10 @@ v0.13.0-alpha.2, follows.
      result, or the feature in `GET /v1/version`.
    - The check looks neither at the signature nor at the database.
 
-3. **Install, and restart the kernel at once**, while the package you replace is at hand, and not at
-   some later time:
+3. **Have the package of the version that runs now at hand**, with its signature:
+   `flotte-0.7.0.tar.gz` and `flotte-0.7.0.tar.gz.sig`. It is the way back.
+
+4. **Install, and restart the kernel at once**, not at some later time:
 
    ```sh
    i3cm-server module install flotte-0.8.0.tar.gz
@@ -63,9 +65,21 @@ v0.13.0-alpha.1:
 Error: internal: module code does not fit the kernel: component imports instance `i3cm:module/host@0.13.0`, but a matching implementation was not found in the linker {"module": String("flotte")}
 ```
 
-**The way back:** install the version that ran before, with the same command, and start the kernel
-again:
+**The way back:** install the version that ran before, then start the kernel again. The server's
+container does not stay up, so `exec` into it does not work: use a **one-shot container with the same
+modules directory and the same database**. With the kernel's compose file:
 
 ```sh
-i3cm-server module install flotte-0.7.0.tar.gz
+docker compose -f deploy/compose.yaml stop server
+docker compose -f deploy/compose.yaml run --rm -v /path/to/packages:/packages:ro server \
+    module install /packages/flotte-0.7.0.tar.gz
+docker compose -f deploy/compose.yaml up -d server
 ```
+
+- `/path/to/packages` is the directory with the old package and its `.sig`. Both must be readable for
+  the container's user.
+- Give the same `-p <project>`, if you started with one, and the same `-f` files as for the instance.
+  Otherwise compose mounts other volumes, and the installation goes to the wrong place.
+- The image's entrypoint is the server program, so `run` takes its arguments only.
+- Without compose, start the same image once with the volumes, the environment and the network of the
+  server's container, and with these arguments.
