@@ -27,7 +27,8 @@ sessions, who sees a pane and types into it.
 | `flotte:agent` | by the module, to the agent's own account (`createAccount`, `linkAccount`; for an account of another module only at its sponsor's request) | the agent's room | reads its session and registers its pane; every other write is refused |
 
 No profile of the module lets anyone grant, delete or freeze its objects, and no one but the
-module writes them, with one exception: the agent's own account links its own session to itself
+module writes them, with two exceptions: whoever holds `write` on `tasks:Task` works on the task at
+an agent or fleet ([Tasks](#tasks)), and the agent's own account links its own session to itself
 (registering its pane). Not even a tenant administrator can make that link for it. `paneOwner`
 and `paneWriter` hold `write` on the session and on its two job parts only because the kernel's
 input route asks for it; a write of their own there is refused (`flotte.managed`). No profile of
@@ -192,7 +193,9 @@ The module runs three schedules as its own account. The kernel lists them as gen
 | `syncAccountTasks` | every hour at minute 30 | the same for agents whose account the module made, with the account's state from the kernel (code tried again, tokens) |
 
 The two task schedules are apart from `tick` on purpose: when the tasks module refuses a write,
-only that run of a task schedule is lost, never the fleet's work. Every third run of a task
+only that run of a task schedule is lost. (Where a task already hangs at an agent or fleet, the
+kernel asks the tasks module about the fleet's own writes there too; a tasks module that refuses
+those holds them up.) Every third run of a task
 schedule does nothing, the next writes up to 20 tasks, the third exactly one; so one task the
 tasks module keeps refusing does not hold up the others for long, and the schedule does not fail
 three times in a row.
@@ -210,10 +213,10 @@ removed agents are not deleted; while a task schedule rests, tasks neither appea
 
 **"tasks too old".** The module installs only next to a `tasks` that knows the attribute `role`: with
 an older one, such as the 0.6.0 bundled with kernel 0.12.8, the kernel refuses the package with
-`path.unknown_attribute` and keeps the version of flotte it has. Should an older `tasks` come back
-later, the page "Manage fleets" shows `tasks too old: tasks 0.7.0-alpha.11 or newer
-is required`. The task schedules then write nothing; everything else works. Install `tasks` 0.7.0-alpha.11 or newer. A
-`tasks` that knows `role` but is older than that is not detected.
+`path.unknown_attribute` and keeps the version of flotte it has. As a second line, a running
+module that meets a `tasks` without `role` lets its task schedules write nothing, and the page
+"Manage fleets" shows `tasks too old: tasks 0.7.0-alpha.11 or newer is required`. Install `tasks`
+0.7.0-alpha.11 or newer. A `tasks` that knows `role` but is older than that is not detected.
 
 ## Pages
 

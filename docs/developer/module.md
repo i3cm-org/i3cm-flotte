@@ -46,9 +46,10 @@ administrator does.
 
 **`guard` and tasks.** The kernel runs the `update` hooks of every type an object carries, whatever
 types the operation names. So `guard` also runs when someone works on the `tasks:Task` of an agent
-or a fleet; it lets an `update` pass that names `tasks:Task` and no other type, and leaves the
-decision to the kernel's rights and the hooks of the tasks module. An `update` that names a type of
-this module, or any other type beside the task, gets `422 flotte.managed`.
+or a fleet; it lets an `update` there pass whose `types` name exactly `tasks:Task`, and leaves the
+decision to the kernel's rights and the hooks of the tasks module. Every other `update` gets
+`422 flotte.managed`: one that names another type, alone or beside the task (a `tasks:Deadline`
+too), and every one at a session.
 
 No reference of the module's types to an account or a person is required: when the kernel deletes
 an account, the references to it end with it (the module's hooks do not run for that), and no
@@ -189,8 +190,8 @@ session's id is called `job` and the number `seq`.
   ([../tenant-admin/module.md](../tenant-admin/module.md#what-is-kept-of-an-input)).
 - **An ended part stays attached** with its outcome: the caller reads the result there, and a
   failed start or wipe is the reason of a task. The schedule takes it off a day after it ended
-  (the end `…RequestedBy` unlinked first, seen or not, then `detach`), unless a new job overwrote it before. A
-  `wipe` that ended on an agent being removed is not taken off.
+  (the end `…RequestedBy` unlinked first, seen or not, then `detach`), unless a new job overwrote
+  it before. A `wipe` that ended on an agent being removed is not taken off.
 
 **Rights and `guard`.** The kernel's input route (`POST /v1/agents/{account}/pane/keys`) asks
 `write` without a type on the session, that is `write` on every type the session carries, whether
@@ -420,8 +421,8 @@ catalog of `tasks`.
 **Whose task it is.** A task part with the role `flotte:fleetOperator` is the module's. A part
 with another role or none is foreign: never written, never detached, and no second one beside it
 (`foreign` in the run's answer). The module's own task with a parent, subtasks or a recurrence is
-left as it is (`blocked`). The module declares nothing at `tasks:Task`, and its hook `guard` does
-not run for writes that name only `tasks:Task`: people with `write` there work on the task.
+left as it is (`blocked`). The module declares nothing at `tasks:Task`, and its hook `guard` lets
+an `update` that names only `tasks:Task` pass: people with `write` there work on the task.
 
 **Only two schedules write tasks,** never an operation a person or the drone calls. If the tasks
 module refuses a write, the kernel drops the whole operation, and with `reportState` or `tick`
@@ -429,6 +430,11 @@ the fleet's work would hang on the tasks module; so the price is a delay instead
 are declared like `tick` and could be called by an account; they act only when the identity that
 runs them is the one of the module's generator `schedule:<op>`, and answer `{}` to anyone else,
 without a read or a write.
+
+One dependence stays: the kernel runs the hooks of the tasks module in every write of an object that
+carries a task, also when the module writes only its own attributes there. While the tasks module
+refuses or times out at an agent or fleet, an operation that writes that object (`claimJob` of a
+drone that was silent, `linkAccount`, `tick` when it marks an agent) fails with it.
 
 Each run, in this order:
 

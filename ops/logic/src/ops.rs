@@ -583,9 +583,7 @@ pub fn bind_drone(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
     if !old.is_empty() && sys.get(&old).is_ok() {
         ops.push(json!({ "op": "delete", "id": old }));
     }
-    if first_ref(&fleet, "drone").is_some() {
-        ops.push(json!({ "op": "unlink", "id": fleet_id, "end": "drone" }));
-    }
+    ops.push(json!({ "op": "unlink", "id": fleet_id, "end": "drone" }));
     ops.push(
         json!({ "op": "link", "reference": "flotte:Fleet.drone", "from": fleet_id, "to": drone }),
     );
@@ -653,9 +651,7 @@ pub fn retire_fleet(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     if !asg.is_empty() && sys.get(&asg).is_ok() {
         ops.push(json!({ "op": "delete", "id": asg }));
     }
-    if first_ref(&fleet, "drone").is_some() {
-        ops.push(json!({ "op": "unlink", "id": fleet_id, "end": "drone" }));
-    }
+    ops.push(json!({ "op": "unlink", "id": fleet_id, "end": "drone" }));
     ops.push(update(
         fleet_id,
         FLEET,
@@ -887,12 +883,14 @@ fn account_not_deleted(account: &str, e: String) -> String {
 /// assigned apart, since its id is kept on the agent.
 fn bind_account_ops(ctx: &Ctx, account: &str) -> Vec<Value> {
     let mut ops = Vec::new();
+    // an end is unlinked also when this handle sees none: it may name an account the carrier does
+    // not read, and unlinking an empty end does nothing
     let old = first_ref(&ctx.agent, "account");
-    if old.is_some() && old.as_deref() != Some(account) {
+    if old.as_deref() != Some(account) {
         ops.push(json!({ "op": "unlink", "id": ctx.agent_id, "end": "account" }));
     }
     // only the carrier ends a registration; the agent registers anew with its own token
-    if first_ref(&ctx.session, "account").is_some_and(|x| x != account) {
+    if first_ref(&ctx.session, "account").as_deref() != Some(account) {
         ops.push(json!({ "op": "unlink", "id": ctx.session_id, "end": "account" }));
     }
     if old.as_deref() != Some(account) {
@@ -1515,12 +1513,8 @@ pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
         }
         None => None,
     };
-    if account.is_some() {
-        ops.push(json!({ "op": "unlink", "id": agent_id, "end": "account" }));
-    }
-    if first_ref(&ctx.session, "account").is_some() {
-        ops.push(json!({ "op": "unlink", "id": ctx.session_id, "end": "account" }));
-    }
+    ops.push(json!({ "op": "unlink", "id": agent_id, "end": "account" }));
+    ops.push(json!({ "op": "unlink", "id": ctx.session_id, "end": "account" }));
     ops.push(update(
         agent_id,
         AGENT,
@@ -1601,9 +1595,7 @@ pub fn start_session(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Val
         assignment: owner,
     }];
     ops = Vec::new();
-    if first_ref(&ctx.session, "startedBy").is_some() {
-        ops.push(json!({ "op": "unlink", "id": ctx.session_id, "end": "startedBy" }));
-    }
+    ops.push(json!({ "op": "unlink", "id": ctx.session_id, "end": "startedBy" }));
     ops.push(json!({ "op": "link", "reference": "flotte:Session.startedBy", "from": ctx.session_id, "to": me }));
     ops.push(update(&ctx.session_id, SESSION, json!({ "state": "starting", "stateSince": time::iso(t), "startedAt": time::iso(t), "holders": holder_strings(&hs) })));
     let (w, seq) = write_job(&ctx, Part::Run, "start", &me, t, Map::new());
@@ -2502,12 +2494,19 @@ fn registers_own_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> bool {
         && attr_str(&ctx.agent, AGENT, "state") == "active"
 }
 
-/// Whether a hook event is an `update` that names `tasks:Task` and nothing else. The kernel runs
-/// the `update` hooks of every type an object carries, whatever types the operation names, so
-/// `guard` also sees people working on a task at an agent or fleet. Whether they may is for the
-/// kernel's rights and the hooks of the tasks module; no value of this module is written.
+/// Whether a hook event is an `update` of an agent or fleet that names `tasks:Task` and nothing
+/// else. The kernel runs the `update` hooks of every type an object carries, whatever types the
+/// operation names, so `guard` also sees people working on a task there. Whether they may is for
+/// the kernel's rights and the hooks of the tasks module; no value of this module is written. A
+/// session is left out: the module puts no task there, and each write would give it a new version,
+/// which the jobs and the schedule `tick` give way to.
 fn writes_only_the_task(p: &Value) -> bool {
-    p.get("on").and_then(Value::as_str) == Some("update")
+    let on_task_holder = p
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t == AGENT || t == FLEET);
+    on_task_holder
+        && p.get("on").and_then(Value::as_str) == Some("update")
         && p.pointer("/op/op").and_then(Value::as_str) == Some("update")
         && p.pointer("/op/types")
             .and_then(Value::as_object)

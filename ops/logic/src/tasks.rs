@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The module's tasks: a part `tasks:Task` with the role `flotte:fleetOperator` at an agent or a
 //! fleet, while something there needs a person. Only the module's carrier writes them, only in two
-//! schedules of its own (`syncTasks` minutely, `syncAccountTasks` hourly): a refusal of the tasks
-//! module loses just that run, never an operation of the fleet. Nobody ticks such a task off; it
+//! schedules of its own (`syncTasks` minutely, `syncAccountTasks` hourly): when the tasks module
+//! refuses such a write, just that run is lost. Nobody ticks such a task off; it
 //! goes when what asked for it is gone.
 //!
 //! A task's subject has a fixed form: a head (`Fleet <fleet>, agent <agent>: ` or
@@ -79,7 +79,22 @@ pub const TOKEN_WARN_MS: i64 = 14 * time::DAY_MS;
 pub const NEVER_STARTED_MS: i64 = time::DAY_MS;
 
 /// The pieces the hourly run owns at an agent: the minutely run keeps them as they are.
-const ACCOUNT_PIECES: [&str; 3] = ["code retried", "no token", "token ends "];
+const ACCOUNT_PIECES: [&str; 2] = ["code retried", "no token"];
+const TOKEN_ENDS: &str = "token ends ";
+
+/// Whether a piece is one the hourly run writes, in its exact form: a subject can be changed by
+/// hand, and other text must not stay in it.
+fn account_piece(p: &str) -> bool {
+    ACCOUNT_PIECES.contains(&p)
+        || p.strip_prefix(TOKEN_ENDS).is_some_and(|d| {
+            d.len() == 10
+                && d.bytes().enumerate().all(|(i, b)| match i {
+                    4 | 7 => b == b'-',
+                    _ => b.is_ascii_digit(),
+                })
+        })
+}
+
 /// The last piece of an agent's subject; the pieces of the hourly run stand before it.
 const PROFILE_ENDED: &str = "profile ended";
 
@@ -224,7 +239,7 @@ pub fn agent_pieces(f: &AgentFacts, now: i64) -> (Vec<String>, bool) {
                 .and_then(time::parse)
             && ends - now <= TOKEN_WARN_MS
         {
-            out.push(format!("token ends {}", time::day(ends)));
+            out.push(format!("{TOKEN_ENDS}{}", time::day(ends)));
         }
     }
     if !f.assignment && !f.account_id.is_empty() {
@@ -624,7 +639,7 @@ fn kept_pieces(agent: &Value) -> Vec<String> {
     pieces(&attr_str(agent, TASK, "subject"))
         .unwrap_or_default()
         .into_iter()
-        .filter(|p| ACCOUNT_PIECES.iter().any(|k| p.starts_with(k)))
+        .filter(|p| account_piece(p))
         .collect()
 }
 
@@ -879,6 +894,23 @@ pub fn sync_account_tasks(h: &dyn Host, _p: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_exact_pieces_of_the_hourly_run_are_kept() {
+        for p in ["code retried", "no token", "token ends 2027-01-03"] {
+            assert!(account_piece(p), "{p}");
+        }
+        for p in [
+            "code retried twice",
+            "no tokens",
+            "token ends soon",
+            "token ends 2027-01-03 or so",
+            "token ends ",
+            "account off",
+        ] {
+            assert!(!account_piece(p), "{p}");
+        }
+    }
 
     #[test]
     fn subjects_shorten_names_in_steps() {

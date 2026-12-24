@@ -161,4 +161,4 @@ The audit records are described in
 > ([decisions/0013](../decisions/0013-one-container-image-per-fleet-one-uid-per-agent.md)).
 >
 > The module is now in development: [module.md](module.md) documents its profiles and
-> rights as built against a kernel mock.
+> rights.

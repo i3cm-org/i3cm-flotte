@@ -1050,7 +1050,8 @@ impl World {
                     return Err(err("rights.denied", 404));
                 }
             }
-            if written.iter().any(|t| t == "tasks:Task") {
+            // the hooks of the tasks module run in every write of an object that carries a task
+            if written.iter().chain(&hooked).any(|t| t == "tasks:Task") {
                 self.tasks_rules(account, op, &id)?;
             }
             match kind.as_str() {

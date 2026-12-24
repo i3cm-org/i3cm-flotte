@@ -79,8 +79,7 @@ docker compose -f deploy/compose.yaml up -d          # after deploy/.env and dep
 ## The module `flotte` (0.5.0, before 1.0)
 
 The module needs kernel 0.12.8 or later and the module `tasks` 0.7.0-alpha.11 or newer. Its tests
-run against a kernel mock; the checks of earlier versions have also run against a real kernel
-0.12.7. This tree is version 0.5.0; see
+run against a kernel mock; its checks have also run against a real kernel 0.12.8. This tree is version 0.5.0; see
 [docs/release-notes/0.5.0.md](docs/release-notes/0.5.0.md).
 
 - **Pane host:** `i3cm-flotte-panehost` in `panehost/` runs one tmux server

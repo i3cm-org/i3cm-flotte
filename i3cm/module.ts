@@ -136,7 +136,8 @@ export const operations: Op[] = [
   { name: "reportState", impersonates: ["system"], directOnly: true },
   { name: "overview", dataSource: true },
   { name: "jobs", dataSource: true },
-  /** Hook handler: refuses every write to the module's objects not made by its carrier. */
+  /** Hook handler: refuses every write to the module's objects not made by its carrier, with the
+    * two exceptions named at `hooks`. */
   { name: "guard", impersonates: ["system"], hookOnly: true },
   /** Schedule: ages jobs, resets failed starts, detaches old jobs, deletes removed agents. */
   { name: "tick" },
@@ -186,8 +187,9 @@ export const pages: PageDef[] = [
 
 /** Every write to the module's objects that its carrier does not make is refused (`guard`), also
  * one by a tenant administrator through the object API; no object of a marker type is ever
- * created. One write passes: the agent account bound to an agent (`Agent.account`) links
- * `account` of that agent's session to itself (registering its pane); unlinking it does not. Placing, removing and moving run no hook. Written out as a plain literal: typecat reads
+ * created. Two writes pass: an update of an agent or fleet that names `tasks:Task` alone (people
+ * working on the task; the kernel runs these hooks for it too), and the agent account bound to an agent (`Agent.account`) linking
+ * `account` of that agent's session to itself (registering its pane); unlinking it does not pass. Placing, removing and moving run no hook. Written out as a plain literal: typecat reads
  * `module.ts` statically and accepts no computed values. */
 export const hooks: HookDef[] = [
   // create, update and delete of the module's objects

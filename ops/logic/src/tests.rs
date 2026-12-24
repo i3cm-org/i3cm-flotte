@@ -5413,18 +5413,69 @@ fn people_work_on_the_task_and_write_nothing_of_the_module_with_it() {
             "{types}"
         );
     }
-    // only the event `update` passes, and only with the operation it names
+    // only the event `update` passes, only with the operation it names, and only at the types the
+    // module puts tasks on: a task someone put on a session is not written, or its versions would
+    // hold up the jobs
     let types = json!({ "tasks:Task": task });
-    for (on, op) in [
-        ("create", "attach"),
-        ("delete", "update"),
-        ("update", "create"),
-        ("text", "update"),
+    for (ty, on, op) in [
+        ("flotte:Agent", "create", "attach"),
+        ("flotte:Agent", "delete", "update"),
+        ("flotte:Agent", "update", "create"),
+        ("flotte:Agent", "text", "update"),
+        ("flotte:Session", "update", "update"),
+        ("flotte:Job", "update", "update"),
+        ("flotte:Screen", "update", "update"),
     ] {
-        let p = json!({ "phase": "before", "on": on, "type": "flotte:Agent", "id": t.agent,
+        let p = json!({ "phase": "before", "on": on, "type": ty, "id": t.agent,
             "op": { "op": op, "id": t.agent, "types": types } });
-        assert_eq!(guard_says(&t, &t.admin, p), "flotte.managed", "{on} {op}");
+        assert_eq!(
+            guard_says(&t, &t.admin, p),
+            "flotte.managed",
+            "{ty} {on} {op}"
+        );
     }
+}
+
+/// The simulator runs hooks as the kernel does: those of every type the object carries, also when
+/// the operation names a type of another module only.
+#[test]
+fn an_update_runs_the_hooks_of_every_type_of_the_object() {
+    let t = T::new();
+    let tenant_admin = t.k.person("tenant-admin");
+    t.k.assign("test:tenantAdmin", &tenant_admin, "root");
+    {
+        let mut w = t.k.w.borrow_mut();
+        let o = w.objs.get_mut(&t.agent).unwrap();
+        o.types.push("other:Part".into());
+        o.parts.insert("other:Part".into(), serde_json::Map::new());
+    }
+    let order = json!([{ "op": "update", "id": t.agent, "types": { "other:Part": {} } }]);
+    let r = t.k.w.borrow_mut().apply(&tenant_admin, &order);
+    assert_eq!(eid(r), "flotte.managed");
+}
+
+/// A known limit: the hooks of the tasks module run in every write of an object that carries a
+/// task. When it refuses one, the operation that writes the agent or fleet is lost with it.
+#[test]
+fn a_refusing_tasks_module_stops_writes_of_the_object_with_the_task() {
+    let t = T::new();
+    t.set(
+        &t.fleet,
+        json!({ "droneSilentSince": crate::time::iso(t.k.now()) }),
+    );
+    t.sync();
+    assert!(t.task(&t.fleet).is_some());
+    ok(t.k.call(
+        &t.op,
+        "startSession",
+        json!({ "agent": t.agent }),
+        Via::Request,
+    ));
+    let job = t.current(&s(&t.open_jobs()[0], "id"));
+    t.k.w.borrow_mut().poison.insert(t.fleet.clone());
+    assert_eq!(eid(t.claim(&job)), "tasks.refused");
+    t.k.w.borrow_mut().poison.clear();
+    ok(t.claim(&job));
 }
 
 /// The end that names who asked for a job may name an account the carrier does not read; its

@@ -75,4 +75,4 @@ Tests run in the container build; see
 > they are built. The HTTP API of 0.3 is then transitional.
 >
 > The module is now in development: [module.md](module.md) documents its types and
-> operations as built against a kernel mock.
+> operations.
