@@ -904,7 +904,9 @@ kernel upgrades the module in a tenant. It works in sections of at most 10 order
 1 to 3 find their work afresh each time; step 4 walks the sessions in the order of their ids,
 `after` being the last one done. A section may run twice, and a second run changes no data.
 An upgrade from a version before 0.6.0 gives every session a new version, also where it moves
-nothing, because the kernel counts unlinking an empty end as a write. An upgrade from 0.6.0 or
+nothing, when the kernel lacks the fixes of 0.12.10 (0.13.0-alpha.1 does): there unlinking an empty
+end counts as a write. A kernel with them gives no version there; it asks for `read` on the object
+of every `unlink` with `end`, which the module's carrier has. An upgrade from 0.6.0 or
 later (`from`, which the kernel gives the hook) writes only sessions with an old end that still
 shows an account, so normally none.
 

@@ -1391,13 +1391,23 @@ impl World {
                 "unlink" => {
                     let end = s("end");
                     let target = op.get("target").and_then(Value::as_str).map(String::from);
-                    self.touch(&id);
-                    self.links.retain(|l| {
+                    // who cannot read the object does not find it, whatever stands at the end
+                    if account != KERNEL && !self.reads(account, &id) {
+                        return Err(err("object.not_found", 404));
+                    }
+                    let ended = |l: &Link| {
                         let mine = (l.from == id && forward(&l.reference) == end)
                             || (l.to == id && reverse(&l.reference) == end);
                         let other = if l.from == id { &l.to } else { &l.from };
-                        !(mine && target.as_ref().is_none_or(|t| t == other))
-                    });
+                        mine && target.as_ref().is_none_or(|t| t == other)
+                    };
+                    if self.links.iter().any(ended) {
+                        self.links.retain(|l| !ended(l));
+                        self.touch(&id);
+                    } else if target.is_some() {
+                        return Err(err("reference.not_found", 404));
+                    }
+                    // an empty end: nothing changes, and the object gets no new version
                 }
                 "delete" => {
                     if !self.objs.contains_key(&id) {
@@ -2444,6 +2454,10 @@ fn allowed(w: &World, caller: &str, list: &[Value]) -> Result<(), String> {
                 t.keys()
                     .all(|t| w.may(caller, s("id"), &format!("write@{t}")))
             }),
+            // by its end: the object must be readable, also where nothing stands at the end
+            "unlink" if !w.reads(caller, s("id")) => {
+                return Err(err("object.not_found", 404));
+            }
             "unlink" => w
                 .end_reference(s("id"), s("end"))
                 .is_some_and(|r| w.may(caller, s("id"), &format!("write@{}", ref_type(r)))),

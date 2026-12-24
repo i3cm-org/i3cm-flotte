@@ -7499,7 +7499,7 @@ fn a_section_of_the_upgrade_runs_twice() {
     assert_eq!(t.who_links(), 0);
 }
 
-/// An upgrade from 0.6.0 or later writes no session: every write gives a session a new version. An
+/// An upgrade from 0.6.0 or later writes no session. An
 /// end that shows an account is moved all the same (an upgrade that a newer version overtook).
 #[test]
 fn a_later_upgrade_leaves_the_sessions_alone() {
@@ -7512,11 +7512,17 @@ fn a_later_upgrade_leaves_the_sessions_alone() {
     }
     assert!(t.orders_since(from).is_empty());
     assert_eq!(t.version(&t.session), v);
-    // from before 0.6.0, or without a version: every session
+    // from before 0.6.0, or without a version: every session; an end that is empty stays unwritten
     for version in ["0.5.0", ""] {
-        let v = t.version(&t.session);
+        let from = t.order_count();
         ok(t.k.upgrade_from(version));
-        assert!(t.version(&t.session) > v, "{version}");
+        let orders = t.orders_since(from);
+        let mut ops = orders.iter().flat_map(ops_of);
+        assert!(
+            ops.any(|o| o["op"] == "unlink" && o["id"] == t.session.as_str()),
+            "{version}"
+        );
+        assert_eq!(t.version(&t.session), v);
     }
     t.as_in_050(&t.session, [Some(&t.op), Some(&t.op), Some(&t.op)]);
     ok(t.k.upgrade_from("0.6.0"));
@@ -9080,4 +9086,99 @@ fn two_notes_a_run() {
         t.tick();
         assert_eq!(count(), n);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ending links by the end of an object
+
+/// Only who reads the object finds it; an empty end is no change, and a link that is not there
+/// cannot be ended.
+#[test]
+fn ending_links_needs_read_and_an_empty_end_changes_nothing() {
+    let t = T::new();
+    let carrier = t.k.w.borrow().carrier.clone();
+    let unlink = |account: &str, end: &str| {
+        let ops = json!([{ "op": "unlink", "id": t.session, "end": end }]);
+        t.k.w.borrow_mut().apply(account, &ops)
+    };
+    t.k.w
+        .borrow_mut()
+        .links
+        .retain(|l| !(l.from == t.session && l.reference == "flotte:Session.account"));
+    let v = t.version(&t.session);
+    ok(unlink(&carrier, "account"));
+    assert_eq!(t.version(&t.session), v, "nothing ended, no new version");
+    let gone = json!([{ "op": "unlink", "id": t.session, "end": "account", "target": t.op }]);
+    assert_eq!(
+        eid(t.k.w.borrow_mut().apply(&carrier, &gone)),
+        "reference.not_found"
+    );
+    t.k.w.borrow_mut().unseen.insert(t.session.clone());
+    assert_eq!(eid(unlink(&carrier, "account")), "object.not_found");
+    assert_eq!(eid(unlink(&carrier, "agent")), "object.not_found");
+}
+
+/// The module ends links as its carrier only. No profile writes a type without reading it, so
+/// nobody who may end a link at an object of the module lacks the read this needs.
+#[test]
+fn whoever_ends_links_reads_the_object() {
+    let mut writers = 0;
+    for p in [
+        "viewer",
+        "operator",
+        "fleetAdmin",
+        "failureAdmin",
+        "fleetOperator",
+        "paneViewer",
+        "paneWriter",
+        "paneOwner",
+        "agent",
+        "drone",
+        "system",
+    ] {
+        let rights = crate::sim::profile_rights(&format!("flotte:{p}"));
+        assert!(!rights.is_empty(), "{p}");
+        for (arts, types) in &rights {
+            if arts.contains(&"write") {
+                writers += 1;
+                assert!(arts.contains(&"read"), "{p} writes {types:?} unread");
+            }
+        }
+        if p == "system" {
+            for ty in [
+                crate::FLEET,
+                "flotte:Agent",
+                "flotte:Session",
+                "flotte:Job",
+                "flotte:ScreenJob",
+                "tasks:Task",
+            ] {
+                assert!(
+                    rights
+                        .iter()
+                        .any(|(a, t)| a.contains(&"write") && t.contains(&ty)),
+                    "{ty}"
+                );
+            }
+        }
+    }
+    assert!(writers > 4);
+    // each order that ends a link is the carrier's
+    let t = T::new();
+    let from = t.order_count();
+    ok(t.k.call(
+        &t.admin,
+        "removeAgent",
+        json!({ "agent": t.agent }),
+        Via::Request,
+    ));
+    let w = t.k.w.borrow();
+    let mut ended = 0;
+    for (who, ops) in &w.orders[from..] {
+        if ops_of(ops).iter().any(|o| o["op"] == "unlink") {
+            ended += 1;
+            assert_eq!(*who, w.carrier);
+        }
+    }
+    assert!(ended > 0);
 }
