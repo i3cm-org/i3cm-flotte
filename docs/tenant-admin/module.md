@@ -324,7 +324,8 @@ own rights.
   one another module made, is only unbound: it stays active, with its token. For an account of
   another module the answer names it (`foreignAccount`), and the page says to remove it in the
   module that made it; otherwise it stays active. While a delivered code is being redeemed the
-  removal waits (`flotte.enroll_pending`, at most a few minutes); a code not yet taken is dropped.
+  removal waits (`flotte.enroll_pending`, at most a few minutes); a code not yet taken is dropped. It
+  waits as well while the drone starts the agent's session (`flotte.job_pending`).
   The agent itself goes within about a minute, when the drone has removed its home
   ([Failed removals](#failed-removals) if it does not).
   The page asks before it removes.

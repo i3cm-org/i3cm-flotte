@@ -174,8 +174,9 @@ session's id is called `job` and the number `seq`.
 | `stop` (`stopSession`) | written | over `start` and `keys`: written (it displaces them). Over a running `stop`: that job is answered (`job`, `seq`), nothing is written. Over `enroll`: `409 flotte.job_pending` | `409 flotte.job_pending` |
 
 `removeAgent` writes no job; it ends the one under way ([Removing an agent](#removing-an-agent)).
-At an agent being removed every operation that would write a job, and `showPane`, answers
-`409 flotte.agent_removed`.
+At an agent being removed every operation that would write a job, `showPane` and `sharePane` answer
+`409 flotte.agent_removed`. `reportState` answers there as for an unchanged state and writes nothing
+at the session.
 
 - **`flotte.job_pending`** carries `params.job` (the session), `params.seq`, `params.kind` (the
   kind of the job that blocks) and `params.retryAfter`: whole seconds, at least 1, until that job
@@ -242,7 +243,7 @@ by whoever wanted it.
 
 | Step | Who | What |
 |---|---|---|
-| 1 | `removeAgent` | in one order: the job under way ends as `expired` (its input emptied), `flotte:WipeJob` is attached, the agent is `removing`. While an `enroll` is claimed it refuses with `409 flotte.enroll_pending` |
+| 1 | `removeAgent` | in one order: the job under way ends as `expired` (its input emptied), `flotte:WipeJob` is attached, the agent is `removing`. While an `enroll` is claimed it refuses with `409 flotte.enroll_pending`, while a `start` is claimed with `409 flotte.job_pending`: the drone would make the home again |
 | 2 | drone | once per reconcile, up to five times: `POST /v1/locks {"filter": "@flotte:wipes", "limit": 1, "mode": "write", "ttl": 300}`. Nothing due, or a paused drone: `{"lock": null, "objects": []}` |
 | 3 | drone | has the pane host remove the home; an agent the pane host does not know counts as removed |
 | 4 | drone, removed | `reportWipe {session}` with the header `I3cm-Lock`; the lock goes with the session |
@@ -250,7 +251,16 @@ by whoever wanted it.
 | 5 | kernel | waits 60, 120, 240 and 480 s between the attempts; the fifth, or one with `final`, attaches `flotte:WipeJobFailure`, and the drone finds the work no more |
 | 6 | a person | "Try again" in the kernel's failure list: the failure goes and the count starts anew |
 
-- **A drone that dies** lets its lock run out; the kernel counts that as an attempt.
+- **A drone that dies** lets its lock run out; the kernel counts that as an attempt. So does a lock
+  whose answer never reached the drone.
+- **A job and a removal of one agent never run together** in the drone. While a job of the session is
+  in hand, also one the module has closed as `unknown`, the drone leaves the removal alone. It keeps the
+  lock of what it leaves alone until the round ends, then gives it back, which counts nothing.
+- **A session with a removal may be locked,** and a write of it without the lock would refuse the whole
+  order. `registerDrone`, `reportState`, `tick` and `migrate` therefore leave such a session as it is.
+- **The assignments at the agent's room** end with the room: the kernel ends each as if the module did
+  it by hand. One with a right the module does not hold (a profile of another module) refuses the
+  deletion; the attempt fails with `module refused the report` until somebody ends that assignment.
 - **What the drone reports** as `message`: `pane host unreachable`, `pane host could not remove the
   home`, `pane host refused the removal` (the only one with `final: true`) and `module refused the
   report`. `log` carries error id, HTTP status and the session's id: no name, no path, nothing the
@@ -615,7 +625,7 @@ Errors carry `error_id`, `description`, `hint`, `params`. The module's own:
 | `flotte.not_bound`, `flotte.fleet_retired`, `flotte.fleet_not_running` | 409 | the drone is not the fleet's drone, or the fleet is retired or not running: `requested`, or `stopped` after an upgrade until the drone has registered again (`deliverCode`: also when the fleet has no `sealKey`) |
 | `flotte.drone_outdated` | 409 | the drone is older than the module's protocol: `registerDrone` with a `droneVersion` below 0.5.0 (`params.droneVersion`; `params.needs` is the oldest version taken), or `claimJob` or `reportJob` without `seq`. Nothing is written. The module's drone ends with exit code 5 on it |
 | `flotte.session_running`, `flotte.session_not_running`, `flotte.agent_removed` | 409 | the session or agent cannot do this now (`flotte.session_running` also from `issueCode` without `force`) |
-| `flotte.job_pending` | 409 | another job of the session is under way, or an enrolment hovers: from `startSession`, `sendKeys`, `stopSession`, `deliverCode` ([Jobs](#jobs-parts-of-the-session)). `params.job` (the session), `params.seq`, `params.kind` (the kind of the job that blocks) and `params.retryAfter` (seconds until it ends at the latest, at least 1); the hint names the time |
+| `flotte.job_pending` | 409 | another job of the session is under way, or an enrolment hovers: from `startSession`, `sendKeys`, `stopSession`, `deliverCode` ([Jobs](#jobs-parts-of-the-session)), and from `removeAgent` while a `start` is claimed. `params.job` (the session), `params.seq`, `params.kind` (the kind of the job that blocks) and `params.retryAfter` (seconds until it ends at the latest, at least 1); the hint names the time |
 | `flotte.input_pending` | 409 | `sendKeys` while an earlier input of the session is open (within 30 s) or claimed; `params.job` (the session), `params.seq` |
 | `flotte.session_busy` | 409 | `deliverCode` while the agent's session is not `stopped` or `exited` (`params.sessionState`) |
 | `flotte.enroll_pending` | 409 | a job `enroll` of the agent is under way (`params.agent`, `params.seq`): `deliverCode` while one is open within its time or claimed; `removeAgent` and `linkAccount` with another account while one is claimed. It ends at the latest when the schedule times the job out |
@@ -876,7 +886,8 @@ shows an account, so normally none.
      `wipeRequester` from the job;
    - any other job, or none: a job under way ends as `expired`, and `flotte:WipeJob` is attached
      with the time of the upgrade and no requester;
-   - `flotte:WipeJob` hangs there already: nothing is written.
+   - `flotte:WipeJob` hangs there already: nothing is written, in step 4 neither. The texts of step 4
+     come in the same order as the new part.
 3. Every fleet that is `running` with a `droneVersion` below the oldest drone that speaks the
    module's protocol (0.7.0) is set `stopped`; every other fleet and its sessions run on.
    `registerDrone` of a newer drone sets it `running` again; the drone does that at its start and, when it ran before the upgrade, at its
@@ -891,9 +902,13 @@ shows an account, so normally none.
 5. No task is attached here; the first runs of the task schedules do that.
 
 The answer names the counts over all sections: `{deletedJobs, sessionsStopped, enrolmentsFailed,
-agentsRemoved, wipesMoved, wipesAdded, fleetsStopped, accountIdsMoved, removingWithoutSession}`.
+agentsRemoved, wipesMoved, wipesAdded, fleetsStopped, accountIdsMoved, removingWithoutSession,
+removingInconsistent}`.
 `removingWithoutSession` counts agents being removed that have no session; there should be none,
-and nothing is written for them. `Fleet.requestedAt`, `Fleet.boundBy` and `Agent.codeAt` stay empty on what was
+and nothing is written for them. `removingInconsistent` counts those passed over because session,
+fleet or room is not as the module built it, or because the home is gone and the room holds an
+assignment the module cannot end; an error of the kernel (a conflict, a time limit) still ends the
+upgrade. `Fleet.requestedAt`, `Fleet.boundBy` and `Agent.codeAt` stay empty on what was
 made before 0.5.0: an empty `requestedAt` counts as older than 24 hours, an empty `codeAt` as
 older than 60 minutes, and a task at such a fleet names no assignee until `bindDrone` is called
 again.

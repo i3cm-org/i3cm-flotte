@@ -103,7 +103,8 @@ token comes from a secret file.
      one by then.
    - **A lost answer to a claim.** The kernel does not keep the answer of `claimJob` (it carries
      the input or the sealed code). When the answer gets lost on its way, the repeated claim gets
-     `idempotency.secret_result`: the drone carries out a start or a stop all the same, and reports
+     `idempotency.secret_result`: the drone carries out a start or a stop all the same (a start only
+     while the agent is not being removed), and reports
      an input or an enrolment as `not_delivered`, because it typed and redeemed nothing.
 5. **Reconciles every 60 s** (`I3CM_FLOTTE_RECONCILE_S`), whatever the event streams said: it
    reads both filters whole and carries out what is open and not in hand already, so a job it
@@ -177,6 +178,11 @@ refreshed when a removal takes longer than 4). A removal therefore begins up to 
 - **To try it again,** remove the cause, then "Try again" in the failure list. That takes the profile
   `flotte:failureAdmin` at the root room, or a tenant administrator
   ([../tenant-admin/module.md](../tenant-admin/module.md#failed-removals)).
+- **No job of the agent runs beside it.** While the drone still has one in hand, a start above all,
+  it leaves the removal to a later round, also when the module has given that job up meanwhile. It
+  removes a home only for a removal, never because of an answer to a job.
+- **When the kernel's answer to the request for the lock gets lost,** the lock stands and nobody uses it.
+  It runs out after 5 minutes and counts as an attempt, although nothing was tried.
 - **When the drone ends** in the middle of a removal, its lock runs out and counts as an attempt. A
   removal is repeated safely: the pane host removes an agent under the same lock as a redemption,
   so a token a redemption wrote just before is removed with the home, and a redemption made
@@ -196,8 +202,13 @@ does not reach the kernel, or it ends in the middle of each removal. Look at the
 | `the lock expired before the work was done` | the drone ended or hung during the removal |
 
 **A fleet whose drone never comes back** keeps its agents `removing`: nobody else can say that the
-homes are gone. The failure cannot be discarded either. Start a drone 0.7.0 for that fleet, with a
-pane host that knows no such agents, to end them.
+homes are gone. The failure cannot be discarded either. A drone 0.7.0 started for that fleet, with a
+pane host that knows no such agents, ends them.
+
+> **This deletes the agents without removing any home.** A pane host that does not know an agent
+> answers so, and the drone reports the removal as done. The homes on the old host stay, with the
+> agents' tokens in them. Do this only when the old host is gone for good, or remove the homes there
+> by hand. End the tokens of accounts the module did not make: those accounts stay active.
 
 On SIGTERM a running redemption is abandoned: the drone does not wait, the job stays claimed and
 ages in the kernel, and the pane host's enrolment tool still runs to its end (at most 30 s).
