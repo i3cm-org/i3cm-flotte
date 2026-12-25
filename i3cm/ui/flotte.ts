@@ -828,17 +828,17 @@ export class FlotteFleets extends FlottePage {
     return !this.question && !this.fields.some((f) => !!f.value);
   }
 
-  /** Asks in the place `at` of the agent's row what becomes of the module's account: delete it, keep it switched off,
-   * or do nothing. `run` gets the answer in the words of the operations. */
-  private ask(at: HTMLElement, name: "remove" | "link", text: string, run: (account: "delete" | "keep") => void): void {
+  /** Asks in the place `at` of the agent's row, with a button per choice and one to do nothing. With
+   * the choice `keep` stands when to take it. `run` gets the choice. */
+  private ask<C extends string>(at: HTMLElement, name: "remove" | "link", text: string, choices: C[], run: (choice: C) => void): void {
     const close = () => { this.question?.replaceChildren(); this.question = null; };
     close();
-    const choice = (what: "delete" | "keep") =>
+    const choice = (what: C) =>
       el("button", { type: "button", "data-do": `${name}-${what}`, onclick: () => { close(); run(what); } }, this.t(`flotte-ui-${name}-${what}`));
     const cancel = el("button", { type: "button", "data-do": `${name}-cancel`, onclick: close }, this.t("flotte-ui-cancel"));
     at.replaceChildren(el("div", { class: "flotte-question", role: "group", "aria-label": text, "data-question": name },
-      el("p", {}, text), el("p", {}, this.t("flotte-ui-keep-hint")),
-      el("div", { class: "flotte-actions" }, choice("delete"), choice("keep"), cancel)));
+      el("p", {}, text), choices.some((c) => c === "keep") ? el("p", {}, this.t("flotte-ui-keep-hint")) : "",
+      el("div", { class: "flotte-actions" }, ...choices.map(choice), cancel)));
     this.question = at;
     cancel.focus?.();
   }
@@ -848,14 +848,23 @@ export class FlotteFleets extends FlottePage {
     const run = (more: Record<string, unknown>) => void this.act<RemoveAnswer>("removeAgent", { agent: a.id, ...more }, (r) => this.removed(r));
     if (ownAccount(a) === "no") {
       if (confirm(text)) run({});
-    } else this.ask(at, "remove", text, (account) => run({ account }));
+    } else this.ask(at, "remove", text, ["delete", "keep"], (account) => run({ account }));
   }
 
+  /** Links an account. An agent that has one already loses it, so the page always asks first: the
+   * module's own is deleted or kept, any other stays active, and a running session goes on as it. */
   private askLink(a: AgentView, account: string, at: HTMLElement): void {
     const run = (more: Record<string, unknown>) => void this.act<LinkAnswer>("linkAccount", { agent: a.id, account, ...more }, (r) => this.linked(r));
+    if (!a.account) {
+      run({});
+      return;
+    }
     const own = ownAccount(a);
-    if (own === "no") run({});
-    else this.ask(at, "link", this.t(own === "yes" ? "flotte-ui-link-question" : "flotte-ui-link-question-maybe"), (oldAccount) => run({ oldAccount }));
+    const parts = [this.t(`flotte-ui-link-question${{ yes: "", no: "-foreign", maybe: "-maybe" }[own]}`)];
+    const running = !["stopped", "exited"].includes(a.session?.state ?? "stopped");
+    if (own !== "yes" && running) parts.push(this.t("flotte-ui-link-question-running"));
+    if (own === "no") this.ask(at, "link", parts.join(" "), ["yes"], () => run({}));
+    else this.ask(at, "link", parts.join(" "), ["delete", "keep"], (oldAccount) => run({ oldAccount }));
   }
 
   private field(label: string, attrs: Record<string, string> = {}): HTMLInputElement {

@@ -681,13 +681,13 @@ test("manage fleets: removing can keep the module's account, and says what is le
   const fs = await import("node:fs");
   for (const lang of ["en", "de"]) {
     const ftl = fs.readFileSync(`i3cm/i18n/${lang}.ftl`, "utf8");
-    for (const key of ["remove-delete", "remove-keep", "link-delete", "link-keep", "cancel", "keep-hint", "link-another", "link-question", "link-question-maybe", "account-kept", "foreign-assignments", "foreign-assignments-more"]) {
+    for (const key of ["remove-delete", "remove-keep", "link-delete", "link-keep", "cancel", "keep-hint", "link-another", "link-question", "link-question-maybe", "link-question-foreign", "link-question-running", "link-yes", "account-id", "account-kept", "foreign-assignments", "foreign-assignments-more"]) {
       assert.match(ftl, new RegExp(`^flotte-ui-${key} = `, "m"), `${key} in ${lang}.ftl`);
     }
   }
 });
 
-test("manage fleets: linking another account asks only when the module's own would go", async () => {
+test("manage fleets: linking another account always asks, and says what becomes of the earlier one", async () => {
   const NEW = "00000000-0000-4000-8000-00000000acc2";
   const link = async (extra, answer) => {
     const { p, api } = fleetsPage({
@@ -720,11 +720,38 @@ test("manage fleets: linking another account asks only when the module's own wou
   // the page cannot tell whose the account is
   r = await link({}, "keep");
   assert.match(r.question, /^flotte-ui-link-question-maybe/);
-  // no account yet, or one the module did not make: nothing would be deleted
-  for (const extra of [{ account: null }, { accountOrigin: "tenant" }, { accountOrigin: "module:other" }]) {
-    r = await link(extra, "keep");
-    assert.equal(r.question, null);
+  assert.match(r.question, /flotte-ui-link-question-running/);
+  // one the module did not make stays active: no choice, but a question
+  for (const accountOrigin of ["tenant", "module:other"]) {
+    r = await link({ accountOrigin }, "yes");
+    assert.match(r.question, /^flotte-ui-link-question-foreign flotte-ui-link-question-running/);
+    assert.doesNotMatch(r.question, /keep|delete/);
     assert.deepEqual(r.bodies, [{ agent: A1, account: NEW }]);
+    r = await link({ accountOrigin }, "cancel");
+    assert.deepEqual(r.bodies, []);
+  }
+  for (const state of ["stopped", "exited"]) {
+    r = await link({ accountOrigin: "tenant", session: { ...agent().session, state } }, "yes");
+    assert.doesNotMatch(r.question, /running/);
+  }
+  r = await link(own, "cancel");
+  assert.doesNotMatch(r.question, /running/, "the module's account ends with the call");
+  // no account yet: nothing to ask
+  r = await link({ account: null }, "yes");
+  assert.equal(r.question, null);
+  assert.deepEqual(r.bodies, [{ agent: A1, account: NEW }]);
+});
+
+test("manage fleets: an empty account is told by the page, without a call or a question", async () => {
+  for (const extra of [{ account: null }, { accountOrigin: "module:flotte" }, { accountOrigin: "tenant" }]) {
+    const { p, api } = fleetsPage({ "POST /v1/modules/flotte/ops/overview": { body: fleetWith(agent(extra)) } });
+    await settle(); await settle();
+    find(p, "data-agent", A1).querySelector("input").value = "  ";
+    click(find(p, "data-do", "link"));
+    await settle(); await settle();
+    assert.match(p.querySelector(".flotte-note").textContent, /flotte-ui-account-id/);
+    assert.equal(find(p, "data-question", "link"), null);
+    assert.equal(opCalls(api, "linkAccount").length, 0);
   }
 });
 

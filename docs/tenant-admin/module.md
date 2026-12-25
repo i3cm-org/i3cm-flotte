@@ -365,7 +365,10 @@ own rights.
   module made, or one bound to another agent is refused with `flotte.bad_account`; `params.reason`
   says why. While a delivered code is being redeemed for the earlier account, `linkAccount` with
   another account waits for it (`flotte.enroll_pending`); a code not yet taken by the drone is
-  dropped. The agent still needs a token in its home to register.
+  dropped. The agent still needs a token in its home to register. An earlier account the module did
+  not make is only unbound: it stays active, with its token. **If the session is running, the agent goes
+  on as that account** until it redeems a code of the new one; stop it first if it must not. The page
+  asks before it links another account to an agent that has one, and says this.
 - **What the agent's own account may do** with its profile `flotte:agent`: register its own pane,
   nothing else. It does not type into its own pane through the kernel (`flotte.own_pane`). Like
   any account it may get other profiles (an agent account a tenant administrator made may hold
