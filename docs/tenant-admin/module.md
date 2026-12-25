@@ -88,7 +88,8 @@ both operations answer `flotte.bad_drone` or `flotte.bad_account`, which never s
 secrets: input is kept in earlier versions of the session."
 
 - **The audit trail.** The kernel, from v0.13.0-alpha.2 on, writes a line for every
-  input of its pane route (`pane.keys`): who typed, when and how many characters, not the text.
+  input of its pane route (`pane.keys`): who typed, when, how many characters
+  and whether Enter followed, not the text.
   Lines a kernel before v0.13.0-alpha.2 wrote keep the input word for word, and so does every backup that has them:
   what was typed there and is secret counts as disclosed. Replace it.
 - **Object versions, and with them the backup.** The input travels to the drone on the session's job part. The module

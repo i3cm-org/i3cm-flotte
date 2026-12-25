@@ -16,7 +16,7 @@
 # tests/typecat/expected-warnings.txt; on a tag it must pass without errors. The job `catalog`
 # checks that the module's writes of tasks:Task name exactly the attributes and ends of the
 # pinned tasks catalog. The job `features` checks that this kernel names every feature the module
-# needs; it fails while KERNEL_REF names a kernel without `pane-typed`.
+# needs (`module-transactions`, `pane-typed`).
 name: module
 
 on:
@@ -31,7 +31,7 @@ permissions:
 env:
   # The one place that names the kernel: a commit on the way to the tag v0.13.0-alpha.2, which
   # follows. Then: the tag's commit, and its name here.
-  KERNEL_REF: 16a1785e8e5be1f5c444954c4336931ef4da5a79
+  KERNEL_REF: 23e7b31911cf440976d750b2e1d9bc7f9baabc55
 
 jobs:
   kernel:

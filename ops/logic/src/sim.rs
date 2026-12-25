@@ -1249,7 +1249,7 @@ impl World {
                             .values()
                             .any(|o| o.types[0] == t && o.attrs.get("name") == name.as_ref())
                         {
-                            return Err(err("integrity.not_unique", 409));
+                            return Err(err("value.not_unique", 409));
                         }
                     }
                     if t == "base:Assignment" {
