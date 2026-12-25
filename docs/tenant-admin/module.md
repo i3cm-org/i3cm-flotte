@@ -60,6 +60,9 @@ both operations answer `flotte.bad_drone` or `flotte.bad_account`, which never s
   at the fleet.
 - **Seeing the pane** (the snapshot) needs a pane profile at the agent's room. A fleet
   administrator or an operator without one reads in the detail that the right is missing.
+- **Finding it.** The search in the frame's header finds fleets and agents by name, a search over all types also sessions,
+  by the name of their agent; each only for whoever may read it. The text of a snapshot is not in the search index. The
+  kernel's `grep` finds it for whoever may see the pane.
 - **Typing** needs `paneOwner` or `paneWriter`, and a token of the caller's own: typing goes only
   through the command line, `i3cm sendkeys <account-id> [--enter] [--] <input>|-` (with `-` the
   input comes from standard input and stays out of the shell history). The kernel refuses input
@@ -295,7 +298,8 @@ tenant administrator resumes it; the module cannot. While `tick` rests, jobs do 
 
 **Up to about 175 agents on one installation no run failed in the test. Be careful above that; about 300 are too
 many.** The schedules read all agents, and the kernel gives a call ten seconds. The schedules set the limit, no longer
-the pages: with 302 agents the overview took a tenant administrator about three seconds. Sizes between 174 and
+the pages: with 302 agents the overview took a tenant administrator about three seconds. The times depend on the
+computer and how busy it is: measured again with 314 agents, it took about five. Sizes between 174 and
 302 agents were not measured ([figures](../release-notes/0.8.2.md#known-limits)). You notice it so:
 
 - `tick` leaves objects for later runs (`deferred`), in the test already with 174 agents.
@@ -322,6 +326,8 @@ module that meets a `tasks` without `role` lets its task schedules write nothing
 |---|---|---|
 | Fleets (`flotte/main`) | work | holders of any profile for people of the module (`viewer`, `operator`, `fleetAdmin`, `fleetOperator`, the pane profiles) |
 | Manage fleets (`flotte/fleets`) | module administration | `fleetAdmin` and tenant administrators (whoever may create and retire fleets); the kernel's frame opens it under "Administration" |
+
+Both read their data every 15 seconds, but not while the browser tab is hidden; shown again, they read at once.
 
 Who holds `viewer` and `operator` per fleet is managed on the kernel's generic page "Profiles of
 flotte".
