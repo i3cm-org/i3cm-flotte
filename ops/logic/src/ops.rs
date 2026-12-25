@@ -1861,11 +1861,26 @@ pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     };
     ops.push(json!({ "op": "unlink", "id": agent_id, "end": "account" }));
     ops.push(json!({ "op": "unlink", "id": ctx.session_id, "end": "account" }));
+    // what the agent and the session say of the account from now on: nothing of one that goes with
+    // this operation or is gone already, and that one the module keeps is switched off. Any other
+    // stays as it is
+    let left = match &account {
+        Some(a) if module_account(sys, a)? => keep.then_some(false),
+        Some(a) => Some(!sys.get(a).is_ok_and(|a| deactivated(&a))),
+        None => None,
+    };
     ops.push(update(
         agent_id,
         AGENT,
-        json!({ "state": "removing", "accountAssignment": null, "sealedCode": null, "sealedAt": null }),
+        json!({ "state": "removing", "accountAssignment": null, "accountActive": left, "sealedCode": null, "sealedAt": null }),
     ));
+    if left.is_none() {
+        ops.push(update(
+            &ctx.session_id,
+            SESSION,
+            json!({ "accountId": null }),
+        ));
+    }
     ops.extend(job::end_run(&ctx.session_id, &ctx.session, t));
     ops.push(job::ask_wipe(
         &ctx.session_id,
@@ -2941,6 +2956,15 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
                 session_entry(caller, own, &rights, &mut entry, &sid, &s, t);
                 overdue |= job_overdue(&s, t);
             }
+            // the session may keep the id of an account that was deleted while the agent is being
+            // removed: the agent says so by saying nothing of it
+            if attr_str(&a, AGENT, "state") == "removing" && entry["accountActive"].is_null() {
+                entry["account"] = Value::Null;
+                entry["registered"] = json!(false);
+            }
+            if entry["account"].is_null() {
+                entry["accountActive"] = Value::Null;
+            }
             agents.push(entry);
         }
         agents.sort_by_key(|a| a["slot"].as_i64().unwrap_or(0));
@@ -3151,7 +3175,8 @@ pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
         members.insert(u.id().to_string(), u.fleet.clone());
         // jobs age without a single read; only what changed at the account takes some
         let reads = a.as_ref().is_some_and(|a| {
-            attr_str(a, AGENT, "state") == "active" && first_ref(a, "account").is_some()
+            (attr_str(a, AGENT, "state") == "active" && first_ref(a, "account").is_some())
+                || account_left(a, s.as_ref()).is_some()
         });
         let account = !reads || run.may_look();
         match plan_unit(
@@ -3513,6 +3538,44 @@ fn plan_session(s: &Value, agent: Option<&Value>, t: i64, out: &mut TickPlan) {
     }
 }
 
+/// The id of the account an agent being removed had, while the agent says that it is still there.
+/// It is unbound; only the session keeps the id.
+fn account_left(a: &Value, s: Option<&Value>) -> Option<String> {
+    (attr_str(a, AGENT, "state") == "removing" && attr(a, AGENT, "accountActive").is_some())
+        .then(|| s.map(|s| attr_str(s, SESSION, "accountId")))?
+        .filter(|id| !id.is_empty())
+}
+
+/// One agent being removed: whether the account it had is on, off, or deleted since. Written on the
+/// agent alone, since the drone may hold the session.
+fn plan_removing(
+    h: &dyn Host,
+    a: &Value,
+    s: Option<&Value>,
+    out: &mut TickPlan,
+) -> Result<(), String> {
+    let Some(account) = account_left(a, s) else {
+        return Ok(());
+    };
+    let now = match look(h, &account)? {
+        Some(acc) => {
+            let active = json!(!deactivated(&acc));
+            out.count.shown += usize::from(attr(a, AGENT, "accountActive") != Some(&active));
+            active
+        }
+        // the carrier reads every account the module made; one of someone else it may just not see
+        None if attr_str(a, AGENT, "accountOrigin") == ORIGIN => {
+            out.count.cleared += 1;
+            Value::Null
+        }
+        None => return Ok(()),
+    };
+    if attr(a, AGENT, "accountActive") != Some(&now) {
+        out.agent.insert("accountActive".into(), now);
+    }
+    Ok(())
+}
+
 /// One active agent: what changed at its account outside the module. `s`: its session.
 fn plan_agent(
     h: &dyn Host,
@@ -3521,6 +3584,9 @@ fn plan_agent(
     t: i64,
     out: &mut TickPlan,
 ) -> Result<(), String> {
+    if attr_str(a, AGENT, "state") == "removing" {
+        return plan_removing(h, a, s, out);
+    }
     if attr_str(a, AGENT, "state") != "active" {
         return Ok(());
     }

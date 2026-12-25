@@ -3279,6 +3279,73 @@ fn remove_agent_deletes_the_modules_account() {
     assert!(!w.holds_at(&t.account, "flotte:agent", &room));
 }
 
+/// What the overview says of the account of an agent being removed is what is left of it: nothing of
+/// a deleted one, a kept one switched off, and one the module did not make as it stands. The
+/// schedule keeps it right while the removal waits, also for an agent an earlier version left with
+/// the id of its deleted account, and never writes the session, which the drone may hold.
+#[test]
+fn an_agent_being_removed_names_no_account_that_is_gone() {
+    let said = |t: &T, agent: &str| {
+        let e = overview_entry(t, &t.admin, agent);
+        (e["account"].clone(), e["accountActive"].clone())
+    };
+    let gone = (Value::Null, Value::Null);
+    let remove = |t: &T, agent: &str, how: &str| {
+        let p = json!({ "agent": agent, "account": how });
+        ok(t.k.call(&t.admin, "removeAgent", p, Via::Request));
+    };
+    // deleted with the removal
+    let t = T::new();
+    let (agent, session, acc, _) = made_agent(&t);
+    assert_eq!(said(&t, &agent), (json!(acc), json!(true)));
+    remove(&t, &agent, "delete");
+    assert_eq!(said(&t, &agent), gone);
+    assert!(t.k.w.borrow().attr(&session, "accountId").is_null());
+    // deleted before the removal, outside the module, and no schedule ran in between
+    let t = T::new();
+    let (agent, _, acc, _) = made_agent(&t);
+    t.k.delete_as_admin(&acc).unwrap();
+    remove(&t, &agent, "delete");
+    assert_eq!(said(&t, &agent), gone);
+    // kept: switched off, on again, and deleted later
+    let t = T::new();
+    let (agent, session, acc, _) = made_agent(&t);
+    remove(&t, &agent, "keep");
+    assert_eq!(said(&t, &agent), (json!(acc), json!(false)));
+    let version = t.version(&session);
+    assert_eq!(ok(t.k.schedule())["agentsShown"], json!(0), "nothing new");
+    t.k.switch_on(&acc);
+    assert_eq!(ok(t.k.schedule())["agentsShown"], json!(1));
+    assert_eq!(said(&t, &agent), (json!(acc), json!(true)));
+    t.k.delete_as_admin(&acc).unwrap();
+    assert_eq!(ok(t.k.schedule())["accountsGone"], json!(1));
+    assert_eq!(said(&t, &agent), gone);
+    assert_eq!(ok(t.k.schedule())["accountsGone"], json!(0), "once");
+    assert_eq!(t.version(&session), version, "the session is the drone's");
+    // left by an earlier version
+    let t = T::new();
+    let (agent, session, acc, _) = made_agent(&t);
+    remove(&t, &agent, "delete");
+    t.set(&agent, json!({ "accountActive": true }));
+    t.set(&session, json!({ "accountId": acc }));
+    ok(t.k.schedule());
+    assert_eq!(said(&t, &agent), gone);
+    // one a tenant administrator made stays as it is, on or off, also when the carrier does not
+    // see it
+    for off in [false, true] {
+        let t = T::new();
+        if off {
+            t.k.switch_off(&t.account);
+        }
+        remove(&t, &t.agent, "delete");
+        let stays = (json!(t.account), json!(!off));
+        assert_eq!(said(&t, &t.agent), stays);
+        t.k.w.borrow_mut().unseen.insert(t.account.clone());
+        ok(t.k.schedule());
+        assert_eq!(said(&t, &t.agent), stays);
+    }
+}
+
 /// An agent account below `flotte` that the module did not make is never deleted by the module,
 /// even where the carrier's right would reach it: here one a tenant administrator placed in the
 /// room `_accounts` of a fleet made in this run. The carrier's `account-info` answers

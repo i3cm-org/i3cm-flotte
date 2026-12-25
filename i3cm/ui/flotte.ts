@@ -974,6 +974,7 @@ export class FlotteFleets extends FlottePage {
         a.state === "removing" ? this.removal(a.wipe, d.now) : "",
         a.account ? link(a.account, a.account) : a.state === "active" ? linkTo("flotte-ui-link-account") : "",
         a.account && a.state === "active" ? linkTo("flotte-ui-link-another") : "",
+        a.account && a.state === "removing" && a.accountActive === false ? el("span", { "data-state": "account-disabled" }, ` (${this.t("flotte-ui-account-disabled")})`) : "",
         a.state === "active" ? el("button", { type: "button", "data-do": "remove", onclick: () => this.askRemove(a, question) }, this.t("flotte-ui-remove")) : "",
         question,
         a.state === "active" ? this.accountState(a, d.now) : "",

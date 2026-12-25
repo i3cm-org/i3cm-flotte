@@ -995,6 +995,17 @@ test("manage fleets: Deliver again with a kept code after host_down, without a c
   assert.deepEqual(call.body, { agent: A1 }, "without sealed");
 });
 
+test("manage fleets: an agent being removed names the account that is left, and says when it is off", async () => {
+  for (const [account, accountActive, named, off] of [[ACC, false, true, true], [ACC, true, true, false], [null, null, false, false]]) {
+    const { p } = fleetsPage({ "POST /v1/modules/flotte/ops/overview": { body: fleetWith(agent({ state: "removing", account, accountActive })) } });
+    await settle(); await settle();
+    const row = find(p, "data-agent", A1);
+    assert.equal(row.textContent.includes(ACC), named, String(account));
+    assert.equal(/flotte-ui-account-disabled/.test(row.textContent), off, String(accountActive));
+    assert.equal(find(p, "data-do", "link"), null);
+  }
+});
+
 test("manage fleets: the state of the account and the enrolment per agent", async () => {
   const { p } = fleetsPage({
     "POST /v1/modules/flotte/ops/overview": { body: fleetWith(agent({
