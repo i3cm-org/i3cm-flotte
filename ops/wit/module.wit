@@ -1,4 +1,4 @@
-// Exact copy of wit/module.wit of i3cm-org/i3cm-base at commit c69631120520989c6792d18ead2fcf31d9ccd67d (WIT i3cm:module@0.13.0); the kernel tag v0.13.0-alpha.2 follows.
+// Exact copy of wit/module.wit of i3cm-org/i3cm-base (WIT i3cm:module@0.13.0), below this line. The kernel it is from is KERNEL_REF in .github/workflows/module.yml, which checks the copy.
 package i3cm:module@0.13.0;
 
 /// What the kernel offers module code: a handle on the open order, nothing more.

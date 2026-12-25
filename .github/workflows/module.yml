@@ -8,7 +8,8 @@
 # The module needs kernel 0.13.0 and the module tasks 0.7.0-alpha.11 or newer (the part type
 # tasks:Task with `role`). The component uses the transactions of WIT i3cm:module@0.13.0,
 # which kernel v0.13.0-alpha.1 does not have; the first tag that has them, v0.13.0-alpha.2, follows.
-# Until then every job uses the kernel's commit c696311. typecat runs with the tasks package
+# Every job uses the kernel named in `KERNEL_REF` below; the job `kernel` checks that
+# ops/wit/module.wit is that kernel's. typecat runs with the tasks package
 # (`module-deps`, pinned by its sha256). The shared workflow fails on any error but does not compare warnings, so
 # the job `typecat` below stays: it allows only the errors listed in
 # tests/typecat/expected-errors.txt (none) and only the warnings listed in
@@ -26,8 +27,34 @@ on:
 permissions:
   contents: read
 
+env:
+  # The one place that names the kernel: a commit on the way to the tag v0.13.0-alpha.2, which
+  # follows. Then: the tag's commit, and its name here.
+  KERNEL_REF: 16a1785e8e5be1f5c444954c4336931ef4da5a79
+
 jobs:
+  kernel:
+    name: kernel
+    # public repository: GitHub-hosted runners only, never the self-hosted ones
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      # for the reusable workflow below, which cannot read `env`
+      ref: ${{ env.KERNEL_REF }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: i3cm-org/i3cm-base
+          ref: ${{ env.KERNEL_REF }}
+          path: .i3cm-kernel
+      - name: The WIT copy is the kernel's
+        run: |
+          # without its first line, the comment that says where it is from
+          tail -n +2 ops/wit/module.wit | diff - .i3cm-kernel/wit/module.wit
+
   ci:
+    needs: kernel
     # pinned to a commit of i3cm-org/.github, like the release job below
     uses: i3cm-org/.github/.github/workflows/push.yml@b52aea1ae3a13e04781df6f322322d20a4ed99de
     with:
@@ -36,8 +63,8 @@ jobs:
       tag-runner: github
       rust-toolchain: stable
       typecat: true
-      # the commit whose WIT the component is built with; the tag v0.13.0-alpha.2 follows
-      kernel-ref: c69631120520989c6792d18ead2fcf31d9ccd67d
+      # the kernel whose WIT the component is built with
+      kernel-ref: ${{ needs.kernel.outputs.ref }}
       # the required module tasks, the same package as in the jobs typecat and catalog below
       module-deps: |
         https://github.com/i3cm-org/i3cm-tasks/releases/download/v0.7.0-alpha.11/tasks-0.7.0-alpha.11.tar.gz 1dbbc0d0c70160b684bdf82280664aa1dcfd272a7f1182db43db2c8b2c94126a
@@ -46,22 +73,16 @@ jobs:
 
   ui:
     # Component tests of the pages under node --test, with the kernel's UI library.
-    name: ui (${{ matrix.kernel }})
+    name: ui
     # public repository: GitHub-hosted runners only, never the self-hosted ones
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        # the commit whose WIT the component is built with; the tag v0.13.0-alpha.2 follows
-        include:
-          - { kernel: c696311, ref: c69631120520989c6792d18ead2fcf31d9ccd67d }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: i3cm-org/i3cm-base
-          ref: ${{ matrix.ref }}
+          ref: ${{ env.KERNEL_REF }}
           path: .i3cm-kernel
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -72,25 +93,19 @@ jobs:
           node tests/ui/run.mjs .i3cm-kernel
 
   typecat:
-    # typecat against the kernel commit above, with the tasks package. Errors listed in tests/typecat/expected-errors.txt
+    # typecat against the kernel of KERNEL_REF, with the tasks package. Errors listed in tests/typecat/expected-errors.txt
     # (kernel parts the module is built ahead of) are allowed on branches; any other error, or a
     # warning not in tests/typecat/expected-warnings.txt, fails. A tag needs no error at all.
-    name: typecat (${{ matrix.kernel }})
+    name: typecat
     # public repository: GitHub-hosted runners only, never the self-hosted ones
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        # the commit whose WIT the component is built with; the tag v0.13.0-alpha.2 follows
-        include:
-          - { kernel: c696311, ref: c69631120520989c6792d18ead2fcf31d9ccd67d }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: i3cm-org/i3cm-base
-          ref: ${{ matrix.ref }}
+          ref: ${{ env.KERNEL_REF }}
           path: .i3cm-kernel
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -118,7 +133,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: i3cm-org/i3cm-base
-          ref: c69631120520989c6792d18ead2fcf31d9ccd67d # kernel 0.13 (tag v0.13.0-alpha.2 follows)
+          ref: ${{ env.KERNEL_REF }}
           path: .i3cm-kernel
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -147,7 +162,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: i3cm-org/i3cm-base
-          ref: c69631120520989c6792d18ead2fcf31d9ccd67d # kernel 0.13 (tag v0.13.0-alpha.2 follows)
+          ref: ${{ env.KERNEL_REF }}
           path: .i3cm-kernel
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -165,7 +180,7 @@ jobs:
 
   release:
     # only for a version tag, and only once every check of the run has passed
-    needs: [ci, ui, typecat, catalog, package]
+    needs: [kernel, ci, ui, typecat, catalog, package]
     if: github.ref_type == 'tag' && github.event_name == 'push'
     uses: i3cm-org/.github/.github/workflows/release.yml@b52aea1ae3a13e04781df6f322322d20a4ed99de
     permissions:
