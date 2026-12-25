@@ -48,7 +48,8 @@ and the pane host as uid 10020; they share only group 10030, and the socket has 
 
 ### With compose
 
-`deploy/compose.example.yaml` runs the pane host, its relay and the drone of one fleet.
+`deploy/compose.example.yaml` runs the pane host, its relay and the drone of one fleet. It is tested
+with Docker Compose.
 
 1. Get the source of the release and build both images. The builds run the tests first and take
    several minutes:
@@ -274,6 +275,7 @@ ages in the kernel, and the pane host's enrolment tool still runs to its end (at
 ```sh
 docker build -f image/Dockerfile.drone -t localhost/i3cm-flotte-drone:0.8.0 .   # tests, then the runtime image
 docker build -f image/Dockerfile.drone --target test .                          # tests only
+docker build -f image/Dockerfile.drone --target lint .                          # format and clippy, as in the CI
 ```
 
 ## Registration of panes
