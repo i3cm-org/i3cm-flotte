@@ -681,7 +681,7 @@ test("manage fleets: removing can keep the module's account, and says what is le
   const fs = await import("node:fs");
   for (const lang of ["en", "de"]) {
     const ftl = fs.readFileSync(`i3cm/i18n/${lang}.ftl`, "utf8");
-    for (const key of ["remove-delete", "remove-keep", "link-delete", "link-keep", "cancel", "keep-hint", "link-another", "link-question", "link-question-maybe", "link-question-foreign", "link-question-running", "link-yes", "account-id", "account-kept", "foreign-assignments", "foreign-assignments-more"]) {
+    for (const key of ["remove-delete", "remove-keep", "link-delete", "link-keep", "cancel", "keep-hint", "link-another", "link-question", "link-question-maybe", "link-question-foreign", "link-question-running", "link-question-running-own", "link-yes", "account-id", "account-kept", "foreign-assignments", "foreign-assignments-more"]) {
       assert.match(ftl, new RegExp(`^flotte-ui-${key} = `, "m"), `${key} in ${lang}.ftl`);
     }
   }
@@ -698,18 +698,21 @@ test("manage fleets: linking another account always asks, and says what becomes 
     find(p, "data-agent", A1).querySelector("input").value = NEW;
     click(find(p, "data-do", "link"));
     await settle(); await settle();
-    const question = find(p, "data-question", "link")?.textContent ?? null;
+    const asked = find(p, "data-question", "link");
+    const question = asked?.textContent ?? null;
+    const labelled = asked ? find(asked, "id", asked.getAttribute("aria-labelledby"))?.textContent : null;
     if (question) {
       assert.equal(opCalls(api, "linkAccount").length, 0, "no call before the answer");
       click(find(p, "data-do", `link-${answer}`));
       await settle(); await settle();
     }
     const kept = find(p.querySelector(".flotte-note"), "data-notice", "account-kept");
-    return { question, bodies: opCalls(api, "linkAccount").map((c) => c.body), kept };
+    return { question, labelled, bodies: opCalls(api, "linkAccount").map((c) => c.body), kept };
   };
   const own = { accountOrigin: "module:flotte" };
   let r = await link(own, "keep");
-  assert.match(r.question, /^flotte-ui-link-questionflotte-ui-keep-hint/);
+  assert.match(r.question, /^flotte-ui-link-question flotte-ui-link-question-running-ownflotte-ui-keep-hint/);
+  assert.equal(r.labelled, "flotte-ui-link-question flotte-ui-link-question-running-own", "the group is named by its paragraph");
   assert.deepEqual(r.bodies, [{ agent: A1, account: NEW, oldAccount: "keep" }]);
   assert.ok(r.kept);
   r = await link(own, "delete");
@@ -720,7 +723,7 @@ test("manage fleets: linking another account always asks, and says what becomes 
   // the page cannot tell whose the account is
   r = await link({}, "keep");
   assert.match(r.question, /^flotte-ui-link-question-maybe/);
-  assert.match(r.question, /flotte-ui-link-question-running/);
+  assert.match(r.question, /flotte-ui-link-question-running(?!-own)/);
   // one the module did not make stays active: no choice, but a question
   for (const accountOrigin of ["tenant", "module:other"]) {
     r = await link({ accountOrigin }, "yes");
@@ -731,11 +734,11 @@ test("manage fleets: linking another account always asks, and says what becomes 
     assert.deepEqual(r.bodies, []);
   }
   for (const state of ["stopped", "exited"]) {
-    r = await link({ accountOrigin: "tenant", session: { ...agent().session, state } }, "yes");
-    assert.doesNotMatch(r.question, /running/);
+    for (const accountOrigin of ["tenant", "module:flotte"]) {
+      r = await link({ accountOrigin, session: { ...agent().session, state } }, "cancel");
+      assert.doesNotMatch(r.question, /running/);
+    }
   }
-  r = await link(own, "cancel");
-  assert.doesNotMatch(r.question, /running/, "the module's account ends with the call");
   // no account yet: nothing to ask
   r = await link({ account: null }, "yes");
   assert.equal(r.question, null);

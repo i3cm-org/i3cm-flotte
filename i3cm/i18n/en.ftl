@@ -101,6 +101,7 @@ flotte-ui-link-question = Link the other account? The agent's earlier account is
 flotte-ui-link-question-maybe = Link the other account? If this module made the agent's earlier account, it is deleted, unless you keep it. This cannot be undone: its token ends at once. An account this module did not make is only unbound and stays active, with its token.
 flotte-ui-link-question-foreign = Link the other account? This module did not make the agent's earlier account: it is only unbound and stays active, with its token.
 flotte-ui-link-question-running = The agent's session is running: while the earlier account stays active, the agent goes on as that account until it redeems a code of the new one.
+flotte-ui-link-question-running-own = The agent's session is running: whether you delete or keep the earlier account, the agent loses its access at once, until it redeems a code of the new one.
 flotte-ui-link-yes = Link the other account
 flotte-ui-link-delete = Link, delete the earlier account
 flotte-ui-link-keep = Link, keep the earlier account switched off

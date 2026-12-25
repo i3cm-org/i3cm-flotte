@@ -101,6 +101,7 @@ flotte-ui-link-question = Das andere Konto verknüpfen? Das bisherige Konto des 
 flotte-ui-link-question-maybe = Das andere Konto verknüpfen? Hat dieses Modul das bisherige Konto des Agenten angelegt, wird es gelöscht, außer Sie behalten es. Das ist nicht umkehrbar: Sein Token endet sofort. Ein Konto, das nicht dieses Modul angelegt hat, wird nur entbunden und bleibt mit seinem Token aktiv.
 flotte-ui-link-question-foreign = Das andere Konto verknüpfen? Das bisherige Konto des Agenten hat nicht dieses Modul angelegt: Es wird nur entbunden und bleibt mit seinem Token aktiv.
 flotte-ui-link-question-running = Die Sitzung des Agenten läuft: Solange das bisherige Konto aktiv bleibt, läuft der Agent als dieses Konto weiter, bis er einen Code des neuen einlöst.
+flotte-ui-link-question-running-own = Die Sitzung des Agenten läuft: Ob Sie das bisherige Konto löschen oder behalten, der Agent verliert sofort seinen Zugang, bis er einen Code des neuen einlöst.
 flotte-ui-link-yes = Das andere Konto verknüpfen
 flotte-ui-link-delete = Verknüpfen, bisheriges Konto löschen
 flotte-ui-link-keep = Verknüpfen, bisheriges Konto abgeschaltet behalten

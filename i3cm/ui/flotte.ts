@@ -836,8 +836,8 @@ export class FlotteFleets extends FlottePage {
     const choice = (what: C) =>
       el("button", { type: "button", "data-do": `${name}-${what}`, onclick: () => { close(); run(what); } }, this.t(`flotte-ui-${name}-${what}`));
     const cancel = el("button", { type: "button", "data-do": `${name}-cancel`, onclick: close }, this.t("flotte-ui-cancel"));
-    at.replaceChildren(el("div", { class: "flotte-question", role: "group", "aria-label": text, "data-question": name },
-      el("p", {}, text), choices.some((c) => c === "keep") ? el("p", {}, this.t("flotte-ui-keep-hint")) : "",
+    at.replaceChildren(el("div", { class: "flotte-question", role: "group", "aria-labelledby": "flotte-question-text", "data-question": name },
+      el("p", { id: "flotte-question-text" }, text), choices.some((c) => c === "keep") ? el("p", {}, this.t("flotte-ui-keep-hint")) : "",
       el("div", { class: "flotte-actions" }, ...choices.map(choice), cancel)));
     this.question = at;
     cancel.focus?.();
@@ -852,7 +852,8 @@ export class FlotteFleets extends FlottePage {
   }
 
   /** Links an account. An agent that has one already loses it, so the page always asks first: the
-   * module's own is deleted or kept, any other stays active, and a running session goes on as it. */
+   * module's own is deleted or kept, and a running agent loses its access at once either way; any other
+   * stays active, and a running session goes on as it. */
   private askLink(a: AgentView, account: string, at: HTMLElement): void {
     const run = (more: Record<string, unknown>) => void this.act<LinkAnswer>("linkAccount", { agent: a.id, account, ...more }, (r) => this.linked(r));
     if (!a.account) {
@@ -862,7 +863,7 @@ export class FlotteFleets extends FlottePage {
     const own = ownAccount(a);
     const parts = [this.t(`flotte-ui-link-question${{ yes: "", no: "-foreign", maybe: "-maybe" }[own]}`)];
     const running = !["stopped", "exited"].includes(a.session?.state ?? "stopped");
-    if (own !== "yes" && running) parts.push(this.t("flotte-ui-link-question-running"));
+    if (running) parts.push(this.t(own === "yes" ? "flotte-ui-link-question-running-own" : "flotte-ui-link-question-running"));
     if (own === "no") this.ask(at, "link", parts.join(" "), ["yes"], () => run({}));
     else this.ask(at, "link", parts.join(" "), ["delete", "keep"], (oldAccount) => run({ oldAccount }));
   }
