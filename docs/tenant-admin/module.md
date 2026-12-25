@@ -1,9 +1,10 @@
 # The module `flotte`: profiles and rights
 
-> **Version 0.8.2, before 1.0.** The module needs kernel 0.13.0-alpha.2 or later with the
+> **Version 0.8.3, before 1.0.** The module needs kernel 0.13.0-alpha.2 or later with the
 > features `module-transactions` and `pane-typed`
 > ([installing the module](../operator/module-install.md)), and the module `tasks`
 > 0.7.0-alpha.11 or newer. What changed, and how to upgrade:
+> [../release-notes/0.8.3.md](../release-notes/0.8.3.md) (from 0.8.2),
 > [../release-notes/0.8.2.md](../release-notes/0.8.2.md) (from 0.8.1),
 > [../release-notes/0.8.1.md](../release-notes/0.8.1.md) (from 0.8.0),
 > [../release-notes/0.8.0.md](../release-notes/0.8.0.md) (from 0.7).
@@ -328,6 +329,8 @@ module that meets a `tasks` without `role` lets its task schedules write nothing
 | Manage fleets (`flotte/fleets`) | module administration | `fleetAdmin` and tenant administrators (whoever may create and retire fleets); the kernel's frame opens it under "Administration" |
 
 Both read their data every 15 seconds, but not while the browser tab is hidden; shown again, they read at once.
+They also wait while something you typed or chose, or a question, is open. After a minute a line at the top says from
+when the page is; it goes with the next reading.
 
 Who holds `viewer` and `operator` per fleet is managed on the kernel's generic page "Profiles of
 flotte".
