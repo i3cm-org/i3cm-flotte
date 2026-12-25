@@ -10046,7 +10046,8 @@ fn the_schedule_leaves_a_share_recorded_meanwhile() {
     t.start(&t.op, REF1);
     let friend = t.k.person("friend");
     let id = stray(&t, "flotte:paneWriter", &friend);
-    let holders = json!({ "holders": [format!("write:{friend}:{id}")] });
+    let owner = t.part("flotte:Session")["holders"][0].clone();
+    let holders = json!({ "holders": [owner, format!("write:{friend}:{id}")] });
     t.k.w.borrow_mut().meanwhile = Some((t.session.clone(), "flotte:Session", holders));
     assert_eq!(ok(t.k.schedule())["rightsEnded"], json!(0));
     assert!(t.k.w.borrow().objs.contains_key(&id));
@@ -10220,4 +10221,68 @@ fn an_operation_overtaken_at_its_fleet_or_agent_changes_nothing() {
     ok(t.k.call(&t.admin, "removeAgent", remove.2, Via::Request));
     let room = t.k.w.borrow().objs[&f.session].rooms[0].clone();
     assert!(rights_at(t, &room, "flotte:agent").is_empty());
+}
+
+/// The schedule ends what two bindings at once left before 0.8.0: the profile of a drone that is not
+/// the fleet's, also at a retired fleet, whose drone is free again, and that of an account that is
+/// not the agent's. The bound ones, those given by hand and the displaced account itself stay.
+#[test]
+fn the_schedule_ends_the_rights_of_displaced_drones_and_accounts() {
+    let t = T::new();
+    let made = |profile: &str, account: &str, room: &str| {
+        let id = t.k.assign(profile, account, room);
+        let mut w = t.k.w.borrow_mut();
+        let o = w.objs.get_mut(&id).unwrap();
+        o.attrs.insert("origin".into(), json!(crate::ORIGIN));
+        id
+    };
+    let there = |id: &str| t.k.w.borrow().objs.contains_key(id);
+    let ended = || {
+        let r = ok(t.k.schedule());
+        assert_eq!(r["failed"], json!(0), "{r}");
+        r["rightsEnded"].clone()
+    };
+    assert_eq!(ended(), json!(0));
+    let bound = [
+        rights_at(&t, &t.fleet_room, "flotte:drone"),
+        rights_at(&t, &t.agent_room(), "flotte:agent"),
+    ];
+    assert_eq!((bound[0].len(), bound[1].len()), (1, 1));
+    let (d, d2) = (t.k.drone_account("d"), t.k.drone_account("d2"));
+    let a = t.k.agent_account("a");
+    let drone = made("flotte:drone", &d, &t.fleet_room);
+    let agent = made("flotte:agent", &a, &t.agent_room());
+    let hand = [
+        t.k.assign("flotte:drone", &d2, &t.fleet_room),
+        t.k.assign("flotte:agent", &a, &t.agent_room()),
+    ];
+    assert_eq!(ended(), json!(2));
+    assert!(!there(&drone) && !there(&agent));
+    assert!(there(&hand[0]) && there(&hand[1]) && there(&a) && there(&d));
+    assert!(there(&bound[0][0].0) && there(&bound[1][0].0));
+    let from = t.order_count();
+    assert_eq!(ended(), json!(0));
+    assert!(
+        t.orders_since(from).is_empty(),
+        "at rest nothing is written"
+    );
+    // the account's reference may be hidden: the id of the assignment counts then
+    t.k.w.borrow_mut().unseen.insert(t.account.clone());
+    t.k.w.borrow_mut().unseen.insert(t.drone.clone());
+    assert_eq!(ended(), json!(0));
+    // a fleet retired while a drone was bound
+    let p = json!({ "name": "old" });
+    let r = ok(t.k.call(&t.admin, "createFleet", p, Via::Request));
+    let (fleet, room) = (s(&r, "fleet"), s(&r, "room"));
+    let bind = |f: &str| {
+        let p = json!({ "fleet": f, "drone": d });
+        t.k.call(&t.admin, "bindDrone", p, Via::Request)
+    };
+    ok(bind(&fleet));
+    t.k.w.borrow_mut().objs.get_mut(&fleet).unwrap().attrs["state"] = json!("retired");
+    assert_eq!(eid(bind(&t.fleet)), "flotte.bad_drone");
+    assert_eq!(ended(), json!(1));
+    assert!(rights_at(&t, &room, "flotte:drone").is_empty());
+    assert_eq!(t.k.w.borrow().attr(&fleet, "droneAssignment"), Value::Null);
+    ok(bind(&t.fleet));
 }

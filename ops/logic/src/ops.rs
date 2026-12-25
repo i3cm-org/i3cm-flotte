@@ -456,9 +456,12 @@ fn end_assignments(sys: &dyn Host, hs: &[Holder]) -> Vec<Value> {
         .collect()
 }
 
-/// An assignment of a pane profile as the kernel has it, whatever `Session.holders` says.
+const PANE_PROFILES: [&str; 3] = [PANE_OWNER, PANE_WRITER, PANE_VIEWER];
+
+/// An assignment as the kernel has it, whatever the module's objects say of it.
 #[derive(Debug, Clone)]
 struct PaneRight {
+    profile: String,
     rooms: Vec<String>,
     holder: Holder,
     /// made by this module. The kernel alone writes `origin` of an assignment: an assignment
@@ -468,7 +471,12 @@ struct PaneRight {
 
 /// Every assignment of the three pane profiles that `h` reads.
 fn pane_rights(h: &dyn Host) -> Result<Vec<PaneRight>, String> {
-    let filter = format!("profile in ('{PANE_OWNER}', '{PANE_WRITER}', '{PANE_VIEWER}')");
+    rights_with(h, &PANE_PROFILES)
+}
+
+/// Every assignment of these profiles that `h` reads.
+fn rights_with(h: &dyn Host, profiles: &[&str]) -> Result<Vec<PaneRight>, String> {
+    let filter = format!("profile in ('{}')", profiles.join("', '"));
     Ok(query_all(
         h,
         "base:Assignment",
@@ -477,12 +485,15 @@ fn pane_rights(h: &dyn Host) -> Result<Vec<PaneRight>, String> {
     .iter()
     .map(|a| {
         let of = |k: &str| attr_str(a, "base:Assignment", k);
-        let mode = match of("profile").as_str() {
+        let profile = of("profile");
+        let mode = match profile.as_str() {
             PANE_OWNER => "owner",
             PANE_WRITER => "write",
-            _ => "read",
+            PANE_VIEWER => "read",
+            _ => "",
         };
         PaneRight {
+            profile,
             rooms: rooms_of(a),
             holder: Holder {
                 mode: mode.into(),
@@ -500,6 +511,7 @@ fn unrecorded<'a>(rights: &'a [PaneRight], session: &Value) -> Vec<&'a PaneRight
     let (rooms, known) = (rooms_of(session), holders(session));
     rights
         .iter()
+        .filter(|r| PANE_PROFILES.contains(&r.profile.as_str()))
         .filter(|r| r.rooms.iter().any(|x| rooms.contains(x)))
         .filter(|r| !known.iter().any(|h| h.assignment == r.holder.assignment))
         .collect()
@@ -513,6 +525,43 @@ fn strays(rights: &[PaneRight], session: &Value, account: Option<&str>) -> Vec<H
         .filter(|r| r.ours && account.is_none_or(|a| a == r.holder.account))
         .map(|r| r.holder.clone())
         .collect()
+}
+
+/// The assignments of `profile` the module made in `rooms` that act for another account than the one
+/// bound. `bound`: what the module's objects say of that account; `kept`: the id of its assignment,
+/// which counts too, since the carrier may be unable to read the account.
+fn displaced(
+    rights: &[PaneRight],
+    profile: &str,
+    rooms: &[String],
+    bound: &[String],
+    kept: &str,
+) -> Vec<Holder> {
+    rights
+        .iter()
+        .filter(|r| r.ours && r.profile == profile)
+        .filter(|r| r.rooms.iter().any(|x| rooms.contains(x)))
+        .filter(|r| !bound.contains(&r.holder.account) && r.holder.assignment != kept)
+        .map(|r| r.holder.clone())
+        .collect()
+}
+
+/// At the agent's room: `flotte:agent` of an account that is not the agent's.
+fn displaced_accounts(rights: &[PaneRight], agent: &Value, session: &Value) -> Vec<Holder> {
+    let mut bound = refs(agent, "account");
+    bound.push(attr_str(session, SESSION, "accountId"));
+    let kept = attr_str(agent, AGENT, "accountAssignment");
+    displaced(rights, AGENT_PROFILE, &rooms_of(session), &bound, &kept)
+}
+
+/// At the fleet's room: `flotte:drone` of a drone that is not the fleet's; a retired fleet has none.
+fn displaced_drones(rights: &[PaneRight], fleet: &Value) -> Vec<Holder> {
+    let (mut bound, mut kept) = (Vec::new(), String::new());
+    if attr_str(fleet, FLEET, "state") != "retired" {
+        bound = refs(fleet, "drone");
+        kept = attr_str(fleet, FLEET, "droneAssignment");
+    }
+    displaced(rights, DRONE, &rooms_of(fleet), &bound, &kept)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2901,18 +2950,20 @@ pub fn guard(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, Stri
 /// switched off or on (`accountActive`), a sponsor who is no longer `linkedBy`
 /// (`sponsorChanged`, for accounts of another module, only while it reads the sponsor), and it
 /// drops a sealed code older than its code. It ends or removes nothing because of these.
-/// It ends one kind of assignment: a pane right the module made that the session's `holders` do not
-/// name ([`strays`]); one query a run finds them.
+/// It ends the assignments the module made that its objects do not name: pane rights ([`strays`]),
+/// `flotte:agent` of another account than the agent's and `flotte:drone` of another drone than the
+/// fleet's ([`displaced`]); one query a run finds them.
 /// Each session is written with its agent, in a transaction of its own ([`crate::units`]).
 pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
     let mut run = Run::new(h, "tick", 60_000, p)?;
     let sessions = query_all(h, SESSION, json!({ "references": true, "limit": 500 }))?;
     let mut agents = query_all(h, AGENT, json!({ "references": true, "limit": 500 }))?;
-    let fleets = query_all(h, FLEET, json!({ "limit": 500 }))?;
-    // read after the sessions: a share in between is only looked at again below, never ended
-    // a slow kernel does without: jobs come first
+    let fleets = query_all(h, FLEET, json!({ "references": true, "limit": 500 }))?;
+    // read after the objects: a right given in between is only looked at again below, never ended.
+    // A slow kernel does without: jobs come first
     let rights = if run.at_ease() {
-        pane_rights(h)?
+        let [o, w, v] = PANE_PROFILES;
+        rights_with(h, &[o, w, v, AGENT_PROFILE, DRONE])?
     } else {
         Vec::new()
     };
@@ -2926,6 +2977,7 @@ pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
             .map(id_of)
             .collect(),
         count: TickCount::default(),
+        rights: Vec::new(),
     };
     // each agent with its session, from another agent each run; then the sessions without one
     let at = first_look(run.n, agents.len());
@@ -2949,11 +3001,7 @@ pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
                 .and_then(|a| first_ref(a, "fleet"))
                 .unwrap_or_default(),
             silent: false,
-            strays: s
-                .as_ref()
-                .filter(|s| job::wipe(s).is_none())
-                .map(|s| strays(&rights, s, None))
-                .unwrap_or_default(),
+            stray: !unbound(&rights, s.as_ref(), a.as_ref()).is_empty(),
         };
         members.insert(u.id().to_string(), u.fleet.clone());
         // jobs age without a single read; only what changed at the account takes some
@@ -2968,7 +3016,7 @@ pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
             a.as_ref(),
             run.start,
         ) {
-            Ok(plan) if !plan.is_empty() || !u.strays.is_empty() => {
+            Ok(plan) if !plan.is_empty() || u.stray => {
                 u.silent = plan.silent;
                 waiting.push(u);
             }
@@ -2977,6 +3025,22 @@ pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
             Err(e) => run.error(u.id(), &u.fleet, &e),
         }
     }
+    for f in &fleets {
+        let id = id_of(f);
+        members.insert(id.clone(), id.clone());
+        if displaced_drones(&rights, f).is_empty() {
+            run.fine(&id);
+        } else {
+            waiting.push(TickUnit {
+                session: None,
+                agent: None,
+                fleet: id,
+                silent: false,
+                stray: true,
+            });
+        }
+    }
+    work.rights = rights;
     run.finish(&mut work, waiting, &Notes::new(&fleets, members))?;
     let c = &work.count;
     Ok(run.answer(json!({
@@ -2985,15 +3049,28 @@ pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
     })))
 }
 
-/// A session with its agent, or one of them alone: what `tick` writes in one transaction.
+/// The rights the module made at an agent's room that neither its session nor the agent name: pane
+/// rights, and `flotte:agent` of an account that is not the agent's. None at an agent whose removal
+/// waits: they end with its room.
+fn unbound(rights: &[PaneRight], s: Option<&Value>, a: Option<&Value>) -> Vec<Holder> {
+    let Some(s) = s.filter(|s| job::wipe(s).is_none()) else {
+        return Vec::new();
+    };
+    let mut out = strays(rights, s, None);
+    out.extend(a.map_or(Vec::new(), |a| displaced_accounts(rights, a, s)));
+    out
+}
+
+/// A session with its agent, or one of them alone, or a fleet alone (neither of them): what `tick`
+/// writes in one transaction.
 struct TickUnit {
     session: Option<String>,
     agent: Option<String>,
     fleet: String,
     /// a job the drone never took ends: the fleet's drone is silent since now
     silent: bool,
-    /// pane rights the module made that the session's `holders` do not name
-    strays: Vec<Holder>,
+    /// rights the module made that its objects do not name
+    stray: bool,
 }
 
 impl Unit for TickUnit {
@@ -3001,7 +3078,7 @@ impl Unit for TickUnit {
         self.session
             .as_deref()
             .or(self.agent.as_deref())
-            .unwrap_or_default()
+            .unwrap_or(&self.fleet)
     }
     fn fleet(&self) -> &str {
         &self.fleet
@@ -3023,6 +3100,8 @@ struct TickWork {
     /// the fleets whose drone is marked silent, also by this run
     silent: std::collections::BTreeSet<String>,
     count: TickCount,
+    /// the assignments as the run read them
+    rights: Vec<PaneRight>,
 }
 
 impl Work for TickWork {
@@ -3033,7 +3112,8 @@ impl Work for TickWork {
     /// A later run would not set the mark, since it finds no open job any more.
     fn objects(&self, u: &TickUnit) -> Vec<String> {
         let mut ids: Vec<String> = u.session.iter().chain(&u.agent).cloned().collect();
-        if u.silent && !u.fleet.is_empty() && !self.silent.contains(&u.fleet) {
+        let mark = u.silent && !u.fleet.is_empty() && !self.silent.contains(&u.fleet);
+        if mark || ids.is_empty() {
             ids.push(u.fleet.clone());
         }
         ids
@@ -3049,19 +3129,23 @@ impl Work for TickWork {
         let get = |id: &Option<String>| id.as_ref().and_then(|id| now.get(id));
         let (s, a) = (get(&u.session), get(&u.agent));
         let mut plan = plan_unit(h, s, a, a, t)?;
-        // looked at again on the session as it is now: a share since then is recorded there
-        if let Some(s) = s.filter(|s| job::wipe(s).is_none()) {
-            let known = holders(s);
-            let left: Vec<Holder> = u
-                .strays
-                .iter()
-                .filter(|x| !known.iter().any(|h| h.assignment == x.assignment))
-                .cloned()
-                .collect();
-            let ends = end_assignments(h, &left);
-            plan.count.rights += ends.len();
-            plan.ops.extend(ends);
+        // looked at again on the objects as they are now: a right given since then is named there
+        let mut ends = unbound(&self.rights, s, a);
+        if u.id() == u.fleet
+            && let Some(f) = now.get(&u.fleet)
+        {
+            ends = displaced_drones(&self.rights, f);
+            if attr_str(f, FLEET, "state") == "retired" {
+                // the drone is free for another fleet again
+                plan.ops
+                    .push(json!({ "op": "unlink", "id": u.fleet, "end": "drone" }));
+                let none = json!({ "droneAssignment": null });
+                plan.ops.push(update(&u.fleet, FLEET, none));
+            }
         }
+        let ends = end_assignments(h, &ends);
+        plan.count.rights += ends.len();
+        plan.ops.extend(ends);
         if plan.silent && !u.fleet.is_empty() && !self.silent.contains(&u.fleet) {
             match now.get(&u.fleet) {
                 Some(f) if attr(f, FLEET, "droneSilentSince").is_none() => plan.ops.push(update(

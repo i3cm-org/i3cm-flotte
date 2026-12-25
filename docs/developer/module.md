@@ -446,9 +446,15 @@ stays.
 
 Versions before 0.8.0 could leave such an assignment. `startSession`, `stopSession` and
 `removeAgent`, and `unsharePane` and `sharePane` for the person they name, therefore look at the
-assignments themselves, and so does the schedule `tick` every minute. They end those of `paneOwner`, `paneWriter` and `paneViewer` that lie at the
-agent's room, carry `origin: module:flotte` and are not in the list. The kernel alone writes
-`origin`; an assignment made by hand carries none of this module and is never ended here.
+assignments themselves, and so does the schedule `tick` every minute. They end those of
+`paneOwner`, `paneWriter` and `paneViewer` that lie at the agent's room, carry
+`origin: module:flotte` and are not in the list. The kernel alone writes `origin`; an assignment made
+by hand carries none of this module and is never ended here.
+
+`tick` does the same for the two other profiles the module binds: `flotte:drone` at a fleet's room for
+another drone than the fleet's (at a retired fleet for every one; it then also unlinks the drone,
+which may be bound elsewhere again), and `flotte:agent` at an agent's room for another account than the
+agent's. It deletes no account and ends no token.
 
 ## Filters and schedules
 
@@ -526,8 +532,8 @@ stop displaced the start and was never reported); every end of a `keys` job empt
 an ended part is taken off its session a day after it ended; an agent `removing` whose session
 carries no `flotte:WipeJob` gets it (`wipesAdded` in the answer), and a session that carries it is
 left alone; an active agent whose account was deleted outside the module loses the
-copy of the account's id on its session and the id of its assignment; and a pane right the module made
-that its session does not name ends (`rightsEnded`; [Pane rights](#pane-rights-of-a-run)).
+copy of the account's id on its session and the id of its assignment; and a right the module made
+that its objects do not name ends (`rightsEnded`; [Pane rights](#pane-rights-of-a-run)).
 
 For jobs `enroll` and the account attributes of active agents it also does this, writing an agent
 only on a change:

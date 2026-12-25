@@ -228,7 +228,7 @@ The module runs three schedules as its own account. The kernel lists them as gen
 
 | Schedule | When | Does |
 |---|---|---|
-| `tick` | every minute | ages jobs, closes what the drone never took or never reported, takes ended jobs off after a day, sees to it that every agent being removed has its removal waiting for the drone, keeps the account marks on agents, ends pane rights an earlier version left behind |
+| `tick` | every minute | ages jobs, closes what the drone never took or never reported, takes ended jobs off after a day, sees to it that every agent being removed has its removal waiting for the drone, keeps the account marks on agents, ends rights an earlier version left behind |
 | `syncTasks` | every minute | attaches, updates and takes off the tasks, from what the module itself keeps |
 | `syncAccountTasks` | every hour at minute 30 | the same for agents whose account the module made, with the account's state from the kernel (code tried again, tokens) |
 
