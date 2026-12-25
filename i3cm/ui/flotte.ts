@@ -447,7 +447,7 @@ function heldOnly(e: unknown): boolean {
 }
 
 /** Refusals that pass by themselves, beside `HELD_ERRORS`. */
-const PASSING_ERRORS = ["version.changed", "tenant.busy", "server.busy", "tx.too_many"];
+const PASSING_ERRORS = ["tenant.busy", "server.busy", "tx.too_many"];
 
 /** Whether the kernel or another module refused what an operation of this module wrote: no error of
  * this module, no missing right or object (404), nothing that passes by itself. */

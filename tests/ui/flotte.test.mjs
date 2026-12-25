@@ -481,7 +481,7 @@ test("manage fleets: a refusal by another module names its reason and the way ou
     // the account was kept, or the refusal is of another kind
     for (const [answer, status, body] of [
       ["keep", 409, bound], ["delete", 404, { ...bound, error_id: "object.not_found" }], ["delete", 500, bound],
-      ["delete", 409, { ...bound, error_id: "version.changed" }], ["delete", 409, { ...bound, error_id: "flotte.other" }],
+      ["delete", 409, { ...bound, error_id: "tenant.busy" }], ["delete", 409, { ...bound, error_id: "flotte.other" }],
     ]) {
       n = await note(op, answer, status, body);
       assert.match(n.textContent, /still in a team/, `${op} ${answer} ${body.error_id}`);
@@ -1264,6 +1264,7 @@ test("a removal that meets a change in between is repeated, and shows no way out
   });
   await settle(); await settle();
   click(find(p, "data-do", "remove"));
+  click(find(p, "data-do", "remove-delete"));
   await wait(3400);
   assert.equal(opCalls(api, "removeAgent").length, 4);
   assert.match(p.querySelector(".flotte-note").textContent, /flotte-ui-error-lock-held/);
