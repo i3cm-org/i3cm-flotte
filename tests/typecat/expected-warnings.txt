@@ -2,7 +2,8 @@
 # "<error_id> <operation>". These operations act as the module's carrier, whose profile
 # may grant, and are not limited to people: the drone's operations (a drone account is no
 # person), the pane operations (agents may read and type), and startSession (an agent
-# account may start a session and then holds the pane right itself). The hook handler guard
+# account may start a session and then holds the pane right itself). overview is a data source and
+# writes nothing; the carrier only tells it where types of other modules hang. The hook handler guard
 # gets no warning: typecat leaves out operations marked hookOnly. Any other warning is a
 # fault of the build.
 operation.grants_without_human registerDrone
@@ -14,6 +15,7 @@ operation.grants_without_human claimJob
 operation.grants_without_human reportJob
 operation.grants_without_human reportWipe
 operation.grants_without_human reportState
+operation.grants_without_human overview
 # The legacy attributes `state` and `paneRef` of flotte:Job (jobs before 0.5.0, kept for the
 # upgrade only, never written) hide the session's attributes of the same name in paths at the
 # part; the module never names them there. One line per attribute.

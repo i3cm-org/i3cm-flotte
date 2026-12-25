@@ -116,6 +116,8 @@ export const profiles: (ProfileDef & { assign?: Assign })[] = [
     { sign: "+", art: ["delete"], types: ["base:AgentAccount"], room: "flotte" },
     { sign: "+", art: ["create"], types: ["flotte:StartRight", "flotte:ShareRight", "flotte:DroneRight"], room: "flotte" },
     { sign: "+", art: ["read"], types: ["base:Account", "base:PersonAccount", "base:AgentAccount", "base:DroneAccount", "base:Room"], room: "root" },
+    // to see the types of other modules at the module's objects: such a type may hide what they point to
+    { sign: "+", art: ["read"], types: ["*"], room: "flotte" },
   ] },
 ];
 
@@ -161,7 +163,8 @@ export const operations: Op[] = [
    * snapshot and room. Called with the drone's lock on the session. */
   { name: "reportWipe", impersonates: ["system"], directOnly: true },
   { name: "reportState", impersonates: ["system"], directOnly: true },
-  { name: "overview", dataSource: true },
+  /** The carrier only tells which objects carry a type of another module. */
+  { name: "overview", impersonates: ["system"], dataSource: true },
   { name: "jobs", dataSource: true },
   /** Hook handler: refuses every write to the module's objects not made by its carrier, with the
     * three exceptions named at `hooks`. */
@@ -232,10 +235,18 @@ export const pages: PageDef[] = [
  * (`Agent.account`) linking `account` of that agent's session to itself (registering its pane);
  * unlinking it does not pass. Discarding a failed removal would take `flotte:WipeJob` off and leave
  * the agent and its home behind for good: `guard` refuses it (`flotte.wipe_required`), trying again
- * is the way. Placing, removing and moving run no hook. Written out as a plain literal: typecat
+ * is the way. Of the types of other modules only those of tasks may be attached, and only to fleets and
+ * agents (`on: "attach"`, `flotte.type_refused`): an end of another module's type with the name of one of
+ * the module's would be read in its place. Taking one off is never refused. No hook runs for a type
+ * that comes along with another (imprinted or implied): the operations refuse at an object that
+ * carries one (`flotte.foreign_type`). Placing, removing and moving run no hook. Written out as a plain literal: typecat
  * reads `module.ts` statically and accepts no computed values. */
 export const hooks: HookDef[] = [
   // create, update and delete of the module's objects
+  { type: "flotte:Fleet", on: "attach", phase: "before", op: "guard" },
+  { type: "flotte:Agent", on: "attach", phase: "before", op: "guard" },
+  { type: "flotte:Session", on: "attach", phase: "before", op: "guard" },
+  { type: "flotte:Screen", on: "attach", phase: "before", op: "guard" },
   { type: "flotte:Fleet", on: "create", phase: "before", op: "guard" },
   { type: "flotte:Fleet", on: "update", phase: "before", op: "guard" },
   { type: "flotte:Fleet", on: "delete", phase: "before", op: "guard" },

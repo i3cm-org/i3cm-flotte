@@ -9,6 +9,7 @@ use crate::job::Part;
 use crate::sim::{Handle, Kernel, Via};
 use crate::{Host, OPERATIONS, error_id, job, screen};
 
+mod foreign_types;
 mod overview;
 mod references;
 mod task_marks;
@@ -385,6 +386,7 @@ fn the_pages_explain_the_errors_they_meet() {
         "not_bound",
         "not_sponsor",
         "report_budget",
+        "type_refused",
         "unknown_operation",
         "wipe_required",
     ];
@@ -394,7 +396,11 @@ fn the_pages_explain_the_errors_they_meet() {
         include_str!("../../../i3cm/i18n/de.ftl"),
     ];
     let mut met = 0;
-    let code = concat!(include_str!("ops.rs"), include_str!("lib.rs"));
+    let code = concat!(
+        include_str!("ops.rs"),
+        include_str!("lib.rs"),
+        include_str!("foreign.rs")
+    );
     for id in code.split("\"flotte.").skip(1) {
         let id = id.split('"').next().unwrap();
         if ELSEWHERE.contains(&id)
@@ -488,7 +494,7 @@ fn declarations_match_the_code() {
         .map(|o| format!("operation.grants_without_human {}", o.name))
         .collect();
     assert_eq!(expected, derived);
-    assert_eq!(derived.len(), 9);
+    assert_eq!(derived.len(), 10);
 }
 
 /// Only the module's own account deletes, and of the kernel's types only agent accounts, only in
@@ -2512,6 +2518,9 @@ fn every_hook_of_module_ts_refuses_all_but_the_registration() {
     for (ty, on, end) in &hooks {
         for who in [&t.account, &t.admin, &t.op, &t.drone] {
             let mut p = json!({ "phase": "before", "on": on, "type": ty, "id": id_of_type(ty) });
+            if on == "attach" {
+                p["typeName"] = json!("aaa:Twin");
+            }
             if let Some(e) = end {
                 p["end"] = json!(e);
                 p["other"] = json!(who);
@@ -2525,6 +2534,7 @@ fn every_hook_of_module_ts_refuses_all_but_the_registration() {
             let want = match (registration, ty.as_str(), on.as_str()) {
                 (true, _, _) => "ok",
                 (_, "flotte:WipeJob", "delete") => "flotte.wipe_required",
+                (_, _, "attach") => "flotte.type_refused",
                 _ => "flotte.managed",
             };
             assert_eq!(guard_says(&t, who, p), want, "{who}: {ty} {on} {end:?}");
@@ -4328,6 +4338,7 @@ fn one_place_deletes_an_account() {
     let files: &[(&str, &str)] = &[
         ("lib.rs", include_str!("lib.rs")),
         ("ops.rs", include_str!("ops.rs")),
+        ("foreign.rs", include_str!("foreign.rs")),
         ("rules.rs", include_str!("rules.rs")),
         ("screen.rs", include_str!("screen.rs")),
         ("time.rs", include_str!("time.rs")),
@@ -9824,7 +9835,7 @@ fn a_busy_session_holds_up_no_other_fleet() {
     let r = ok(t.k.schedule());
     assert_eq!(t.order_count(), count, "at rest nothing is written");
     let zero = json!({ "changed": 0, "detached": 0, "wipesAdded": 0, "accountsGone": 0,
-        "agentsShown": 0, "deferred": 0, "failed": 0, "firstError": null,
+        "agentsShown": 0, "deferred": 0, "passedOver": 0, "failed": 0, "firstError": null,
         "noteFailed": 0 });
     assert_eq!(r, zero);
 }
@@ -10834,7 +10845,7 @@ fn an_unreadable_list_ends_no_right() {
     ] {
         t.k.w.borrow_mut().unreadable = [(list.to_string(), "query.failed".to_string())].into();
         let r = ok(t.k.run_schedule("endRights"));
-        let none = json!({ "rightsEnded": 0, "objectsLeft": 0, "rightsError": "query.failed" });
+        let none = json!({ "rightsEnded": 0, "objectsLeft": 0, "passedOver": 0, "rightsError": "query.failed" });
         assert_eq!(r, none, "{list}");
     }
     t.k.w.borrow_mut().unreadable.clear();

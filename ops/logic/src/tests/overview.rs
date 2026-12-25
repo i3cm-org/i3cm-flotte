@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use super::*;
-use crate::ops::{overview, overview_before};
+use crate::ops::overview_before;
 
 /// What someone else does once the list of a type has been read.
 type Then<'a> = Box<dyn FnOnce() + 'a>;
@@ -48,6 +48,16 @@ impl<'a> Watched<'a> {
     fn all(&self) -> usize {
         self.calls.borrow().values().sum()
     }
+}
+
+/// The operation, with a handle of the module's carrier beside the caller's.
+fn overview(h: &Watched, p: &Value) -> Result<Value, String> {
+    let sys = Handle {
+        w: h.inner.w,
+        me: h.inner.w.borrow().carrier.clone(),
+        read_only: true,
+    };
+    crate::ops::overview(h, &sys, p)
 }
 
 impl Host for Watched<'_> {

@@ -143,7 +143,8 @@ impl F {
 fn each_unit_is_written_in_a_transaction_of_its_own() {
     let f = f(3);
     let r = f.run();
-    let a = json!({ "deferred": 0, "failed": 0, "firstError": null, "noteFailed": 0 });
+    let a =
+        json!({ "deferred": 0, "passedOver": 0, "failed": 0, "firstError": null, "noteFailed": 0 });
     assert_eq!(r.r, Ok(a.clone()));
     assert_eq!(f.written(), f.ids);
     assert_eq!(f.k.w.borrow().txs.len(), 3);
@@ -237,7 +238,8 @@ fn an_end_that_meets_a_lock_leaves_nothing_open() {
     f.at(0, 2);
     let r = f.run();
     assert_eq!(r.tried, [f.ids[0].clone()]);
-    let v = json!({ "deferred": 2, "failed": 0, "firstError": null, "noteFailed": 0 });
+    let v =
+        json!({ "deferred": 2, "passedOver": 0, "failed": 0, "firstError": null, "noteFailed": 0 });
     assert_eq!(r.r, Ok(v));
     let states: Vec<_> = f.k.w.borrow().txs.values().map(|t| t.state).collect();
     assert_eq!(states, ["rolledBack"]);
@@ -264,7 +266,7 @@ fn an_error_costs_its_unit_alone() {
     };
     f.at(0, 4);
     let r = f.run_with(work, &[], &[]);
-    let v = json!({ "deferred": 1, "failed": 2, "firstError": "some.error", "noteFailed": 0 });
+    let v = json!({ "deferred": 1, "passedOver": 0, "failed": 2, "firstError": "some.error", "noteFailed": 0 });
     assert_eq!(r.r, Ok(v));
     assert_eq!(f.written(), [f.ids[0].clone()]);
     assert_eq!(f.open(), 0);
@@ -296,7 +298,8 @@ fn deleted_or_denied(unreadable: &str) {
     });
     r.unwrap();
     f.k.w.borrow_mut().objs.remove(&f.ids[1]);
-    let v = json!({ "deferred": 0, "failed": 0, "firstError": null, "noteFailed": 0 });
+    let v =
+        json!({ "deferred": 0, "passedOver": 0, "failed": 0, "firstError": null, "noteFailed": 0 });
     let r = f.run();
     assert_eq!(r.r, Ok(v));
     assert_eq!(r.tried.len(), 3, "it was tried");
@@ -351,7 +354,8 @@ fn no_transaction_to_be_had_ends_the_run_without_an_error() {
     let f = f(3);
     let others: Vec<String> = (0..16).map(|_| id_of(&begin(&f, 600))).collect();
     let r = f.run();
-    let none = json!({ "deferred": 3, "failed": 0, "firstError": null, "noteFailed": 0 });
+    let none =
+        json!({ "deferred": 3, "passedOver": 0, "failed": 0, "firstError": null, "noteFailed": 0 });
     assert_eq!(r.r, Ok(none.clone()));
     for id in others {
         f.k.module_code(&f.me, |_, h| h.rollback_transaction(&id))

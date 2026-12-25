@@ -100,7 +100,8 @@ Account attributes of `flotte:Agent` (all optional; written by the module only):
 | `sealedCode`, `sealedAt` | the redemption code as sealed in the browser for the fleet's drone (at most 512 characters), and when it was delivered; emptied once used, refused or older than 60 minutes |
 
 Every object of the module is written only by the module's own account inside an operation; a
-direct write through the object API is refused (`flotte.managed`, by the `before` hook `guard`).
+direct write through the object API is refused (`flotte.managed`, by the `before` hook `guard`), and so are
+[types of other modules](#types-of-other-modules-at-the-modules-objects) there.
 One write is let through: the account in `Agent.account` links the reference `account` of that
 agent's own session to itself (`POST /v1/orders` with `{"op": "link", "reference":
 "flotte:Session.account", "from": <session>, "to": <own account>}`). That is how an agent registers
@@ -294,7 +295,7 @@ by whoever wanted it.
   home`, `pane host refused the removal` (the only one with `final: true`) and `module refused the
   report`, with the error id of the refusal in brackets when it has the form of one (words of `a-z`, `0-9`
   and `_` joined by dots, at most 64 characters), nothing else of the answer; a drone before 0.8.1
-  leaves the id out. After `(object.referenced)` it says what that means, as only somebody outside the
+  leaves the id out. After `(object.referenced)`, `(tasks.part_reserved)` and `(flotte.foreign_type)` it says what that means, as only somebody outside the
   module can clear it. `log` carries error id, HTTP status and the session's id: no name, no path, nothing the
   pane host wrote.
 - **`404` from `reportWipe`** means either that the session is gone (reported before) or that the
@@ -344,12 +345,12 @@ job's number at that session ([Jobs](#jobs-parts-of-the-session)).
 | `showPane` | reader of the session; only through `GET /v1/agents/{account}/pane` | `agent`, `object` (from the kernel) | the last snapshot in `text` with its age; asks the drone for a new one when it is older than 10 s and no snapshot job is open (a job in the part `flotte:ScreenJob`; the answer then adds `job` and `seq`), within a daily budget of 200 per session and 500 per fleet, counted on the sessions' snapshot parts (`budget: true` when it is used up); without a pane profile no `text`, but `reason: "no_screen_right"` |
 | `sendKeys` | writer of the session, not the session's own agent account; only through `POST /v1/agents/{account}/pane/keys` | `agent`, `object` (from the kernel), `keys` (at most 1,024 characters, no control characters), `enter` | a `keys` job (answer `{job, seq, state: "open"}`); the drone types it only within 30 s. Asks `write` on `flotte:Session` there, as the route does, whatever other parts the session carries. While an earlier input runs it answers `409 flotte.input_pending`, while another job runs `409 flotte.job_pending`. The agent account holds `write` on its session only to register its pane: its own input is refused with `422 flotte.own_pane` |
 | `sharePane`, `unsharePane` | holder of `paneOwner`, person | `agent`, `to` (a person), `mode` (`read`, `write`) | assigns or ends `paneViewer` or `paneWriter`. `unsharePane` also ends a pane right the module made for `to` that `Session.holders` does not name, and tells a caller who reads assignments when `to` keeps one it does not end: `byHand: true` for one somebody assigned by hand, `otherOrigin` with the origin of one the kernel or another module made ([Pane rights](#pane-rights-of-a-run)) |
-| `registerDrone` | the bound drone | `fleet`, `profiles`, `droneVersion`, `sealKey` | the fleet runs (`state: running`, also from `stopped`); sessions that ran count as `exited`; `sealKey` (the drone's public key for sealed codes, Base64, at most 200 characters) becomes the fleet's. A `droneVersion` whose MAJOR.MINOR.PATCH is below the oldest drone that speaks the module's protocol (0.7.0, `OLDEST_DRONE` in `ops/logic/src/rules.rs`; raised only when the protocol changes), or that is missing or unreadable, is refused with `409 flotte.drone_outdated` (`params.droneVersion`, `params.needs`), and nothing is written |
+| `registerDrone` | the bound drone | `fleet`, `profiles`, `droneVersion`, `sealKey` | the fleet runs (`state: running`, also from `stopped`); sessions that ran count as `exited`; `sealKey` (the drone's public key for sealed codes, Base64, at most 200 characters) becomes the fleet's. A `droneVersion` whose MAJOR.MINOR.PATCH is below the oldest drone that speaks the module's protocol (0.7.0, `OLDEST_DRONE` in `ops/logic/src/rules.rs`; raised only when the protocol changes), or that is missing or unreadable, is refused with `409 flotte.drone_outdated` (`params.droneVersion`, `params.needs`), and nothing is written. `passedOver` in the answer: agents left out because a type of another module hangs there |
 | `claimJob` | the bound drone | `job` (the session), `seq` | claims the job of the part `flotte:Job` with that number: `open` → `claimed`. Marked `secretResult`: the kernel never keeps the answer. See [The drone's protocol](#the-drones-protocol) |
 | `reportJob` | the bound drone | `job` (the session), `part` (`run`, the default, or `screen`), `seq`; `outcome` (`done`, `failed`), `error`, `state`, `paneRef`, `screen`, `joined` (`enroll` only) | closes the job of that part with that number; a snapshot job is reported without a claim. See [The drone's protocol](#the-drones-protocol) |
 | `reportWipe` | the bound drone | `session` | the agent's home is gone: deletes snapshot, session, agent and room; answers `{agent, removed: true}`. Called with the drone's lock (`I3cm-Lock`). `409 flotte.job_closed` when no removal hangs there |
 | `reportState` | the bound drone | `session`, `state`, `paneRef`, `mailSince` (missing: unchanged, `null`: cleared), `screen` | a session's state; at most 200 reports per session and UTC day, 30 s apart unless the change needs a person |
-| `overview` | data source | `fleet` (optional) | what the caller may see of fleets, agents and sessions, with the actions offered; per agent `account`, the id of the agent's account (from the session's copy when the caller cannot read the account); per session `startedBy`, the id in `Session.starter` (shown whether the caller reads that account or not, and also after it was deleted), and `registered` (`true`, `false`, or `null` when the caller cannot read the account; `false` once the account was deleted and the schedule has run); for a fleet administrator per agent `accountInfo` of an account the module made (`active`, `tokens`, `tokenExpires`, `redeemedAt`, `attemptsAfterUse`, `lastUsed`, never a code or a token), asked with the caller's own identity: the kernel answers it only to the account's sponsor (and its guardians), so a second fleet administrator does not see it, and nobody sees it for an account of another module or of a tenant administrator. Per agent also `accountOrigin`, `a2aAgent`, `assigned` (whether the module keeps an assignment of `flotte:agent` for the account), `accountActive` (`null` without an account; for an agent being removed `account` and `accountActive` tell of the account that is left, and both are `null` once an account the module made is deleted; of an account the module did not make they keep the last values until the removal ends, also when it is deleted meanwhile, since the module may only be unable to see it), `enroll`, `enrollError`, `codeWaiting` (a sealed code is kept), `sponsorChanged`, `wakerStale` (`wakerDrone` is set and is not the fleet's drone; the mark the carrier keeps on the agent, so it is the same for every caller, also one who cannot read the drone's account) and `linkedByMe` (the caller made the current assignment; the id of `linkedBy` itself is not shown); per fleet `sealKey` and `droneSilentSince`. New in 0.5.0: per fleet and per agent `task`, the module's own task part at the object (role `flotte:fleetOperator`) as far as the caller reads it (`{subject, status}`), else `null`; per agent `wipe` (new in 0.7.0), where its removal stands, for a caller who reads the part ([Removing an agent](#removing-an-agent)), else `null`; per session `job`, the current or last job for a caller who reads the part (`{kind, state, seq, requestedAt, closedAt, error, inputLength}`), else `null`; per session `canStart`, `canStop` (new in 0.8.0), `canShare` and `canScreen`, `true` exactly when the caller's rights allow `startSession`, `stopSession`, `sharePane` and the snapshot (asked on the session: the kernel does not name the agent's room to a caller who does not read it), and `canWrite` (`write` on `flotte:Session` there, as the kernel's input route asks, and not the agent's own account), and `writeBlockedBy` (always `[]` since 0.8.0); an account that cannot read itself (a hidden one) gets `false` for `canStart`, `canShare` and `canAdmin`, since the module cannot tell what kind of account it is; at the top `health`, for a fleet administrator `{schedules, tasksOutdated}`, else `null` ([Tasks](#tasks)). The sponsor does not read the account itself (it lies in `_accounts`, which only the account, the carrier and a tenant administrator read), so the module takes its id from the session; without `fleet` also `shared`: sessions shared with the caller whose fleet it cannot see. `holders` of a session, for whoever may share it: `{mode, account}` each; a caller who reads assignments (a tenant administrator) also gets the pane rights at the agent's room that the session does not name, with `recorded: false`, `byHand` (somebody assigned it by hand) and, when the kernel or another module made it, its `origin` |
+| `overview` | data source | `fleet` (optional) | what the caller may see of fleets, agents and sessions, with the actions offered; per agent `account`, the id of the agent's account (from the session's copy when the caller cannot read the account); per session `startedBy`, the id in `Session.starter` (shown whether the caller reads that account or not, and also after it was deleted), and `registered` (`true`, `false`, or `null` when the caller cannot read the account; `false` once the account was deleted and the schedule has run); for a fleet administrator per agent `accountInfo` of an account the module made (`active`, `tokens`, `tokenExpires`, `redeemedAt`, `attemptsAfterUse`, `lastUsed`, never a code or a token), asked with the caller's own identity: the kernel answers it only to the account's sponsor (and its guardians), so a second fleet administrator does not see it, and nobody sees it for an account of another module or of a tenant administrator. Per agent also `accountOrigin`, `a2aAgent`, `assigned` (whether the module keeps an assignment of `flotte:agent` for the account), `accountActive` (`null` without an account; for an agent being removed `account` and `accountActive` tell of the account that is left, and both are `null` once an account the module made is deleted; of an account the module did not make they keep the last values until the removal ends, also when it is deleted meanwhile, since the module may only be unable to see it), `enroll`, `enrollError`, `codeWaiting` (a sealed code is kept), `sponsorChanged`, `wakerStale` (`wakerDrone` is set and is not the fleet's drone; the mark the carrier keeps on the agent, so it is the same for every caller, also one who cannot read the drone's account) and `linkedByMe` (the caller made the current assignment; the id of `linkedBy` itself is not shown); per fleet `sealKey` and `droneSilentSince`. New in 0.5.0: per fleet and per agent `task`, the module's own task part at the object (role `flotte:fleetOperator`) as far as the caller reads it (`{subject, status}`), else `null`; per agent `wipe` (new in 0.7.0), where its removal stands, for a caller who reads the part ([Removing an agent](#removing-an-agent)), else `null`; per session `job`, the current or last job for a caller who reads the part (`{kind, state, seq, requestedAt, closedAt, error, inputLength}`), else `null`; per session `canStart`, `canStop` (new in 0.8.0), `canShare` and `canScreen`, `true` exactly when the caller's rights allow `startSession`, `stopSession`, `sharePane` and the snapshot (asked on the session: the kernel does not name the agent's room to a caller who does not read it), and `canWrite` (`write` on `flotte:Session` there, as the kernel's input route asks, and not the agent's own account), and `writeBlockedBy` (always `[]` since 0.8.0); an account that cannot read itself (a hidden one) gets `false` for `canStart`, `canShare` and `canAdmin`, since the module cannot tell what kind of account it is; at the top `health`, for a fleet administrator `{schedules, tasksOutdated}`, else `null` ([Tasks](#tasks)). New in 0.8.4: `foreignTypes` of a fleet or an agent with a [type of another module](#types-of-other-modules-at-the-modules-objects), which the carrier looks up; at such an agent `account` is the session's copy, `registered` is `null`, and `canStart`, `canStop`, `canShare` and `canWrite` are `false`. The sponsor does not read the account itself (it lies in `_accounts`, which only the account, the carrier and a tenant administrator read), so the module takes its id from the session; without `fleet` also `shared`: sessions shared with the caller whose fleet it cannot see. `holders` of a session, for whoever may share it: `{mode, account}` each; a caller who reads assignments (a tenant administrator) also gets the pane rights at the agent's room that the session does not name, with `recorded: false`, `byHand` (somebody assigned it by hand) and, when the kernel or another module made it, its `origin` |
 | `jobs` | data source | `session` | `{session, job, screen}`: the session's two job parts, each with its attributes under their names (`jobKind`, `jobState`, …, `screenState`, …), except that the id of whoever asked (`jobRequester`, `screenRequester`) keeps its earlier names `jobRequestedBy` and `screenRequestedBy` here, or `null` when the part is not attached. For readers of `flotte:Job` only (`404 rights.denied` otherwise). There is no list of earlier jobs any more |
 
 ### The drone's protocol
@@ -545,7 +546,8 @@ a run ten seconds; the code is `ops/logic/src/units.rs`, with its times in one p
 - What fails is noted at the fleet (`scheduleErrors`, below). When the fleet itself is out of reach,
   only the answer of the run tells it: `failed`, `firstError` and `noteFailed`.
 
-The answer of each run ends with `{deferred, failed, firstError, noteFailed}`. A run as a whole
+The answer of each run ends with `{deferred, passedOver, failed, firstError, noteFailed}`; `passedOver` counts what a type of another
+module keeps the run from ([Types of other modules](#types-of-other-modules-at-the-modules-objects)). A run as a whole
 fails, and three in a row make the kernel rest the schedule, only when
 
 - it had something to do and could not begin a single unit because reading alone took too long, or no
@@ -649,7 +651,8 @@ stops the deletion from kernel 0.13.0-beta.1 on ([References from outside](#refe
 link is data of the other task, which may lie where the module has no right.
 
 **The module names the reference of every end it unlinks** (`"reference": "tasks:Task.concerns", "end": "concerns"`).
-Somebody may attach a type of another module to an agent or a fleet, and an end of that type may have the same name, such as
+A type of another module may hang at an agent or a fleet from before ([Types of other
+modules](#types-of-other-modules-at-the-modules-objects)), and an end of that type may have the same name, such as
 `concerns` of `dms:Document` or `current` of `tpl:Template`. With the name of the end alone the kernel then refuses the
 order (`path.ambiguous`).
 
@@ -779,6 +782,8 @@ Errors carry `error_id`, `description`, `hint`, `params`. The module's own:
 | `flotte.bad_parameters` | 422 | from `linkAccount` and `deliverCode`: `a2aAgent`, `a2aMember` or `waker` is not a UUID, `sealed` is not Base64 of at most 512 characters, or (`params.reason: "memberTaken"`) another active agent of the fleet has this `a2aMember` |
 | `flotte.bad_report` | 400 | a report does not fit the job, the session or the snapshot grammar (`params.reason`) |
 | `flotte.managed` | 422 | a direct write to the module's objects |
+| `flotte.type_refused` | 422 | a type of another module is attached to a fleet, an agent, a session or a snapshot (`params.object`, `params.host`, `params.type`); types of `tasks` pass at fleets and agents |
+| `flotte.foreign_type` | 409 | such a type hangs there all the same, so what the object points to cannot be told for sure: every operation at that object refuses, and nothing is changed. `params.object` and `params.types` name what to detach; without types it belongs to a module that is switched off ([Types of other modules](#types-of-other-modules-at-the-modules-objects)) |
 | `flotte.wipe_required` | 422 | the removal is taken off its session by anyone but the module, also by discarding its failure: the home would stay ([Removing an agent](#removing-an-agent)) |
 | `flotte.own_pane` | 422 | the session's own agent account types into its pane |
 | `flotte.bad_account` | 422 | `linkAccount`: the account cannot be the agent's; `params.reason` says why (below) |
@@ -1002,6 +1007,46 @@ a team or has tasks. Deleting takes it out of there, or is refused when the othe
 i3cm op flotte removeAgent --param agent=<agent> --param account=keep
 i3cm op flotte linkAccount --param agent=<agent> --param account=<new account> --param oldAccount=keep
 ```
+
+## Types of other modules at the module's objects
+
+Whoever may create a type of another module at a room of the fleets could attach it to a fleet, an agent, a session or a
+snapshot. Kernel 0.13.0-alpha.4 (read in its source and measured) answers an end of an object by its bare name, in `get` and in
+`ends`: when two types of the object have an end of that name, it answers the one of the type whose name sorts first, the
+module's name before all, and says nothing of it. An empty end `account` of a type of a module `aaa` hides `Agent.account`: the
+agent seems to have no account. Versions up to 0.8.3 then refused `removeAgent`, `createAccount` and `linkAccount` with
+`path.ambiguous`, only because they unlinked by the bare name. Their schedules believed it: `tick` emptied `Session.accountId` and
+`Agent.accountAssignment`, and `endRights` (since 0.8.0) could end the account's `flotte:agent` at the agent's room.
+
+Since 0.8.4:
+
+- **Nobody attaches such a type.** The hook `guard` on `attach` (phase `before`) at the four types refuses every type of another
+  module with `422 flotte.type_refused`, for the module's carrier too. Allowed are the module's own types (their `create` hooks
+  decide) with the failure type, and the types of `tasks` at fleets and agents, whose ends have no name of the module's. One
+  exception: a type of the module whose role the task at the object has. `tasks` from 0.8 on lets that module take its task
+  off only while one of its types hangs there. Detaching is never refused.
+- **No hook runs** for a type that comes along with another (`@imprintsOn`, or implied by rules), and none ran before the upgrade.
+  So the code looks at the types itself wherever it loads one of these objects (`ops/logic/src/foreign.rs`), and refuses with `409
+  flotte.foreign_type` when there is one of another module, whatever ends it has: the kernel does not tell the module the ends of a
+  type. For that the profile `system` reads `*` at the room `flotte`.
+- **A type of a module that is switched off** in the tenant is shown to nobody, but its ends still count. There the id kept in
+  `Session.accountId` and the far end `flotteAgent` of the account tell that something is hidden, with the same error and
+  empty `params.types`. An agent that names no account but had one is checked against all agent accounts the carrier reads, before
+  `removeAgent`, `createAccount` and `linkAccount`. `removeAgent`, `linkAccount` and `issueCode` go on only when the account they end, replace or give a code
+  names this agent as its own. So they never end the account of another agent. An account the module did not make is
+  never deleted: `account-info` is asked before.
+- **Schedules** pass over such an object, an agent whose fleet or session has such a type, and the session of such an agent. They write
+  nothing there and count it (`passedOver`); it is no failure. `registerDrone` leaves such agents out and names them (`passedOver`).
+- **`overview`** loads and names the types: `foreignTypes` at the fleet or the agent (of the agent and its session), left out where
+  there are none. Both pages show it, and offer no action at that agent.
+
+**What is left.** At objects of the kernel the module reads four ends: `flotteAgent`, `flotteFleet` and `sponsor` of an account and
+`holder` of an assignment. The module cannot refuse a type there. No module known so far has a type with such an end. A hidden `holder` ends no
+right that the module's objects name: beside another type at the assignment the holder counts as unknown. A hidden `sponsor` can at most give a task to
+nobody or set the mark `sponsorChanged` wrongly; codes and tokens go by what `account-info` says. A hidden `flotteAgent` refuses the removal, and
+lets `linkAccount` take an account that another agent has; a hidden `flotteFleet` does the same for `bindDrone`. Of a room the
+module reads no end. A module could also declare a reference to any object (`Ref<AnyObject, …>`) whose far end has one of these
+names: then every object would have that end, without a type to see. None known does.
 
 ## References from outside
 

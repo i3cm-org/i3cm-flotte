@@ -738,6 +738,9 @@ test("manage fleets: where a removal stands, and who can try a failed one again"
   assert.equal(find(box, "data-notice", "referenced"), null);
   row = await shown({ wipe: { ...wipe, failed: { failedAt: "2026-12-07T09:59:00.000Z", attempts: 5, message: "module refused the report (object.referenced): more" } } });
   assert.match(find(row, "data-notice", "referenced").textContent, /flotte-ui-removal-referenced/);
+  assert.equal(find(row, "data-notice", "part-reserved"), null);
+  row = await shown({ wipe: { ...wipe, failed: { failedAt: "2026-12-07T09:59:00.000Z", attempts: 5, message: "module refused the report (tasks.part_reserved)" } } });
+  assert.match(find(row, "data-notice", "part-reserved").textContent, /flotte-ui-removal-part-reserved/);
   for (const none of [{ wipe: null }, {}]) {
     row = await shown(none);
     assert.match(find(row, "data-removal", "missing").textContent, /flotte-ui-removal-missing/);
@@ -1426,6 +1429,22 @@ test("manage fleets: an agent being removed names the account that is left, and 
     assert.equal(row.textContent.includes(ACC), named, String(account));
     assert.equal(/flotte-ui-account-disabled/.test(row.textContent), off, String(accountActive));
     assert.equal(find(p, "data-do", "link"), null);
+  }
+});
+
+test("an agent or a fleet with a type of another module says so, and offers nothing that would be refused", async () => {
+  const marked = agent({ account: ACC, foreignTypes: ["aaa:Twin", "zzz:Twin"], canStart: false, canStop: false });
+  for (const [a, extra, at] of [[marked, {}, "agent"], [agent({ account: ACC }), { foreignTypes: ["aaa:Twin"] }, "fleet"], [agent({ account: ACC }), {}, null]]) {
+    const body = fleetWith(a, extra);
+    const { p } = fleetsPage({ "POST /v1/modules/flotte/ops/overview": { body } });
+    await settle(); await settle();
+    const row = find(p, "data-agent", A1);
+    const note = find(p, "data-notice", "foreign-types");
+    assert.equal(!!note, at !== null);
+    assert.equal(!!find(row, "data-notice", "foreign-types"), at === "agent");
+    if (note) assert.match(note.textContent, /flotte-ui-foreign-types/);
+    for (const name of ["remove", "link", "deliver"]) if (at === "agent") assert.equal(find(row, "data-do", name), null, name);
+    assert.equal(!!find(row, "data-do", "remove"), at !== "agent");
   }
 });
 

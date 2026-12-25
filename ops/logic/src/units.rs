@@ -142,6 +142,8 @@ pub struct Run<'a> {
     /// the number of this run: how often the schedule's period has passed since 1970
     pub n: i64,
     pub deferred: usize,
+    /// objects left alone because a type of another module hangs at them ([`crate::foreign`])
+    passed: usize,
     pub failed: usize,
     /// the id of the first error, with its object
     first: Option<(String, String)>,
@@ -183,6 +185,7 @@ impl<'a> Run<'a> {
             start,
             n: scheduled.div_euclid(period),
             deferred: 0,
+            passed: 0,
             failed: 0,
             first: None,
             fates: BTreeMap::new(),
@@ -216,6 +219,13 @@ impl<'a> Run<'a> {
     /// The object stays for a later run.
     pub fn later(&mut self, id: &str) {
         self.deferred += 1;
+        self.fates.insert(id.into(), Fate::Later);
+    }
+
+    /// The object is left alone until a type of another module is off it. No failure: nothing is
+    /// written, and nothing said, that rests on what the object points to.
+    pub fn pass_over(&mut self, id: &str) {
+        self.passed += 1;
         self.fates.insert(id.into(), Fate::Later);
     }
 
@@ -333,6 +343,7 @@ impl<'a> Run<'a> {
     pub fn answer(&self, counts: Value) -> Value {
         let mut m: Map<String, Value> = counts.as_object().cloned().unwrap_or_default();
         m.insert("deferred".into(), json!(self.deferred));
+        m.insert("passedOver".into(), json!(self.passed));
         m.insert("failed".into(), json!(self.failed));
         m.insert(
             "firstError".into(),

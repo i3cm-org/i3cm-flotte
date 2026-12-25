@@ -730,6 +730,14 @@ pub const MODULE_REFUSED: &str = "module refused the report";
 pub const STILL_REFERENCED: &str =
     "something else still points to the agent, its session, its snapshot or its room";
 
+/// What the failure list says of `tasks.part_reserved` beside the id.
+pub const TASK_RESERVED: &str = "a task of another module hangs at the agent, its session, its \
+                                 snapshot or its room; that module has to take it off, then try \
+                                 again";
+/// What the failure list says of `flotte.foreign_type` beside the id.
+pub const FOREIGN_TYPE: &str = "a type of another module hangs at the agent, its session, its \
+                                snapshot or its fleet; it has to be detached there, then try again";
+
 /// An error id for the log; anything that is none is left out.
 fn plain_id(id: &str) -> &str {
     let ok = !id.is_empty()
@@ -752,16 +760,17 @@ fn error_id_form(id: &str) -> bool {
 }
 
 /// What the failure list says of a refused report: the error id as the reason, and nothing else of
-/// the answer. Anything that has not the form of an error id is left out. The one refusal somebody
-/// outside this module has to clear says so: until the reference is ended, no attempt goes through.
+/// the answer. Anything that has not the form of an error id is left out. The refusals somebody
+/// outside this module has to clear say so: until then no attempt goes through.
 pub fn module_refused(id: &str) -> String {
-    if id == "object.referenced" {
-        format!("{MODULE_REFUSED} ({id}): {STILL_REFERENCED}")
-    } else if error_id_form(id) {
-        format!("{MODULE_REFUSED} ({id})")
-    } else {
-        MODULE_REFUSED.into()
-    }
+    let why = match id {
+        "object.referenced" => STILL_REFERENCED,
+        "tasks.part_reserved" => TASK_RESERVED,
+        "flotte.foreign_type" => FOREIGN_TYPE,
+        _ if error_id_form(id) => return format!("{MODULE_REFUSED} ({id})"),
+        _ => return MODULE_REFUSED.into(),
+    };
+    format!("{MODULE_REFUSED} ({id}): {why}")
 }
 
 /// Judges the pane host's answer to a removal; an agent it does not know is removed.
@@ -2733,6 +2742,18 @@ mod tests {
             module_refused("object.referenced"),
             "module refused the report (object.referenced): something else still points to the \
              agent, its session, its snapshot or its room"
+        );
+        assert_eq!(
+            module_refused("tasks.part_reserved"),
+            "module refused the report (tasks.part_reserved): a task of another module hangs at \
+             the agent, its session, its snapshot or its room; that module has to take it off, then \
+             try again"
+        );
+        assert_eq!(
+            module_refused("flotte.foreign_type"),
+            "module refused the report (flotte.foreign_type): a type of another module hangs at \
+             the agent, its session, its snapshot or its fleet; it has to be detached there, then \
+             try again"
         );
     }
 

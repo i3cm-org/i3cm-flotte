@@ -91,6 +91,9 @@ export interface AgentView {
   job?: JobView | null;
   /** the module's open task at the agent, for readers of tasks */
   task?: TaskView | null;
+  /** types of other modules at the agent or its session; absent when there are none. Until they are off,
+   * every operation at the agent refuses */
+  foreignTypes?: string[];
 }
 
 /** The module's task at an agent or a fleet. */
@@ -132,6 +135,8 @@ export interface FleetView {
   scheduleErrors?: Record<string, { items?: ScheduleError[]; more?: number }> | null;
   /** true when a job of the fleet should have ended at least five minutes ago */
   scheduleOverdue?: boolean;
+  /** as for an agent */
+  foreignTypes?: string[];
   agents: AgentView[];
 }
 
@@ -373,7 +378,7 @@ const MODULE_ERRORS = [
   "flotte.agent_removed", "flotte.bad_drone", "flotte.bad_name", "flotte.drone_outdated",
   "flotte.fleet_not_empty", "flotte.fleet_retired", "flotte.human_required", "flotte.inconsistent",
   "flotte.input_pending", "flotte.job_pending", "flotte.name_taken", "flotte.no_slot",
-  "flotte.session_not_running", "flotte.session_running", "flotte.unknown_profile",
+  "flotte.foreign_type", "flotte.session_not_running", "flotte.session_running", "flotte.unknown_profile",
 ];
 
 /** Reasons of `flotte.bad_account` with a text of their own. */
@@ -806,6 +811,12 @@ abstract class FlottePage extends I3cmElement {
     return out;
   }
 
+  /** Why nothing can be done at an agent or a fleet that carries types of other modules, and which. */
+  protected foreignMark(types: string[] | undefined): HTMLElement[] {
+    if (!types || types.length === 0) return [];
+    return [el("p", { class: "flotte-warning", "data-notice": "foreign-types" }, this.t("flotte-ui-foreign-types", { types: types.join(", ") }))];
+  }
+
   /** The mark "Task" with the subject of the module's open task, as text. */
   protected taskMark(task: TaskView | null | undefined): HTMLElement[] {
     if (!task || !task.subject || task.status === "done" || task.status === "cancelled") return [];
@@ -835,6 +846,7 @@ export class FlotteMain extends FlottePage {
       body.append(
         el("section", { class: "flotte-fleet", "data-fleet": f.id },
           el("h3", {}, link(f.id, f.name), " · ", this.state("Fleet", f.state)),
+          ...this.foreignMark(f.foreignTypes),
           ...this.taskMark(f.task),
           ...this.scheduleWarnings(f, d.now),
           tiles),
@@ -872,6 +884,7 @@ export class FlotteMain extends FlottePage {
     if (f && (s?.droneSilent || f.state !== "running")) lines.push(el("span", { class: "flotte-silent" }, this.t("flotte-ui-drone"), ": ", this.state("Fleet", f.state)));
     if (a.state === "removing") lines.push(el("span", {}, this.state("Agent", a.state)));
     if (a.registered === false) lines.push(el("span", { class: "flotte-not-registered-mark" }, this.t("flotte-ui-not-registered-short")));
+    if (a.foreignTypes?.length) lines.push(el("span", { class: "flotte-foreign-types-mark" }, this.t("flotte-ui-foreign-types-short")));
     lines.push(...this.taskMark(a.task));
     return el("button", {
       type: "button", role: "listitem", class: `flotte-tile flotte-signal-${signal(st)}`, "data-agent": a.id,
@@ -886,7 +899,7 @@ export class FlotteMain extends FlottePage {
 
   /** What an opened detail reads once: the snapshot. */
   private opened(a: AgentView): void {
-    if (a.canScreen && a.account) void this.show(a);
+    if (a.canScreen && a.account && !a.foreignTypes?.length) void this.show(a);
   }
 
   private screenOf(a: AgentView): FlotteScreen {
@@ -913,8 +926,9 @@ export class FlotteMain extends FlottePage {
     const s = a.session;
     const box = el("section", { class: "flotte-detail", "data-detail": a.id },
       el("h3", {}, link(a.id, a.name), f ? ` · ${f.name} · ${this.t("flotte-ui-slot")} ${a.slot} · ${a.profile}` : ""),
+      ...this.foreignMark(a.foreignTypes),
       ...this.taskMark(a.task));
-    if (!s) return box;
+    if (!s || a.foreignTypes?.length) return box;
     const st = s.state;
     const startable = st === "stopped" || st === "exited";
     if (startable ? a.canStart : a.canStop) {
@@ -1120,6 +1134,7 @@ export class FlotteFleets extends FlottePage {
     const retired = f.state === "retired";
     const box = el("section", { class: "flotte-fleet", "data-fleet": f.id },
       el("h3", {}, link(f.id, f.name), " · ", this.state("Fleet", f.state)),
+      ...this.foreignMark(f.foreignTypes),
       ...this.taskMark(f.task),
       ...this.scheduleWarnings(f, d.now),
       el("p", {}, `${this.t("flotte-ui-slots")}: ${f.maxAgents} · ${this.t("flotte-ui-drone")}: `,
@@ -1141,9 +1156,15 @@ export class FlotteFleets extends FlottePage {
       const question = el("div", {});
       const linkTo = (key: string) => el("span", {}, el("label", {}, this.t("flotte-ui-agent-account"), " ", acct), " ",
         el("button", { type: "button", "data-do": "link", onclick: () => this.withAccount(acct, (id) => this.askLink(a, id, question)) }, this.t(key)));
-      agents.append(el("li", { "data-agent": a.id }, link(a.id, a.name), ` · ${this.t("flotte-ui-slot")} ${a.slot} · ${a.profile} · ${this.state("Agent", a.state)} `,
+      const head = [link(a.id, a.name), ` · ${this.t("flotte-ui-slot")} ${a.slot} · ${a.profile} · ${this.state("Agent", a.state)} `,
         ...this.taskMark(a.task),
-        a.state === "removing" ? this.removal(a.wipe, d.now) : "",
+        a.state === "removing" ? this.removal(a.wipe, d.now) : ""];
+      if (a.foreignTypes?.length) {
+        // no action would go through
+        agents.append(el("li", { "data-agent": a.id }, ...head, ...this.foreignMark(a.foreignTypes)));
+        continue;
+      }
+      agents.append(el("li", { "data-agent": a.id }, ...head,
         a.account ? link(a.account, a.account) : a.state === "active" ? linkTo("flotte-ui-link-account") : "",
         ...(a.account && a.state === "active" ? [" ", linkTo("flotte-ui-link-another")] : []),
         a.account && a.state === "removing" && a.accountActive === false ? el("span", { "data-state": "account-disabled" }, ` (${this.t("flotte-ui-account-disabled")})`) : "",
@@ -1165,8 +1186,9 @@ export class FlotteFleets extends FlottePage {
     if (w.failed) {
       return el("div", { class: "flotte-removal flotte-warning", "data-removal": "failed" },
         el("p", {}, this.t("flotte-ui-removal-failed", { at: w.failed.failedAt, attempts: w.failed.attempts }), " ", w.failed.message),
-        // the drone names the error id; only somebody outside this module can clear this one
+        // the drone names the error id; only somebody outside this module can clear these two
         w.failed.message.includes("(object.referenced)") ? el("p", { "data-notice": "referenced" }, this.t("flotte-ui-removal-referenced")) : "",
+        w.failed.message.includes("(tasks.part_reserved)") ? el("p", { "data-notice": "part-reserved" }, this.t("flotte-ui-removal-part-reserved")) : "",
         el("p", {}, this.t("flotte-ui-removal-retry")));
     }
     const text = `${this.t("flotte-ui-removal-since")} ${since(w.requestedAt, now)}`;

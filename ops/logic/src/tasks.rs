@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 
+use crate::foreign;
 use crate::job::{self, Part};
 use crate::ops::deactivated;
 use crate::rules::JobState;
@@ -504,6 +505,10 @@ impl Work for Counts {
         w: &Waiting,
         now: &Objects,
     ) -> Result<Option<Step<Outcome>>, String> {
+        // it came along since the run read the lists: the next run passes the object over
+        if now.values().any(foreign::at) {
+            return Ok(None);
+        }
         let mut p = match now.get(&w.id) {
             Some(o) => (w.fresh)(h, o)?,
             None => Plan::default(),
@@ -771,7 +776,7 @@ fn fresh_agent(h: &dyn Host, a: &Value, hourly: bool) -> Result<Plan, String> {
         None => None,
     };
     let read = |end: &str| match first_ref(a, end) {
-        Some(id) => look(h, &id),
+        Some(id) => look(h, &id)?.map(foreign::clean).transpose(),
         None => Ok(None),
     };
     let session = read("session")?;
@@ -793,12 +798,21 @@ pub fn sync_tasks(h: &dyn Host, p: &Value) -> Result<Value, String> {
     let names = names(&fleets);
     let mut c = Counts::default();
     let mut waiting: Vec<Waiting> = Vec::new();
+    let unsure = foreign::unsure(&fleets, sessions.values(), &agents);
     for f in &fleets {
+        if unsure.contains(&id_of(f)) {
+            run.pass_over(&id_of(f));
+            continue;
+        }
         plan_fleet(&mut run, f, &mut waiting, &mut c);
     }
     let at = first_look(run.n, agents.len());
     agents.rotate_left(at);
     for a in &agents {
+        if unsure.contains(&id_of(a)) {
+            run.pass_over(&id_of(a));
+            continue;
+        }
         let session = first_ref(a, "session").and_then(|s| sessions.get(&s).cloned());
         let reads = session.as_ref().is_some_and(|s| unregistered(s, run.start));
         if reads && !run.may_look() {
@@ -919,12 +933,17 @@ pub fn sync_account_tasks(h: &dyn Host, p: &Value) -> Result<Value, String> {
     let mut run = Run::new(h, "syncAccountTasks", 3_600_000, p)?;
     let (fleets, sessions, mut agents) = lists(h)?;
     let names = names(&fleets);
-    agents.retain(own_account);
+    let unsure = foreign::unsure(&fleets, sessions.values(), &agents);
+    agents.retain(|a| own_account(a) || unsure.contains(&id_of(a)));
     let mut c = Counts::default();
     let mut waiting: Vec<Waiting> = Vec::new();
     let at = first_look(run.n, agents.len());
     agents.rotate_left(at);
     for a in &agents {
+        if unsure.contains(&id_of(a)) {
+            run.pass_over(&id_of(a));
+            continue;
+        }
         if !run.may_look() {
             run.later(&id_of(a));
             continue;

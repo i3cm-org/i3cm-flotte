@@ -238,6 +238,8 @@ drone's or the pane host's trouble and then say "Try again".
   `module refused the report (tasks.part_reserved)`; the home is gone by then, everything else is still there. The role of the task
   names the module (`<module>:<role>`). Settle there what the task is about, so that the module takes it off, then "Try again". flotte never
   deletes such a task with the agent, also on a kernel that would allow it.
+- **A type of another module can keep it too** (`module refused the report (flotte.foreign_type)`): take it off as
+  [below](#types-of-other-modules-at-fleets-and-agents), then "Try again".
 - **An assignment made by hand can keep an agent.** When somebody assigned at the agent's room a
   profile with rights the module does not hold itself, the kernel refuses to delete the room, and
   the removal fails with `module refused the report (grant.beyond_own)`, from a drone before 0.8.1
@@ -249,6 +251,28 @@ drone's or the pane host's trouble and then say "Try again".
   administrator undoes that, and `tick` adds the order within a minute.
 - The list shows the message and technical details, never the agent's name to someone who does not
   read the session.
+
+## Types of other modules at fleets and agents
+
+A type of another module attached to a fleet, an agent, a session or a snapshot may hide what that object points to, for
+example the agent's account ([why](../developer/module.md#types-of-other-modules-at-the-modules-objects)). From 0.8.4 on nobody can attach
+one (`flotte.type_refused`), except the types of `tasks` at fleets and agents. One that hangs there from before stays. Until it is off, every
+operation at that object refuses with `flotte.foreign_type`, stopping the agent and showing its pane included. At a fleet this
+holds for all its agents. The schedules leave the object alone. An agent that runs goes on running.
+
+**Find them.** After the upgrade both pages name the types at the agent or the fleet. Before it, a tenant administrator reads
+the fleets, the agents and their sessions and snapshots (`GET /v1/objects/<id>`): `types` should name only types that begin with
+`flotte:` or `tasks:`. Do this before the upgrade, and remove no agent and make no account for one that carries another type.
+
+**Take them off.** If a task with a role of that other module hangs there too, let that module take its task off first: `tasks` from 0.8 on
+allows it that only while its type is there. Then a tenant administrator, or whoever else may delete the type there, orders
+`POST /v1/orders` with `{"ops": [{"op": "detach", "id": "<object>", "type": "<module>:<Type>"}]}`. What the type itself held at that
+object is gone then. When the error names no type, it belongs to a module that is switched off in the tenant: switch that module on first.
+
+**Look for what went wrong before.** While the type hid an agent's account, the schedules of versions up to 0.8.3 took the agent for one
+whose account was deleted. They forgot the account's id and could end its profile `flotte:agent` at the agent. Once the type is off, "Manage fleets"
+says at such an agent that the profile ended. Link the account again (`linkAccount`); an account flotte made itself cannot be linked
+again: remove that agent and add it anew.
 
 ## Schedules
 

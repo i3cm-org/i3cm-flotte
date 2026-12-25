@@ -9,6 +9,7 @@
 //! agent's room. A session carries its jobs as parts (`Job`, `ScreenJob`); agents and fleets carry
 //! the module's tasks as parts (`tasks:Task`). Every write goes through the module's carrier.
 
+pub mod foreign;
 pub mod job;
 pub mod ops;
 pub mod rules;
@@ -215,8 +216,9 @@ pub const OPERATIONS: &[OpDef] = &[
     op("reportWipe", true, true, false),
     op("reportState", true, true, false),
     OpDef {
+        // the carrier sees the types of other modules at the objects
         name: "overview",
-        impersonates: false,
+        impersonates: true,
         direct_only: false,
         human_only: false,
         data_source: true,
@@ -298,7 +300,7 @@ pub fn dispatch(
         "reportJob" => ops::report_job(caller, need()?, p),
         "reportWipe" => ops::report_wipe(caller, need()?, p),
         "reportState" => ops::report_state(caller, need()?, p),
-        "overview" => ops::overview(caller, p),
+        "overview" => ops::overview(caller, need()?, p),
         "jobs" => ops::jobs(caller, p),
         "guard" => ops::guard(caller, need()?, p),
         "tick" => ops::tick(caller, p),

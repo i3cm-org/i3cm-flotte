@@ -6,6 +6,7 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::foreign;
 use crate::job::{self, Job, Part};
 use crate::rules::{self, Fetch, JobState, Report, Standing};
 use crate::tasks::delete_with_task;
@@ -94,13 +95,23 @@ fn readable(caller: &dyn Host, id: &str, t: &str) -> Result<Value, String> {
 fn not_there(e: &str) -> bool {
     matches!(
         error_id(e).as_str(),
-        "object.not_found" | "object.bad_id" | "rights.denied" | "flotte.inconsistent"
+        "object.not_found"
+            | "object.bad_id"
+            | "rights.denied"
+            | "flotte.inconsistent"
+            | "flotte.foreign_type"
     )
 }
 
-/// The object as the carrier reads it, of the given type; an error of the kernel that says nothing
-/// about the object is passed on as it is.
+/// The object as the carrier reads it, of the given type, for what it points to: one that carries a
+/// type of another module is refused ([`foreign::foreign_type`]).
 fn object(sys: &dyn Host, id: &str, t: &str) -> Result<Value, String> {
+    part(sys, id, t).and_then(foreign::clean)
+}
+
+/// The object as the carrier reads it, of the given type, for its attributes alone; an error of the
+/// kernel that says nothing about the object is passed on as it is.
+fn part(sys: &dyn Host, id: &str, t: &str) -> Result<Value, String> {
     match sys.get(id) {
         Ok(o) if has_type(&o, t) => Ok(o),
         Err(e) if !not_there(&e) => Err(e),
@@ -513,13 +524,28 @@ fn rights_with(h: &dyn Host, profiles: &[&str]) -> Result<Vec<PaneRight>, String
             rooms: rooms_of(a),
             holder: Holder {
                 mode: mode.into(),
-                account: first_ref(a, "holder").unwrap_or_default(),
+                // beside a type of another module the end may be that type's: nobody known
+                account: first_ref(a, "holder")
+                    .filter(|_| has_only_its_type(a))
+                    .unwrap_or_default(),
                 assignment: id_of(a),
             },
             origin: of("origin"),
         }
     })
     .collect())
+}
+
+/// Whether an assignment carries no type but its own.
+fn has_only_its_type(a: &Value) -> bool {
+    a.get("types")
+        .and_then(Value::as_array)
+        .is_none_or(|t| t.len() <= 1)
+}
+
+/// Whether `account` holds the assignment, as far as that can be told ([`has_only_its_type`]).
+fn held_by(a: &Value, account: &str) -> bool {
+    has_only_its_type(a) && refs(a, "holder").iter().any(|h| h == account)
 }
 
 /// Of `rights`, those that act at the session but are not among its `holders`.
@@ -624,6 +650,7 @@ pub fn ctx_of_agent(sys: &dyn Host, agent_id: &str) -> Result<Ctx, String> {
     let session_id = first_ref(&agent, "session")
         .ok_or_else(|| inconsistent("agent without session", agent_id, &[]))?;
     let session = object(sys, &session_id, SESSION)?;
+    foreign::account_of(sys, &agent, &session)?;
     Ok(Ctx {
         fleet_room: only_room(&fleet)?,
         agent_room: only_room(&session)?,
@@ -842,7 +869,7 @@ fn stale_wakers(
     let mut out = Vec::new();
     let mut marks = Vec::new();
     for a in all_ends(sys, fleet_id, "agents")? {
-        let agent = object(sys, &a, AGENT)?;
+        let agent = part(sys, &a, AGENT)?;
         let waker = attr_str(&agent, AGENT, "wakerDrone");
         let stale = waker_stale(&waker, Some(drone));
         if attr_str(&agent, AGENT, "state") == "active" && stale {
@@ -972,12 +999,17 @@ pub fn register_drone(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Va
         f["droneSilentSince"] = Value::Null;
     }
     let mut ops = vec![update(fleet_id, FLEET, f)];
-    let mut sessions = Vec::new();
+    let (mut sessions, mut passed) = (Vec::new(), Vec::new());
     for agent_id in all_ends(sys, fleet_id, "agents")? {
         let ctx = match ctx_of_agent(sys, &agent_id) {
             Ok(c) => c,
             // an agent being removed that is not as the module built it does not keep the fleet
-            // from running
+            // from running, nor does one with a type of another module: until that is off, every
+            // operation at that agent refuses
+            Err(e) if error_id(&e) == "flotte.foreign_type" => {
+                passed.push(agent_id);
+                continue;
+            }
             Err(e) if not_there(&e) && is_removing(sys, &agent_id) => continue,
             Err(e) => return Err(e),
         };
@@ -1002,7 +1034,7 @@ pub fn register_drone(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Va
     }
     // in the version of the fleet read: it was not retired or given another drone in between
     order_at(sys, &fleet, &ops)?;
-    Ok(json!({ "fleet": fleet_id, "state": "running", "sessions": sessions }))
+    Ok(json!({ "fleet": fleet_id, "state": "running", "sessions": sessions, "passedOver": passed }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1159,7 +1191,7 @@ fn tell_kept(r: &mut Value, caller: &dyn Host, sys: &dyn Host, account: &str, ro
     let (mut named, mut more) = (Vec::new(), found.is_err());
     for a in found.unwrap_or_default() {
         match sys.get(&a) {
-            Ok(x) if !refs(&x, "holder").iter().any(|h| h == account) => continue,
+            Ok(x) if has_only_its_type(&x) && !held_by(&x, account) => continue,
             Ok(_) => {}
             Err(_) => {
                 more = true;
@@ -1261,6 +1293,8 @@ pub fn create_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Va
             json!({ "agent": agent_id, "account": account }),
         ));
     }
+    // never a second one beside one that is only hidden
+    foreign::sure_of(sys, None, &ctx.agent)?;
     let accounts = accounts_room(sys, &ctx)?;
     let name = format!(
         "{}/{}",
@@ -1344,6 +1378,8 @@ pub fn issue_code(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
             json!({ "agent": agent_id }),
         )
     })?;
+    // a code ends the account's tokens: never those of another agent's account
+    foreign::sure_of(sys, Some(&account), &ctx.agent)?;
     // the kernel answers `account-info` to the carrier only for an account the module made; one
     // a tenant administrator made and `linkAccount` bound gets its code elsewhere
     let info = match sys.account_info(&account) {
@@ -1495,7 +1531,7 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
             if other == agent_id {
                 continue;
             }
-            let o = object(sys, &other, AGENT)?;
+            let o = part(sys, &other, AGENT)?;
             if attr_str(&o, AGENT, "state") == "active" && attr_str(&o, AGENT, "a2aMember") == m {
                 return Err(bad_value(
                     "a2aMember",
@@ -1517,15 +1553,13 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     };
     let me = caller.me();
     let old = first_ref(&ctx.agent, "account");
+    foreign::sure_of(sys, old.as_deref(), &ctx.agent)?;
     let same = old.as_deref() == Some(account);
     // whether the assignment stands is the kernel's state, not the id kept on the agent
     let at_room = agent_assignments_at(sys, &ctx.agent_room)?;
     let held: Vec<String> = at_room
         .iter()
-        .filter(|asg| {
-            sys.get(asg)
-                .is_ok_and(|x| refs(&x, "holder").iter().any(|h| h == account))
-        })
+        .filter(|asg| sys.get(asg).is_ok_and(|x| held_by(&x, account)))
         .cloned()
         .collect();
     let ids = [
@@ -1821,6 +1855,12 @@ pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
             json!({ "agent": agent_id, "job": ctx.session_id, "seq": null, "state": state, "foreignAccount": null, "accountKept": null }),
         );
     }
+    // nothing is said to be gone that was not read for sure, and what could not be deleted later is
+    // refused now
+    foreign::sure_of(sys, first_ref(&ctx.agent, "account").as_deref(), &ctx.agent)?;
+    if let Some(screen) = &ctx.screen_id {
+        object(sys, screen, SCREEN)?;
+    }
     // refused before anything is written: a code being redeemed would leave a token in a home that
     // is about to go, and a start being carried out would make the home again after it went. Any
     // other job is ended
@@ -1921,6 +1961,9 @@ pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
 /// when somebody with the rights for it put one there.
 fn delete_agent(sys: &dyn Host, ctx: &Ctx) -> Result<Vec<Value>, String> {
     sys.order(&json!([{ "op": "hold", "id": ctx.agent_id }]))?;
+    if let Some(screen) = &ctx.screen_id {
+        object(sys, screen, SCREEN)?;
+    }
     let mut ops = Vec::new();
     for id in ctx
         .screen_id
@@ -2927,12 +2970,44 @@ fn find<'a>(caller: &dyn Host, list: &'a ById, id: &str) -> Option<std::borrow::
     }
 }
 
+/// The types of other modules at the module's objects, by the id of the object.
+type Marks = std::collections::BTreeMap<String, Vec<String>>;
+
+/// The marks at every fleet, agent and session, as the carrier sees them. What cannot be read leaves no
+/// mark: the page loads all the same, and the operations refuse without it.
+fn foreign_marks(sys: &dyn Host) -> Marks {
+    [FLEET, AGENT, SESSION]
+        .into_iter()
+        .flat_map(|t| query_all(sys, t, json!({ "limit": 500 })).unwrap_or_default())
+        .map(|o| (id_of(&o), foreign::types_at(&o)))
+        .filter(|(_, types)| !types.is_empty())
+        .collect()
+}
+
+/// The objects of a type that name `id` at `end`, from the list read before or, without one, from the
+/// kernel: for when `id` itself does not name them, because another module's type hides them.
+fn lost(caller: &dyn Host, list: &ById, t: &str, end: &str, id: &str) -> Vec<Value> {
+    let read;
+    let list = if list.is_empty() {
+        read = list_of(caller, t).unwrap_or_default();
+        &read
+    } else {
+        list
+    };
+    let names = |o: &&Value| first_ref(o, end).as_deref() == Some(id);
+    list.values().filter(names).cloned().collect()
+}
+
 /// Agents and sessions are read as one list each. For each agent there remain three questions about rights
 /// and at most two about its account: its state (administrators), and whether the caller reads it, unless a
 /// reference tells. With `fleet` the agents of that fleet are read one by one: the lists would be longer. A
 /// profile of the tenant's own that reads agents everywhere but few fleets gets a longer list than it needs;
 /// the module's profiles always give both together.
-pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
+///
+/// The types of other modules at a fleet, an agent or its session (`foreignTypes`, left out where there
+/// are none) come from the carrier (`sys`), which sees them; the caller mostly does not. Only that is
+/// taken from it, for what the caller reads anyway.
+pub fn overview(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
     let only = opt_str(p, "fleet")?;
     let t = now(caller)?;
     let module = caller
@@ -2961,6 +3036,15 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
         };
         (agents, list_of(caller, SESSION)?)
     };
+    let marks = if all_fleets.is_empty() && sessions.is_empty() {
+        Marks::new()
+    } else {
+        foreign_marks(sys)
+    };
+    let marked = |ids: &[&str]| {
+        let types = ids.iter().filter_map(|id| marks.get(*id)).flatten();
+        types.collect::<std::collections::BTreeSet<_>>()
+    };
     for f in all_fleets {
         let fid = id_of(&f);
         if only.is_some_and(|o| o != fid) {
@@ -2968,12 +3052,32 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
         }
         let mut agents = Vec::new();
         let mut overdue = false;
-        for aid in refs(&f, "agents") {
-            let Some(a) = find(caller, &listed_agents, &aid) else {
+        let fleet_marks = marked(&[&fid]);
+        let mut ids = refs(&f, "agents");
+        // a type of another module may hide them: each agent names its fleet too
+        if !fleet_marks.is_empty() {
+            let more = lost(caller, &listed_agents, AGENT, "fleet", &fid);
+            ids.extend(more.into_iter().map(|a| id_of(&a)));
+            ids.sort();
+            ids.dedup();
+        }
+        for aid in ids {
+            let Some(a) = find(caller, &listed_agents, &aid).filter(|a| has_type(a, AGENT)) else {
                 continue;
             };
             let session = first_ref(&a, "session")
-                .and_then(|sid| Some((find(caller, &sessions, &sid)?, sid)));
+                .and_then(|sid| Some((find(caller, &sessions, &sid)?, sid)))
+                .filter(|(s, _)| has_type(s, SESSION));
+            let session = match session {
+                None if marks.contains_key(&aid) => {
+                    let s = lost(caller, &sessions, SESSION, "agent", &aid).pop();
+                    s.map(|s| (id_of(&s), s))
+                        .map(|(sid, s)| (std::borrow::Cow::Owned(s), sid))
+                }
+                s => s,
+            };
+            let sid = session.as_ref().map_or("", |(_, sid)| sid.as_str());
+            let agent_marks = marked(&[&aid, sid]);
             let text = |k: &str| {
                 let v = attr_str(&a, AGENT, k);
                 if v.is_empty() { Value::Null } else { json!(v) }
@@ -2996,12 +3100,19 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
             // the state of an account the module made, for its sponsor (token expiry, use of
             // the code); never a code or a token. The sponsor does not read the account itself,
             // so the reference stays hidden from them: its id comes from the copy on the session.
-            let account = first_ref(&a, "account").or_else(|| {
+            let copy = || {
                 session
                     .as_ref()
                     .map(|(s, _)| attr_str(s, SESSION, "accountId"))
                     .filter(|x| !x.is_empty())
-            });
+            };
+            // the copy is the one of the two that no type of another module hides
+            let account = if agent_marks.is_empty() {
+                first_ref(&a, "account").or_else(copy)
+            } else {
+                entry["account"] = json!(copy());
+                copy()
+            };
             if can_admin
                 && let Some(acc) = account
                 && let Ok(info) = caller.account_info(&acc)
@@ -3026,10 +3137,20 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
             if entry["account"].is_null() {
                 entry["accountActive"] = Value::Null;
             }
+            // the operations refuse there, whatever the caller may do
+            if !(agent_marks.is_empty() && fleet_marks.is_empty()) {
+                for k in ["canStart", "canStop", "canShare", "canWrite"] {
+                    entry[k] = json!(false);
+                }
+            }
+            if !agent_marks.is_empty() {
+                entry["registered"] = Value::Null;
+                entry["foreignTypes"] = json!(agent_marks);
+            }
             agents.push(entry);
         }
         agents.sort_by_key(|a| a["slot"].as_i64().unwrap_or(0));
-        fleets.push(json!({
+        let mut fleet = json!({
             "id": fid, "name": attr_str(&f, FLEET, "name"), "state": attr_str(&f, FLEET, "state"),
             "maxAgents": attr_i64(&f, FLEET, "maxAgents"), "profiles": attr_list(&f, FLEET, "profiles"),
             "drone": first_ref(&f, "drone"), "sealKey": attr_str(&f, FLEET, "sealKey"),
@@ -3039,7 +3160,11 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
             "scheduleErrors": Some(units::stored(&f)).filter(|m| !m.is_empty()),
             "scheduleOverdue": overdue,
             "agents": agents,
-        }));
+        });
+        if !fleet_marks.is_empty() {
+            fleet["foreignTypes"] = json!(fleet_marks);
+        }
+        fleets.push(fleet);
     }
     fleets.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     // sessions shared with the caller (pane profiles only) whose fleet it cannot see
@@ -3147,8 +3272,8 @@ fn writes_only_the_failure(p: &Value) -> bool {
             .is_some_and(|t| t.len() == 1 && t.contains_key(WIPE_FAILURE))
 }
 
-/// Refuses every write to the module's objects that its carrier does not make, and every object
-/// of a marker type. Three exceptions: the agent registers its own pane (`registers_own_pane`), an
+/// Refuses every write to the module's objects that its carrier does not make, every object of a marker
+/// type, and every type of another module at the module's objects but a task ([`foreign::refused`]). Three exceptions: the agent registers its own pane (`registers_own_pane`), an
 /// update of the task an object carries is not the module's to refuse (`writes_only_the_task`), and
 /// neither is the kernel's note on a failed removal (`writes_only_the_failure`). Taking
 /// `flotte:WipeJob` off (which discarding the failure would do) gets an answer of its own: the
@@ -3158,8 +3283,25 @@ pub fn guard(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, Stri
     if writes_only_the_task(p) || writes_only_the_failure(p) {
         return Ok(json!({}));
     }
-    // the hooks of this type are create, update and delete
     let on = p.get("on").and_then(Value::as_str).unwrap_or_default();
+    // whoever attaches it, the carrier too; taking a type off is no matter of this module's
+    if on == "attach" {
+        let name = p.get("typeName").and_then(Value::as_str);
+        let refusal = foreign::refused(t, name.unwrap_or_default(), &p["id"]);
+        // from 0.8 on the tasks module lets another module take its own task off only while a type of
+        // that module hangs at the object
+        let its_task = || {
+            let o = p["id"].as_str().and_then(|id| sys.get(id).ok())?;
+            let role = attr_str(&o, TASK, "role");
+            let module = role.split_once(':')?.0.to_string();
+            Some(name?.split_once(':')?.0 == module)
+        };
+        return match refusal {
+            Err(e) if its_task() != Some(true) => Err(e),
+            _ => Ok(json!({})),
+        };
+    }
+    // the hooks of this type are create, update and delete
     if t == WIPE_JOB && !["create", "update"].contains(&on) && caller.me() != sys.me() {
         return Err(error(
             "flotte.wipe_required",
@@ -3201,6 +3343,7 @@ pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
     agents.sort_by_key(id_of);
     let mut sessions: std::collections::BTreeMap<String, Value> =
         sessions.into_iter().map(|s| (id_of(&s), s)).collect();
+    let unsure = foreign::unsure(&fleets, sessions.values(), &agents);
     let mut work = TickWork {
         silent: fleets
             .iter()
@@ -3236,10 +3379,20 @@ pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
                 .is_some_and(|a| attr_str(a, AGENT, "state") == "removing")
                 && s.as_ref().is_some_and(|s| job::wipe(s).is_some()),
         };
+        if [&u.session, &u.agent]
+            .into_iter()
+            .flatten()
+            .any(|id| unsure.contains(id))
+        {
+            run.pass_over(u.id());
+            continue;
+        }
         members.insert(u.id().to_string(), u.fleet.clone());
         // jobs age without a single read; only what changed at the account takes some
         let reads = a.as_ref().is_some_and(|a| {
-            (attr_str(a, AGENT, "state") == "active" && first_ref(a, "account").is_some())
+            let copy = |s: &Value| !attr_str(s, SESSION, "accountId").is_empty();
+            let account = first_ref(a, "account").is_some() || s.as_ref().is_some_and(copy);
+            (attr_str(a, AGENT, "state") == "active" && account)
                 || account_left(a, s.as_ref()).is_some()
         });
         let account = !reads || run.may_look();
@@ -3332,6 +3485,10 @@ impl Work for TickWork {
         u: &TickUnit,
         now: &Objects,
     ) -> Result<Option<Step<Self::Done>>, String> {
+        // it came along since the run read the lists: the next run passes the unit over
+        if now.values().any(foreign::at) {
+            return Ok(None);
+        }
         let t = h.now_ms()?;
         let get = |id: &Option<String>| id.as_ref().and_then(|id| now.get(id));
         let (s, a) = (get(&u.session), get(&u.agent));
@@ -3395,10 +3552,13 @@ pub fn end_rights(h: &dyn Host, p: &Value) -> Result<Value, String> {
         return Ok(json!({}));
     }
     let start = now(h)?;
+    let passed = std::cell::Cell::new(0);
     let answer = |ended: usize, left: usize, e: Option<String>| {
-        Ok(json!({ "rightsEnded": ended, "objectsLeft": left, "rightsError": e }))
+        Ok(
+            json!({ "rightsEnded": ended, "objectsLeft": left, "rightsError": e, "passedOver": passed.get() }),
+        )
     };
-    let (rights, found) = match left_behind(h) {
+    let (rights, found) = match left_behind(h, &passed) {
         Ok(x) => x,
         Err(e) => return answer(0, 0, Some(error_id(&e))),
     };
@@ -3416,6 +3576,9 @@ pub fn end_rights(h: &dyn Host, p: &Value) -> Result<Value, String> {
     let Some(o) = crate::units::look(h, id)? else {
         return answer(0, found.len() - 1, None);
     };
+    if foreign::at(&o) {
+        return answer(0, found.len() - 1, None);
+    }
     let ends = match *t {
         SESSION => session_strays(&rights, &o),
         AGENT => match first_ref(&o, "session") {
@@ -3453,7 +3616,9 @@ pub fn end_rights(h: &dyn Host, p: &Value) -> Result<Value, String> {
 /// with its type.
 type LeftBehind = (Vec<PaneRight>, Vec<(&'static str, String)>);
 
-fn left_behind(h: &dyn Host) -> Result<LeftBehind, String> {
+/// Objects with a type of another module ([`foreign::unsure`]) are left out and counted in `passed`:
+/// what such an object does not name may only be hidden.
+fn left_behind(h: &dyn Host, passed: &std::cell::Cell<usize>) -> Result<LeftBehind, String> {
     let [o, w, v] = PANE_PROFILES;
     // read before the objects: one given in between is not among them
     let rights = rights_with(h, &[o, w, v, AGENT_PROFILE, DRONE])?;
@@ -3464,20 +3629,24 @@ fn left_behind(h: &dyn Host) -> Result<LeftBehind, String> {
     let all = |t| query_all(h, t, json!({ "references": true, "limit": 500 }));
     let sessions: std::collections::BTreeMap<String, Value> =
         all(SESSION)?.into_iter().map(|s| (id_of(&s), s)).collect();
-    for (id, s) in &sessions {
+    let (agents, fleets) = (all(AGENT)?, all(FLEET)?);
+    let unsure = foreign::unsure(&fleets, sessions.values(), &agents);
+    passed.set(unsure.len());
+    let sure = |o: &&Value| !unsure.contains(&id_of(o));
+    for (id, s) in sessions.iter().filter(|(_, s)| sure(s)) {
         if !session_strays(&rights, s).is_empty() {
             found.push((SESSION, id.clone()));
         }
     }
-    for a in all(AGENT)? {
-        let s = first_ref(&a, "session").and_then(|s| sessions.get(&s));
-        if s.is_some_and(|s| !displaced_accounts(&rights, &a, s).is_empty()) {
-            found.push((AGENT, id_of(&a)));
+    for a in agents.iter().filter(sure) {
+        let s = first_ref(a, "session").and_then(|s| sessions.get(&s));
+        if s.is_some_and(|s| !displaced_accounts(&rights, a, s).is_empty()) {
+            found.push((AGENT, id_of(a)));
         }
     }
-    for f in all(FLEET)? {
-        if !displaced_drones(&rights, &f).is_empty() {
-            found.push((FLEET, id_of(&f)));
+    for f in fleets.iter().filter(sure) {
+        if !displaced_drones(&rights, f).is_empty() {
+            found.push((FLEET, id_of(f)));
         }
     }
     Ok((rights, found))
@@ -3681,7 +3850,11 @@ fn plan_agent(
     if attr_str(a, AGENT, "state") != "active" {
         return Ok(());
     }
-    let Some(account) = first_ref(a, "account") else {
+    let account = match s {
+        Some(s) => foreign::account_of(h, a, s)?,
+        None => first_ref(a, "account"),
+    };
+    let Some(account) = account else {
         // an agent whose account was deleted outside the module (the kernel ended the
         // references with it, without a hook): the copy of the account's id on the session
         // and the id of the assignment on the agent go too, so that no page shows the
@@ -3868,6 +4041,11 @@ pub fn migrate(h: &dyn Host, p: &Value) -> Result<Value, String> {
     }
     let (mut without_session, mut inconsistent) = (0, 0);
     for a in &agents {
+        // one with a type of another module may hide its session: `tick` sees to it once that is off
+        if foreign::at(a) {
+            inconsistent += usize::from(removing(a));
+            continue;
+        }
         let session = first_ref(a, "session");
         let read = session.as_ref().and_then(|s| sessions.get(s));
         if attr_str(a, AGENT, "enroll") == "delivered"

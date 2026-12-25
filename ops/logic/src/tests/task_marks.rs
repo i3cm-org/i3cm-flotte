@@ -241,12 +241,22 @@ fn ends_of_the_same_name_do_not_stop_the_task() {
         }
         t.set(&t.agent, json!({ "wakerStale": false }));
         t.set(&t.fleet, json!({ "droneSilentSince": null }));
+        // while they hang there the schedules pass both over
         let r = t.sync();
         assert_eq!(
-            (&r["detached"], &r["failed"]),
-            (&json!(2), &json!(0)),
+            (&r["detached"], &r["passedOver"], &r["failed"]),
+            (&json!(0), &json!(2), &json!(0)),
             "{r}"
         );
+        // the orders name the reference all the same
+        let ops = |id: &str| {
+            let o = t.k.w.borrow().view(&carrier, id).unwrap();
+            crate::tasks::plan(&o, None, None, &[]).ops
+        };
+        for id in [&t.agent, &t.fleet] {
+            let ops = json!(ops(id));
+            ok(t.k.w.borrow_mut().apply(&carrier, &ops));
+        }
         let left = |id: &str| {
             let w = t.k.w.borrow();
             let at = w.links.iter().filter(|l| l.from == id || l.to == id);
@@ -254,12 +264,7 @@ fn ends_of_the_same_name_do_not_stop_the_task() {
                 .count()
         };
         assert_eq!((left(&t.agent), left(&t.fleet)), (3, 3));
-        // the same in the order that deletes the agent
-        t.set(&t.agent, json!({ "wakerStale": true }));
-        t.sync();
-        t.remove();
-        ok(wiped(&t));
-        assert!(!t.k.w.borrow().objs.contains_key(&t.agent));
+        assert!(t.task(&t.agent).is_none() && t.task(&t.fleet).is_none());
     }
 }
 

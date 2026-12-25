@@ -160,6 +160,7 @@ pub fn profile_rights(name: &str) -> Vec<(&'static [&'static str], &'static [&'s
                     "base:Room",
                 ],
             ),
+            (R, &["*"]),
         ],
         // not of the module: what a tenant administrator may do with the module's objects
         "test:tenantAdmin" => vec![
@@ -175,6 +176,11 @@ pub fn profile_rights(name: &str) -> Vec<(&'static [&'static str], &'static [&'s
                     "flotte:WipeJob",
                     "flotte:WipeJobFailure",
                     "tasks:Task",
+                    DEADLINE,
+                    OPEN,
+                    ESCALATION,
+                    "aaa:Twin",
+                    "zzz:Twin",
                 ],
             ),
             (
@@ -265,6 +271,14 @@ pub const FILTERS: &[(&str, &str, &str)] = &[
 /// The module's processing types (`@retries`), with the attempts and the failure context. A test
 /// reads them from `i3cm/types/flotte.ts`.
 pub const RETRIES: &[(&str, u32, &str)] = &[("flotte:WipeJob", 5, "flotte:jobs")];
+
+/// The types with a hook on `attach`, as `i3cm/module.ts` declares them (a test compares them).
+pub const ATTACH_HOOKS: &[&str] = &[
+    "flotte:Fleet",
+    "flotte:Agent",
+    "flotte:Session",
+    "flotte:Screen",
+];
 
 /// The account the kernel's own orders run under, as `me()` of a hook shows it.
 pub const KERNEL: &str = "kernel";
@@ -623,6 +637,11 @@ pub struct World {
     dangling: Vec<Link>,
     /// what was deleted, as it last was: whether somebody could read it
     gone: BTreeMap<String, Obj>,
+    /// tests: an end is read of this module's types first ([`World::read_reference`]), as the kernels
+    /// after 0.13.0-alpha.4 are to do it for module code
+    pub own_first: bool,
+    /// tests: modules switched off in the tenant: their types show to nobody, but their ends count
+    pub inactive: BTreeSet<String>,
     /// tests: a kernel without the feature `pane-typed`: its input route asks `write` on every
     /// type the session carries
     pub untyped_panes: bool,
@@ -756,6 +775,9 @@ fn reverse(reference: &str) -> &'static str {
         "tasks:Task.escalateTo" => "tasksEscalated",
         "dms:Document.concerns" => "documents",
         "tpl:Template.current" => "currentOf",
+        r if r.starts_with("aaa:Twin.") => "aaaTwins",
+        r if r.starts_with("zzz:Twin.") => "zzzTwins",
+        "aaa:One.account" => "aaaOnes",
         other => panic!("unknown reference {other}"),
     }
 }
@@ -788,6 +810,19 @@ const REFERENCES: &[&str] = &[
     "tasks:Task.escalateTo",
     "dms:Document.concerns",
     "tpl:Template.current",
+    // a type of a module that sorts before this one, and one of a module behind it, whose ends have
+    // the names of this module's
+    "aaa:One.account",
+    "aaa:Twin.account",
+    "aaa:Twin.agent",
+    "aaa:Twin.drone",
+    "aaa:Twin.session",
+    "aaa:Twin.fleet",
+    "zzz:Twin.account",
+    "zzz:Twin.agent",
+    "zzz:Twin.drone",
+    "zzz:Twin.session",
+    "zzz:Twin.fleet",
 ];
 
 /// The type at the far end of a reference, where that end has a name more than one reference uses.
@@ -795,6 +830,9 @@ fn far_type(reference: &str) -> Option<&'static str> {
     match reference {
         "tasks:Task.parent" | "tasks:Task.series" | "tasks:Task.current" => Some("tasks:Task"),
         "tpl:Template.current" => Some("tpl:Edition"),
+        "flotte:Agent.fleet" => Some("flotte:Fleet"),
+        "flotte:Session.agent" => Some("flotte:Agent"),
+        "flotte:Screen.session" => Some("flotte:Session"),
         _ => None,
     }
 }
@@ -957,6 +995,32 @@ impl World {
             [] => Err(err("reference.unknown_end", 400)),
             _ => Err(err("path.ambiguous", 400)),
         }
+    }
+
+    /// The reference an end is read of. As kernel 0.13.0-alpha.4 does it: of all the object's types
+    /// give, also one of a module that is switched off, the first by name. With [`World::own_first`]
+    /// one of this module comes before any other.
+    fn read_reference(&self, id: &str, end: &str) -> Option<&'static str> {
+        let o = self.objs.get(id)?;
+        let given = REFERENCES.iter().copied().filter(|r| {
+            (forward(r) == end && o.carries(ref_type(r)))
+                || (reverse(r) == end && far_type(r).is_none_or(|t| o.carries(t)))
+        });
+        given.min_by_key(|r| (self.own_first && !r.starts_with("flotte:"), *r))
+    }
+
+    /// What module code and callers read at an end ([`World::read_reference`]).
+    fn read_targets(&self, id: &str, end: &str) -> Vec<String> {
+        let Some(reference) = self.read_reference(id, end) else {
+            return Vec::new();
+        };
+        let at = self.links.iter().filter(|l| l.reference == reference);
+        at.filter_map(|l| match (l.from == id, l.to == id) {
+            (true, _) if forward(reference) == end => Some(l.to.clone()),
+            (_, true) if reverse(reference) == end => Some(l.from.clone()),
+            _ => None,
+        })
+        .collect()
     }
 
     pub fn link(&mut self, reference: &str, from: &str, to: &str) {
@@ -1132,11 +1196,9 @@ impl World {
         let Some(o) = self.objs.get(id) else {
             return false;
         };
-        // the carrier reads the module's own parts by its profile, like anyone, and so the types at
-        // a task: the deadline, and none of those tasks 0.8 puts there
-        if account == self.carrier
-            && (t.starts_with("flotte:") || [OPEN, ESCALATION, DEADLINE].contains(&t))
-        {
+        // the carrier reads the module's own parts by its profile, like anyone, and in the module's
+        // rooms every other type
+        if account == self.carrier && !t.starts_with("base:") && t != o.types[0] {
             return self.carrier_may("read", t, o.rooms.first().map_or("", String::as_str));
         }
         account == self.carrier
@@ -1162,6 +1224,9 @@ impl World {
             } else {
                 continue;
             };
+            if self.read_reference(id, &end) != Some(l.reference.as_str()) {
+                continue;
+            }
             if self.reads(account, other) || other == account {
                 references
                     .entry(end)
@@ -1183,6 +1248,12 @@ impl World {
             .types
             .iter()
             .filter(|t| self.reads_part(account, id, t))
+            // the types of a module that is switched off show to nobody
+            .filter(|t| {
+                !t.split(':')
+                    .next()
+                    .is_some_and(|m| self.inactive.contains(m))
+            })
             .collect();
         Some(json!({
             "id": id,
@@ -1306,6 +1377,19 @@ impl World {
                     .unwrap_or_default(),
                 _ => written.clone(),
             };
+            // whoever attaches a type: the hooks on `attach` of every type the object carries
+            if kind == "attach" {
+                let types = self.objs.get(&id).map(|o| o.types.clone());
+                for t in types
+                    .iter()
+                    .flatten()
+                    .filter(|t| ATTACH_HOOKS.contains(&t.as_str()))
+                {
+                    self.run_hook(account, &json!({
+                        "phase": "before", "on": "attach", "type": t, "id": id, "typeName": s("type"), "op": op,
+                    }))?;
+                }
+            }
             // the module's `before` hook runs for every write of its types by another account
             if account != self.carrier {
                 // a generated failure type has no hooks of its own
@@ -1779,7 +1863,7 @@ impl World {
         self.in_module_tree(room)
             && profile_rights("flotte:system").iter().any(|(arts, types)| {
                 (arts.contains(&art) || (art == "read" && arts.contains(&"write")))
-                    && types.contains(&t)
+                    && (types.contains(&t) || types.contains(&"*"))
             })
     }
 
@@ -1798,10 +1882,7 @@ impl World {
             _ => return Ok(()),
         };
         let room = o.rooms.first().map_or("", String::as_str);
-        for t in types
-            .iter()
-            .filter(|t| t.starts_with("flotte:") || t.starts_with("tasks:"))
-        {
+        for t in types.iter().filter(|t| !t.starts_with("base:")) {
             if !self.carrier_may(art, t, room) {
                 return Err(error(
                     "rights.denied",
@@ -2045,6 +2126,10 @@ impl World {
                 json!({ "phase": "before", "on": kind, "type": t, "id": id, "op": op })
             }
         };
+        self.run_hook(account, &params)
+    }
+
+    fn run_hook(&self, account: &str, params: &Value) -> Result<(), String> {
         let caller = View {
             w: self,
             me: account.to_string(),
@@ -2053,7 +2138,7 @@ impl World {
             w: self,
             me: self.carrier.clone(),
         };
-        crate::ops::guard(&caller, &sys, &params).map(|_| ())
+        crate::ops::guard(&caller, &sys, params).map(|_| ())
     }
 
     /// An assignment (`from`) of the module's profile to `target`, an agent account another module
@@ -2567,7 +2652,7 @@ impl Host for View<'_> {
         if !w.reads(&self.me, id) {
             return Err(err("object.not_found", 404));
         }
-        Ok(w.targets(id, end)
+        Ok(w.read_targets(id, end)
             .into_iter()
             .skip(offset as usize)
             .take(limit as usize)
@@ -3194,7 +3279,11 @@ impl Kernel {
             let before = self.overview_before(caller, &params);
             let now = self.run_as(caller, def, &params, request);
             // a run past the time limit is lost, whatever it read
-            if !matches!(&now, Err(e) if e.contains("module.timeout")) {
+            let marked = self.w.borrow().objs.keys().any(|id| {
+                let o = self.w.borrow().view(&self.w.borrow().carrier, id);
+                o.is_some_and(|o| crate::foreign::at(&o))
+            });
+            if !marked && !matches!(&now, Err(e) if e.contains("module.timeout")) {
                 assert_eq!(now, before, "overview answers {caller} as before");
             }
             return now;
