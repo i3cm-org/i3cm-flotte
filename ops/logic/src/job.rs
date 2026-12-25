@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use crate::rules::{self, JobState, JobTimes, Standing};
 use crate::{
     JOB, SCREEN_JOB, SESSION, WIPE_FAILURE, WIPE_JOB, attr, attr_i64, attr_str, attr_time,
-    first_ref, has_type, time,
+    first_ref, has_type, time, unlink,
 };
 
 /// Which part of a session a job lives in.
@@ -210,7 +210,10 @@ pub fn update(session_id: &str, part: Part, attrs: Value) -> Value {
 /// After a finished upgrade the end is always empty.
 pub fn detach(session_id: &str, part: Part) -> Vec<Value> {
     vec![
-        json!({ "op": "unlink", "id": session_id, "end": part.requested_by() }),
+        unlink(
+            session_id,
+            &format!("{}.{}", part.ty(), part.requested_by()),
+        ),
         json!({ "op": "detach", "id": session_id, "type": part.ty() }),
     ]
 }
@@ -252,7 +255,7 @@ pub fn references_to_text(session_id: &str, session: &Value, unseen: bool) -> (V
         if let Some(account) = shown.or_else(owner) {
             types.insert(t.into(), json!({ attribute: account }));
         }
-        unlinks.push(json!({ "op": "unlink", "id": session_id, "end": end }));
+        unlinks.push(unlink(session_id, &format!("{t}.{end}")));
     }
     let moved = types.len() as i64;
     let mut ops = Vec::new();

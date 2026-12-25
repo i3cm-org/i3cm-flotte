@@ -206,6 +206,63 @@ fn a_deadline_goes_with_the_modules_task() {
     }
 }
 
+/// Somebody attached types of other modules with ends of the same names: the bare name of an end is
+/// ambiguous then. The task still comes and goes, and the other types keep their links.
+#[test]
+fn ends_of_the_same_name_do_not_stop_the_task() {
+    for marks in VERSIONS {
+        let t = tenant(marks);
+        let person = t.k.person("somebody");
+        let theirs = [
+            ("dms:Document", "dms:Document.concerns", true),
+            ("tpl:Template", "tpl:Template.current", true),
+            ("tpl:Edition", "tpl:Template.current", false),
+        ];
+        let since = crate::time::iso(t.k.now());
+        t.set(&t.agent, json!({ "wakerStale": true }));
+        t.set(&t.fleet, json!({ "droneSilentSince": since }));
+        assert_eq!(t.sync()["attached"], json!(2));
+        for id in [&t.agent, &t.fleet] {
+            let mut w = t.k.w.borrow_mut();
+            for (ty, reference, from) in theirs {
+                w.objs.get_mut(id).unwrap().types.push(ty.into());
+                let (a, b) = if from { (id, &person) } else { (&person, id) };
+                w.link(reference, a, b);
+            }
+            w.link("tasks:Task.concerns", id, &person);
+        }
+        let carrier = t.k.w.borrow().carrier.clone();
+        let bare = |id: &str, end: &str| {
+            let ops = json!([{ "op": "unlink", "id": id, "end": end }]);
+            eid(t.k.w.borrow().clone().apply(&carrier, &ops))
+        };
+        for end in ["concerns", "current", "currentOf"] {
+            assert_eq!(bare(&t.agent, end), "path.ambiguous");
+        }
+        t.set(&t.agent, json!({ "wakerStale": false }));
+        t.set(&t.fleet, json!({ "droneSilentSince": null }));
+        let r = t.sync();
+        assert_eq!(
+            (&r["detached"], &r["failed"]),
+            (&json!(2), &json!(0)),
+            "{r}"
+        );
+        let left = |id: &str| {
+            let w = t.k.w.borrow();
+            let at = w.links.iter().filter(|l| l.from == id || l.to == id);
+            at.filter(|l| theirs.iter().any(|x| x.1 == l.reference))
+                .count()
+        };
+        assert_eq!((left(&t.agent), left(&t.fleet)), (3, 3));
+        // the same in the order that deletes the agent
+        t.set(&t.agent, json!({ "wakerStale": true }));
+        t.sync();
+        t.remove();
+        ok(wiped(&t));
+        assert!(!t.k.w.borrow().objs.contains_key(&t.agent));
+    }
+}
+
 /// `reportWipe` deletes an agent with a deadline at its task, also after an upgrade.
 #[test]
 fn an_agent_goes_with_a_deadline() {

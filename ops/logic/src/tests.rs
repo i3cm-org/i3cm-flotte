@@ -6628,7 +6628,8 @@ fn the_requester_of_a_job_is_a_text() {
         assert_eq!(
             job::detach("s", part),
             [
-                json!({ "op": "unlink", "id": "s", "end": part.requested_by() }),
+                json!({ "op": "unlink", "id": "s", "end": part.requested_by(),
+                    "reference": format!("{}.{}", part.ty(), part.requested_by()) }),
                 json!({ "op": "detach", "id": "s", "type": part.ty() })
             ]
         );

@@ -25,7 +25,7 @@ use crate::rules::JobState;
 use crate::units::{Notes, Objects, Run, Step, Unit, Work, first_look, look};
 use crate::{
     AGENT, FLEET, Host, ORIGIN, SESSION, TASK, TASK_ROLE, attr, attr_str, attr_time, first_ref,
-    has_type, id_of, query_all, refs, time,
+    has_type, id_of, query_all, refs, time, unlink_end,
 };
 
 /// The attributes of `tasks:Task` the module names empty when it attaches a task (all but
@@ -312,11 +312,22 @@ fn own_task(obj: &Value) -> Option<(bool, bool)> {
     Some((own, blocked))
 }
 
+/// The reference one of the [`ENDS`] belongs to: three of them are the far ends of others.
+fn reference_of(end: &str) -> String {
+    let declared = match end {
+        "subtasks" => "parent",
+        "occurrences" => "series",
+        "currentOf" => "current",
+        own => own,
+    };
+    format!("{TASK}.{declared}")
+}
+
 /// The order operations that take the task off `obj`: the ends named are unlinked, then what hangs at
 /// the task goes ([`FACETS`]), then the task.
 fn take_off(obj: &Value, ends: &[&str]) -> Vec<Value> {
     let id = id_of(obj);
-    let unlink = |e: &&str| json!({ "op": "unlink", "id": id, "end": e });
+    let unlink = |e: &&str| unlink_end(&id, &reference_of(e), e);
     let detach = |t: &str| json!({ "op": "detach", "id": id, "type": t });
     let mut ops: Vec<Value> = ends.iter().map(unlink).collect();
     ops.extend(
@@ -401,8 +412,9 @@ pub fn plan(obj: &Value, wish: Option<&str>, assignee: Option<&str>, ours: &[Str
                 && one != want
                 && ours.contains(one)
             {
-                p.ops
-                    .push(json!({ "op": "unlink", "id": id, "end": "assignees", "target": one }));
+                let mut off = unlink_end(&id, &reference_of("assignees"), "assignees");
+                off["target"] = json!(one);
+                p.ops.push(off);
                 p.ops.push(json!({ "op": "link", "reference": format!("{TASK}.assignees"), "from": id, "to": want }));
             }
             if !p.ops.is_empty() {

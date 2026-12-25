@@ -36,6 +36,11 @@ for (const r of catalog.references ?? []) {
   if (r.holder?.type === "tasks:Task" && r.holder.end) ends.add(r.holder.end);
   if (r.target?.type === "tasks:Task" && r.target.end) ends.add(r.target.end);
 }
+// the module names the reference of each end it unlinks; a far end belongs to one of another name
+for (const r of catalog.references ?? []) {
+  if (r.holder?.type === "tasks:Task" && r.name !== `tasks:Task.${r.holder.end}`) fail(`${r.name}: not named after its end`);
+  if (r.target?.type === "tasks:Task" && r.target.end && !source.includes(`"${r.target.end}" => "${r.holder.end}",`)) fail(`${r.target.end}: not the far end of ${r.name} in tasks.rs`);
+}
 const own = ["tasks:Open", "tasks:Escalation"];
 const facets = new Set((catalog.types ?? [])
   .filter((t) => (t.requires?.types ?? []).includes("tasks:Task") && !own.includes(t.name)).map((t) => t.name));

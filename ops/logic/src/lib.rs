@@ -401,6 +401,21 @@ pub fn refs(obj: &Value, end: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The order operation that ends every link at one end of an object, seen or not: `end` of
+/// `reference`. The reference is always named. The bare name of an end is ambiguous for the kernel
+/// (`path.ambiguous`) as soon as the object carries two types with an end of that name, and anyone who
+/// may create a type at one of the module's objects can attach it there, such as `dms:Document` with
+/// its `concerns` beside `tasks:Task`.
+pub fn unlink_end(id: &str, reference: &str, end: &str) -> Value {
+    json!({ "op": "unlink", "reference": reference, "id": id, "end": end })
+}
+
+/// [`unlink_end`] where `reference` is declared: its last name is the end.
+pub fn unlink(id: &str, reference: &str) -> Value {
+    let end = reference.rsplit('.').next().unwrap_or_default();
+    unlink_end(id, reference, end)
+}
+
 pub fn first_ref(obj: &Value, end: &str) -> Option<String> {
     refs(obj, end).into_iter().next()
 }

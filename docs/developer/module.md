@@ -646,6 +646,11 @@ own `parent` stops nothing. An occurrence (`series`) or a series (`current`) els
 stops the deletion from kernel 0.13.0-beta.1 on ([References from outside](#references-from-outside)): that
 link is data of the other task, which may lie where the module has no right.
 
+**The module names the reference of every end it unlinks** (`"reference": "tasks:Task.concerns", "end": "concerns"`).
+Somebody may attach a type of another module to an agent or a fleet, and an end of that type may have the same name, such as
+`concerns` of `dms:Document` or `current` of `tpl:Template`. With the name of the end alone the kernel then refuses the
+order (`path.ambiguous`).
+
 **A deadline at the task.** A person may attach `tasks:Deadline` to any task, the module's too. The type
 requires `tasks:Task`: it does not go with the task by itself, and the kernel refuses an order that
 leaves it behind (`409 integrity.violated` with `type.precondition`). So the module takes it off in

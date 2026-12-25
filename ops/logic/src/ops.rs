@@ -15,7 +15,7 @@ use crate::{
     Host, JOB, MARKERS, MODULE_ORIGIN_PREFIX, MODULE_ROOM, OPERATOR, ORIGIN, PANE_OWNER,
     PANE_VIEWER, PANE_WRITER, SCREEN, SCREEN_JOB, SCREEN_TEXT, SESSION, SHARE_RIGHT, START_RIGHT,
     TASK, WIPE_FAILURE, WIPE_JOB, all_ends, attr, attr_i64, attr_list, attr_str, attr_time, denied,
-    error, error_id, first_ref, has_type, id_of, query_all, refs, rooms_of, screen, time,
+    error, error_id, first_ref, has_type, id_of, query_all, refs, rooms_of, screen, time, unlink,
     version_of,
 };
 
@@ -817,7 +817,7 @@ pub fn bind_drone(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
     if !old.is_empty() && sys.get(&old).is_ok() {
         ops.push(json!({ "op": "delete", "id": old }));
     }
-    ops.push(json!({ "op": "unlink", "id": fleet_id, "end": "drone" }));
+    ops.push(unlink(fleet_id, "flotte:Fleet.drone"));
     ops.push(
         json!({ "op": "link", "reference": "flotte:Fleet.drone", "from": fleet_id, "to": drone }),
     );
@@ -890,7 +890,7 @@ pub fn retire_fleet(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     if !asg.is_empty() && sys.get(&asg).is_ok() {
         ops.push(json!({ "op": "delete", "id": asg }));
     }
-    ops.push(json!({ "op": "unlink", "id": fleet_id, "end": "drone" }));
+    ops.push(unlink(fleet_id, "flotte:Fleet.drone"));
     order_at(sys, &fleet, &ops)?;
     Ok(json!({ "fleet": fleet_id, "state": "retired" }))
 }
@@ -1204,11 +1204,11 @@ fn bind_account_ops(ctx: &Ctx, account: &str) -> Vec<Value> {
     // not read, and unlinking an empty end does nothing
     let old = first_ref(&ctx.agent, "account");
     if old.as_deref() != Some(account) {
-        ops.push(json!({ "op": "unlink", "id": ctx.agent_id, "end": "account" }));
+        ops.push(unlink(&ctx.agent_id, "flotte:Agent.account"));
     }
     // only the carrier ends a registration; the agent registers anew with its own token
     if first_ref(&ctx.session, "account").as_deref() != Some(account) {
-        ops.push(json!({ "op": "unlink", "id": ctx.session_id, "end": "account" }));
+        ops.push(unlink(&ctx.session_id, "flotte:Session.account"));
     }
     if old.as_deref() != Some(account) {
         ops.push(json!({ "op": "link", "reference": "flotte:Agent.account", "from": ctx.agent_id, "to": account }));
@@ -1863,8 +1863,8 @@ pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
         }
         None => None,
     };
-    ops.push(json!({ "op": "unlink", "id": agent_id, "end": "account" }));
-    ops.push(json!({ "op": "unlink", "id": ctx.session_id, "end": "account" }));
+    ops.push(unlink(agent_id, "flotte:Agent.account"));
+    ops.push(unlink(&ctx.session_id, "flotte:Session.account"));
     // what the agent and the session say of the account from now on: nothing of one that goes with
     // this operation or is gone already, and that one the module keeps is switched off. Any other
     // stays as it is
@@ -3440,7 +3440,7 @@ pub fn end_rights(h: &dyn Host, p: &Value) -> Result<Value, String> {
     if *t == FLEET && attr_str(&o, FLEET, "state") == "retired" {
         ops = vec![
             update(id, FLEET, json!({ "droneAssignment": null })),
-            json!({ "op": "unlink", "id": id, "end": "drone" }),
+            unlink(id, "flotte:Fleet.drone"),
         ];
     }
     let n = ends.len();

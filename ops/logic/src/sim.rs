@@ -752,6 +752,8 @@ fn reverse(reference: &str) -> &'static str {
         "tasks:Task.current" => "currentOf",
         "tasks:Task.concerns" => "tasksConcerning",
         "tasks:Task.escalateTo" => "tasksEscalated",
+        "dms:Document.concerns" => "documents",
+        "tpl:Template.current" => "currentOf",
         other => panic!("unknown reference {other}"),
     }
 }
@@ -782,7 +784,18 @@ const REFERENCES: &[&str] = &[
     "tasks:Task.current",
     "tasks:Task.concerns",
     "tasks:Task.escalateTo",
+    "dms:Document.concerns",
+    "tpl:Template.current",
 ];
+
+/// The type at the far end of a reference, where that end has a name more than one reference uses.
+fn far_type(reference: &str) -> Option<&'static str> {
+    match reference {
+        "tasks:Task.parent" | "tasks:Task.series" | "tasks:Task.current" => Some("tasks:Task"),
+        "tpl:Template.current" => Some("tpl:Edition"),
+        _ => None,
+    }
+}
 
 /// Whether the catalog defines a reference (an assignment has none to a profile).
 fn known(reference: &str) -> bool {
@@ -916,19 +929,32 @@ impl World {
         self.lag.set(self.lag.get() + ms);
     }
 
-    /// The reference an end of an object belongs to (from it, or to it from another object).
-    fn end_reference(&self, id: &str, end: &str) -> Option<&'static str> {
-        let o = self.objs.get(id)?;
-        REFERENCES
+    /// The reference an end of an object belongs to (from it, or to it from another object), as the
+    /// kernel finds it: by the types the object carries, narrowed by `named`. Exactly one may be left.
+    fn end_reference(
+        &self,
+        id: &str,
+        end: &str,
+        named: Option<&str>,
+    ) -> Result<&'static str, String> {
+        let Some(o) = self.objs.get(id) else {
+            return Err(err("object.not_found", 404));
+        };
+        let found: Vec<&'static str> = REFERENCES
             .iter()
-            .find(|r| forward(r) == end && o.carries(ref_type(r)))
-            .copied()
-            .or_else(|| {
-                REFERENCES
-                    .iter()
-                    .find(|r| reverse(r) == end && !end.is_empty())
-                    .copied()
+            .filter(|r| {
+                (forward(r) == end && o.carries(ref_type(r)))
+                    || (reverse(r) == end && far_type(r).is_none_or(|t| o.carries(t)))
             })
+            .filter(|r| named.is_none_or(|n| n == **r))
+            .copied()
+            .collect();
+        match found[..] {
+            [one] => Ok(one),
+            [] if named.is_some() => Err(err("reference.wrong_end", 400)),
+            [] => Err(err("reference.unknown_end", 400)),
+            _ => Err(err("path.ambiguous", 400)),
+        }
     }
 
     pub fn link(&mut self, reference: &str, from: &str, to: &str) {
@@ -1259,7 +1285,7 @@ impl World {
                     .map(|t| t.keys().cloned().collect())
                     .unwrap_or_default(),
                 "unlink" => self
-                    .end_reference(&id, &s("end"))
+                    .end_reference(&id, &s("end"), op["reference"].as_str())
                     .map(|r| vec![ref_type(r).to_string()])
                     .unwrap_or_default(),
                 _ => self
@@ -1503,10 +1529,12 @@ impl World {
                 }
                 "unlink" => {
                     let end = s("end");
+                    let reference = self.end_reference(&id, &end, op["reference"].as_str())?;
                     let target = op.get("target").and_then(Value::as_str).map(String::from);
                     let ended = |l: &Link| {
-                        let mine = (l.from == id && forward(&l.reference) == end)
-                            || (l.to == id && reverse(&l.reference) == end);
+                        let mine = l.reference == reference
+                            && ((l.from == id && forward(reference) == end)
+                                || (l.to == id && reverse(reference) == end));
                         let other = if l.from == id { &l.to } else { &l.from };
                         mine && target.as_ref().is_none_or(|t| t == other)
                     };
@@ -2871,8 +2899,8 @@ fn allowed(w: &World, caller: &str, list: &[Value]) -> Result<(), String> {
                     .all(|t| w.may(caller, s("id"), &format!("write@{t}")))
             }),
             "unlink" => w
-                .end_reference(s("id"), s("end"))
-                .is_some_and(|r| w.may(caller, s("id"), &format!("write@{}", ref_type(r)))),
+                .end_reference(s("id"), s("end"), op["reference"].as_str())
+                .is_ok_and(|r| w.may(caller, s("id"), &format!("write@{}", ref_type(r)))),
             "delete" if w.one_type_deletes => w.objs.get(s("id")).is_some_and(|o| {
                 o.types
                     .iter()
