@@ -76,6 +76,8 @@ def main(argv: list[str] | None = None) -> int:
         p.error(f"profiles: {exc}")
     stop = Stop()
     signal.signal(signal.SIGTERM, stop)
+    if signal.getsignal(signal.SIGINT) is not signal.SIG_IGN:  # a shell ignores it for a program in the background
+        signal.signal(signal.SIGINT, stop)
     try:
         host = PaneHost(args.homes.rstrip("/") or "/", profiles, tmux, max_agents=args.max_agents,
                         kernel=args.kernel, tenant=args.tenant)

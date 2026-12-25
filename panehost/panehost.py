@@ -748,7 +748,8 @@ POLL = 0.1  # seconds until an idle server sees that a stop was asked for
 
 
 class Stop:
-    """The handler of SIGTERM. It only takes a note, and the server ends between two requests.
+    """The handler of SIGTERM and SIGINT. It only takes a note, and the server ends after the
+    connection it is just accepting. Requests still being carried out are cut off then.
 
     An exception from a signal handler comes up wherever the main thread happens to be, also in
     code that swallows it: the signal would be lost and the pane host would run on. The note is a

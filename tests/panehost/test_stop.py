@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""What the black-box tests of the protocol meet only by chance: SIGTERM at a moment at which an
+"""What the black-box tests of the protocol meet only by chance: SIGTERM or SIGINT at a moment at which an
 exception from its handler would be swallowed. The tests run the pane host's own command line in a
 program that sends itself the signal at that moment. The package is taken from the directory in the
 environment variable PANEHOST_DIR."""
@@ -26,7 +26,7 @@ from panehost import panehost
 from panehost.__main__ import main
 
 def end():
-    os.kill(os.getpid(), signal.SIGTERM)
+    os.kill(os.getpid(), signal.Signals[os.environ["END_WITH"]])
     time.sleep(0.05)
 """
 
@@ -66,11 +66,17 @@ class Ending(unittest.TestCase):
         self.path = os.path.join(self.tmp, "ph.sock")
 
     def ends(self, program):
+        for name in ("SIGTERM", "SIGINT"):
+            with self.subTest(signal=name):
+                self.ends_with(name, program)
+
+    def ends_with(self, name, program):
         homes = os.path.join(self.tmp, "homes")
-        os.mkdir(homes, 0o700)
+        os.makedirs(homes, 0o700, exist_ok=True)
         with open(os.path.join(self.tmp, "log"), "w+", encoding="utf-8") as log:
             p = subprocess.Popen([sys.executable, "-I", "-B", "-c", program, "--socket", self.path,
-                                  "--homes", homes], stdout=log, stderr=subprocess.STDOUT)
+                                  "--homes", homes], stdout=log, stderr=subprocess.STDOUT,
+                                 env={**os.environ, "END_WITH": name})
             self.addCleanup(p.wait)
             self.addCleanup(p.kill)
             until = time.monotonic() + 8

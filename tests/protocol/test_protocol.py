@@ -380,22 +380,23 @@ class SlotRegistry(Base):
 
 
 class Ending(Base):
-    """SIGTERM ends the pane host, whatever it is doing."""
+    """SIGTERM and SIGINT end the pane host right after an answer and when they come again, SIGTERM
+    also while it starts."""
 
     def test_right_after_an_answer(self):
         for n in range(20):
             with self.subTest(n=n):
                 self.assertEqual(self.ph.call("GET", "/v1/health")[0], 200)
-                self.ph.proc.terminate()
+                self.ph.proc.send_signal(signal.SIGINT if n % 2 else signal.SIGTERM)
                 self.assertEqual(self.ph.proc.wait(5), 0)
                 self.assertFalse(os.path.exists(self.ph.socket))
                 self.ph._spawn()
         self.assertNotIn("Traceback", self.ph.output())
 
     def test_a_second_signal(self):
-        for _ in range(50):
+        for n in range(50):
             if self.ph.proc.poll() is None:
-                self.ph.proc.terminate()
+                self.ph.proc.send_signal(signal.SIGINT if n % 2 else signal.SIGTERM)
         self.assertEqual(self.ph.proc.wait(5), 0)
 
     def test_while_it_starts(self):
