@@ -339,8 +339,10 @@ own rights.
 - **Agents a person invited** (delegated accounts) never type into a pane: the kernel's input
   route refuses them with `rights.denied` (`reason: delegated`), whatever rights they hold. They
   never start a session and cannot be the agent of a fleet: the module cannot assign them its
-  profiles. Nor do they stop one that somebody started: a stop ends the pane rights of the run, and
-  the kernel lets no order of such an agent end rights (`grant.reserved`). The module cannot tell
+  profiles. Nor do they stop one that somebody holds pane rights at, which is every run whose
+  starter still has the right the start gave: a stop ends the pane rights of the run, and the
+  kernel lets no order of such an agent end rights. `stopSession` answers `flotte.invited_agent`; a
+  person, or an agent account that was not invited, stops the session. The module cannot tell
   such an account from another, so the page may still offer it the command lines to type
   (`canWrite: true`) when it holds `write` on the session through rights from outside the module.
   Only the display is wrong; the input is refused.

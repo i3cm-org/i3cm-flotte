@@ -605,6 +605,9 @@ pub struct World {
     /// tests: `transaction-lock` too answers `object.not_found` for what the caller cannot read, as
     /// orders do
     pub lock_not_found: bool,
+    /// tests: orders answer `rights.denied` for what the caller cannot read, as kernel 0.13 did
+    /// before it answered `object.not_found`; only the id differs, not when it is asked
+    pub unread_denied: bool,
     /// tests: no slot for side requests of module code comes free
     pub no_slot: bool,
     /// tests: milliseconds each side request of module code takes
@@ -1918,6 +1921,7 @@ impl World {
         };
         let sees = |x: &str| self.reads(account, x) || self.local.values().any(|l| l == x);
         match named.into_iter().find(|x| !sees(x)) {
+            Some(_) if self.unread_denied => Err(err("rights.denied", 404)),
             Some(x) => Err(error(
                 "object.not_found",
                 404,

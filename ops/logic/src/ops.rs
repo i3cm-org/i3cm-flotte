@@ -1712,8 +1712,24 @@ pub fn stop_session(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     ops.push(update(&ctx.session_id, SESSION, json!({ "holders": [] })));
     let (w, seq) = write_job(&ctx, Part::Run, "stop", &caller.me(), t, Map::new());
     ops.extend(w);
-    order_at_session(sys, &ctx, &ops)?;
+    order_at_session(sys, &ctx, &ops).map_err(|e| invited_stops_nothing(agent_id, e))?;
     Ok(json!({ "session": ctx.session_id, "job": ctx.session_id, "seq": seq }))
+}
+
+/// The kernel's refusal of a stop that would end pane rights in an order of an agent a person
+/// invited, in the module's own words. The module cannot ask beforehand who is such an agent. Any
+/// other error is passed on as it is.
+fn invited_stops_nothing(agent: &str, e: String) -> String {
+    match kernel_refusal(&e) {
+        Some((id, reason)) if id == "grant.reserved" && reason == "delegated" => error(
+            "flotte.invited_agent",
+            422,
+            "an agent a person invited cannot stop this session: a stop ends the pane rights of the run",
+            "A person, or an agent account that was not invited, stops the session.",
+            json!({ "reason": reason, "agent": agent, "kernelError": id }),
+        ),
+        _ => e,
+    }
 }
 
 fn share_check(caller: &dyn Host, sys: &dyn Host, agent_id: &str) -> Result<Ctx, String> {

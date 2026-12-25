@@ -195,6 +195,7 @@ flotte-ui-error-flotte-fleet_not_running = Die Flotte läuft nicht: Ohne laufend
 flotte-ui-error-flotte-enroll_pending = Ein zugestellter Code ist noch unterwegs; warten, bis die Drohne ihn meldet (spätestens nach Ablauf der Frist).
 flotte-ui-error-flotte-no_code = Es liegt kein versiegelter Code: den Code einfügen und zustellen.
 flotte-ui-error-flotte-bad_starter = Ein Agentenkonto, das ein anderes Modul angelegt hat, startet keine Sitzungen.
+flotte-ui-error-flotte-invited_agent = Ein Agent, den eine Person eingeladen hat, kann diese Sitzung nicht stoppen. Das tut eine Person oder ein nicht eingeladenes Agentenkonto.
 flotte-ui-error-flotte-foreign_account = Das Konto hat ein anderes Modul angelegt; sein Code kommt von dort.
 flotte-ui-error-flotte-bad_parameters = Ein Parameter hat eine unerwartete Form.
 flotte-ui-error-flotte-bad_parameters-memberTaken = Die Member-Kennung nutzt schon ein anderer Agent dieser Flotte.

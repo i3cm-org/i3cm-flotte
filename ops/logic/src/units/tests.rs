@@ -286,6 +286,7 @@ fn a_deleted_object_is_no_failure_whatever_the_kernel_calls_it() {
 fn deleted_or_denied(unreadable: &str) {
     let f = f(3);
     f.k.w.borrow_mut().lock_not_found = unreadable == "object.not_found";
+    f.k.w.borrow_mut().unread_denied = unreadable != "object.not_found";
     let r = f.k.module_code(&f.me, |_, h| {
         let tx = id_of(&h.begin_transaction(&json!({}))?);
         let lock = |id: &str| h.transaction_lock(&tx, &json!({ "objects": [id] }));

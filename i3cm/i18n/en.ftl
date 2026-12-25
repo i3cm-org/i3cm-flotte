@@ -195,6 +195,7 @@ flotte-ui-error-flotte-fleet_not_running = The fleet is not running: without a r
 flotte-ui-error-flotte-enroll_pending = A delivered code is still on its way; wait until the drone reports it (at the latest when it times out).
 flotte-ui-error-flotte-no_code = No sealed code is kept: paste the code and deliver it.
 flotte-ui-error-flotte-bad_starter = An agent account made by another module cannot start sessions.
+flotte-ui-error-flotte-invited_agent = An agent a person invited cannot stop this session. A person, or an agent account that was not invited, stops it.
 flotte-ui-error-flotte-foreign_account = The account was made by another module; its code comes from there.
 flotte-ui-error-flotte-bad_parameters = A parameter has an unexpected form.
 flotte-ui-error-flotte-bad_parameters-memberTaken = The member id is already used by another agent of this fleet.

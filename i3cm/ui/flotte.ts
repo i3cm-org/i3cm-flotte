@@ -347,7 +347,7 @@ const PANE_ERRORS = [
 /** Error ids of the module's operations that the page explains in its own words. */
 const MODULE_ERRORS = [
   "flotte.session_busy", "flotte.no_account", "flotte.fleet_not_running", "flotte.enroll_pending",
-  "flotte.no_code", "flotte.bad_starter", "flotte.foreign_account",
+  "flotte.no_code", "flotte.bad_starter", "flotte.foreign_account", "flotte.invited_agent",
 ];
 
 /** Reasons of `flotte.bad_account` with a text of their own. */

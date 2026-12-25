@@ -471,6 +471,20 @@ test("the tile marks a pane the agent has not registered", async () => {
   assert.doesNotMatch(find(q, "data-agent", A1).textContent, /flotte-ui-not-registered-short/);
 });
 
+test("a stop refused to an invited agent says who can stop the session", async () => {
+  const { p } = page({
+    "POST /v1/modules/flotte/ops/overview": { body: overview(agent({})) },
+    "POST /v1/modules/flotte/ops/stopSession": { status: 422, body: { error_id: "flotte.invited_agent", description: "raw", hint: "raw hint", params: { reason: "delegated", kernelError: "grant.reserved" } } },
+  });
+  await settle(); await settle();
+  click(find(p, "data-agent", A1));
+  click(find(p, "data-do", "stop"));
+  await settle(); await settle();
+  const note = p.querySelector(".flotte-note").textContent;
+  assert.match(note, /flotte-ui-error-flotte-invited_agent/);
+  assert.doesNotMatch(note, /raw/);
+});
+
 test("every error id of the pane routes has its own text", async () => {
   // run.mjs runs the tests from the repository's root
   const en = (await import("node:fs")).readFileSync("i3cm/i18n/en.ftl", "utf8");
@@ -790,7 +804,7 @@ test("manage fleets: the refusals of linkAccount are told per reason", async () 
   const keys = [
     ...BAD_ACCOUNT.map((r) => `flotte-ui-error-flotte-bad_account-${r}`), "flotte-ui-error-flotte-bad_account",
     "flotte-ui-error-flotte-bad_parameters", "flotte-ui-error-flotte-bad_parameters-memberTaken",
-    ...["session_busy", "no_account", "fleet_not_running", "enroll_pending", "no_code", "bad_starter", "foreign_account"].map((id) => `flotte-ui-error-flotte-${id}`),
+    ...["session_busy", "no_account", "fleet_not_running", "enroll_pending", "no_code", "bad_starter", "foreign_account", "invited_agent"].map((id) => `flotte-ui-error-flotte-${id}`),
     ...["stale_key", "code_expired", "host_down", "wrong_account", "not_writable", "token_lost", "rate_limited", "rejected", "drone_timeout", "not_joined", "outcome_unknown", "not_delivered"].map((id) => `flotte-ui-enroll-error-${id}`),
     "flotte-ui-foreign-account", "flotte-ui-stale-wakers", "flotte-ui-account-kind-admin", "flotte-ui-account-kind-module",
     "flotte-ui-seal-error-empty", "flotte-ui-seal-error-too-long", "flotte-ui-seal-error-key",

@@ -7188,18 +7188,24 @@ fn an_invited_account_neither_starts_nor_stops_a_session() {
     let t = T::new();
     let invited = t.k.delegated_agent_account("invited");
     t.k.assign("flotte:operator", &invited, &t.fleet_room);
-    let call = |op: &str| {
+    let call = |op: &str, id: &str| {
         let agent = json!({ "agent": t.agent });
         let e = t.k.call(&invited, op, agent, Via::Request).unwrap_err();
-        assert_eq!(error_id(&e), "grant.reserved", "{op}");
+        assert_eq!(error_id(&e), id, "{op}");
         assert_eq!(params(&e)["reason"], json!("delegated"));
+        e
     };
     let version = t.version(&t.session);
-    call("startSession");
+    call("startSession", "grant.reserved");
     assert_eq!(t.version(&t.session), version);
     t.start(&t.op, REF1);
     let version = t.version(&t.session);
-    call("stopSession");
+    // the module's own error, which says who can stop it
+    let e = call("stopSession", "flotte.invited_agent");
+    assert_eq!(params(&e)["kernelError"], json!("grant.reserved"));
+    let e: Value = serde_json::from_str(&e).unwrap();
+    assert_eq!(e["status"], json!(422));
+    assert!(e["hint"].as_str().unwrap().contains("A person"), "{e}");
     assert_eq!(t.version(&t.session), version);
     assert!(
         t.k.w
@@ -9326,7 +9332,18 @@ fn ending_links_needs_read_and_an_empty_end_changes_nothing() {
 /// module's hook and the state of the object could tell anything.
 #[test]
 fn what_cannot_be_read_is_not_found() {
+    unread("object.not_found");
+}
+
+/// The same with the answer kernel 0.13 gave earlier.
+#[test]
+fn what_cannot_be_read_was_denied() {
+    unread("rights.denied");
+}
+
+fn unread(answer: &str) {
     let t = T::new();
+    t.k.w.borrow_mut().unread_denied = answer == "rights.denied";
     let nobody = t.k.person("nobody");
     let unknown = "0190a0b0-0000-7000-8000-0000000000ff";
     for id in [t.session.as_str(), unknown] {
@@ -9339,8 +9356,10 @@ fn what_cannot_be_read_is_not_found() {
             json!({ "op": "link", "reference": "flotte:Session.account", "from": id, "to": nobody }),
         ] {
             let e = t.k.order(&nobody, &json!([op])).unwrap_err();
-            assert_eq!(error_id(&e), "object.not_found", "{op}");
-            assert_eq!(params(&e)["id"], json!(id));
+            assert_eq!(error_id(&e), answer, "{op}");
+            if answer == "object.not_found" {
+                assert_eq!(params(&e)["id"], json!(id));
+            }
         }
     }
     // a link: both ends, but not the caller's own account
@@ -9349,16 +9368,46 @@ fn what_cannot_be_read_is_not_found() {
         let op = json!([{ "op": "link", "reference": "flotte:Session.account", "from": t.session, "to": to }]);
         eid(t.k.order(&nobody, &op))
     };
-    assert_eq!(link(&t.op), "object.not_found");
+    assert_eq!(link(&t.op), answer);
     assert_eq!(link(&nobody), "flotte.managed");
     // the carrier is told no more
     let carrier = t.k.w.borrow().carrier.clone();
     t.k.w.borrow_mut().unseen.insert(t.agent.clone());
     let ops = json!([{ "op": "attach", "id": t.agent, "type": "tasks:Task", "values": {} }]);
-    assert_eq!(
-        eid(t.k.w.borrow_mut().apply(&carrier, &ops)),
-        "object.not_found"
-    );
+    assert_eq!(eid(t.k.w.borrow_mut().apply(&carrier, &ops)), answer);
+}
+
+/// With no pane right left to end, a stop changes no rights, and the kernel lets an invited agent
+/// order it: here the starter's assignment was ended outside the module.
+#[test]
+fn an_invited_account_stops_a_session_nobody_holds() {
+    let t = T::new();
+    let invited = t.k.delegated_agent_account("invited");
+    t.k.assign("flotte:operator", &invited, &t.fleet_room);
+    t.start(&t.op, REF1);
+    let stop = || {
+        let agent = json!({ "agent": t.agent });
+        t.k.call(&invited, "stopSession", agent, Via::Request)
+    };
+    assert_eq!(eid(stop()), "flotte.invited_agent");
+    let w = t.k.w.borrow();
+    let held: Vec<String> = w
+        .assignments(&t.op)
+        .into_iter()
+        .filter(|(_, p, _)| p == "flotte:paneOwner")
+        .map(|(a, _, _)| a)
+        .collect();
+    drop(w);
+    assert_eq!(held.len(), 1);
+    t.k.unassign(&held[0]);
+    ok(stop());
+    // another refusal of the same order keeps its own id
+    let t = T::new();
+    t.start(&t.op, REF1);
+    t.k.w.borrow_mut().race = Some(t.session.clone());
+    let agent = json!({ "agent": t.agent });
+    let e = t.k.call(&t.op, "stopSession", agent, Via::Request);
+    assert_eq!(eid(e), "version.changed");
 }
 
 /// The module ends links as its carrier only. No profile writes a type without reading it, so
