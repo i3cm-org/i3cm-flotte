@@ -665,7 +665,7 @@ export class FlotteMain extends FlottePage {
         this.render();
         if (this.open) this.opened(a);
       },
-    }, ...lines);
+    }, ...lines.flatMap((x, i) => (i === 0 ? [x] : [" · ", x])));
   }
 
   /** What an opened detail reads once: the snapshot. */
@@ -708,7 +708,7 @@ export class FlotteMain extends FlottePage {
           : el("button", { type: "button", "data-do": "stop", onclick: () => void this.act("stopSession", { agent: a.id }) }, this.t("flotte-ui-stop"))));
     }
     if (!a.canScreen) {
-      box.append(el("p", { class: "flotte-no-screen" }, this.t("flotte-ui-screen-none")));
+      box.append(el("p", { class: "flotte-no-screen" }, this.t("flotte-ui-screen-no-right")));
       return box;
     }
     if (!a.account) {
@@ -778,8 +778,9 @@ export class FlotteMain extends FlottePage {
       el("option", { value: "write" }, this.t("flotte-ui-mode-write"))) as HTMLSelectElement;
     const list = el("ul", {});
     for (const h of a.session?.holders ?? []) {
-      list.append(el("li", {}, link(h.account, h.account), ` (${h.mode}) `,
-        el("button", { type: "button", onclick: () => void this.act("unsharePane", { agent: a.id, to: h.account }) }, this.t("flotte-ui-unshare"))));
+      // the right of whoever started the session ends with the session, and with nothing else
+      list.append(el("li", { "data-holder": h.account }, link(h.account, h.account), ` (${this.t(`flotte-ui-mode-${h.mode}`)}) `,
+        h.mode === "owner" ? "" : el("button", { type: "button", "data-do": "unshare", onclick: () => void this.act("unsharePane", { agent: a.id, to: h.account }) }, this.t("flotte-ui-unshare"))));
     }
     return el("div", { class: "flotte-share" }, el("h4", {}, this.t("flotte-ui-share")), list,
       el("label", {}, this.t("flotte-ui-share-account"), " ", to), mode,
@@ -865,7 +866,7 @@ export class FlotteFleets extends FlottePage {
       agents.append(el("li", { "data-agent": a.id }, link(a.id, a.name), ` · ${this.t("flotte-ui-slot")} ${a.slot} · ${a.profile} · ${this.state("Agent", a.state)} `,
         ...this.taskMark(a.task),
         a.state === "removing" ? this.removal(a.wipe, d.now) : "",
-        a.account ? link(a.account, a.account) : el("span", {}, acct,
+        a.account ? link(a.account, a.account) : a.state !== "active" ? "" : el("span", {}, acct,
           el("button", { type: "button", "data-do": "link", onclick: () => this.withAccount(acct, (id) => void this.act<LinkAnswer>("linkAccount", { agent: a.id, account: id }, (r) => this.linked(r))) }, this.t("flotte-ui-link-account"))),
         a.state === "active" ? el("button", { type: "button", "data-do": "remove", onclick: () => { if (confirm(this.removeQuestion(a))) void this.act<RemoveAnswer>("removeAgent", { agent: a.id }, (r) => this.removed(r)); } }, this.t("flotte-ui-remove")) : "",
         a.state === "active" ? this.accountState(a, d.now) : "",

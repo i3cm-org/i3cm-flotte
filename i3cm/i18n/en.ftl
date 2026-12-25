@@ -235,3 +235,5 @@ flotte-ui-error-flotte-session_not_running = The session does not run.
 flotte-ui-error-flotte-session_running = The session runs or is starting.
 flotte-ui-error-flotte-unknown_profile = The fleet's drone offers no such start profile. The profiles are known once the drone has started.
 flotte-ui-account-id = Enter the id of the account (as in 00000000-0000-4000-8000-000000000000), not its login name.
+flotte-ui-screen-no-right = You have no right to see this agent's screen. Whoever started the session can share it with you.
+flotte-ui-mode-owner = Started the session; ends with it

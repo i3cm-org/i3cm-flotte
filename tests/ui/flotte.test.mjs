@@ -81,7 +81,8 @@ test("without a pane profile the detail says so and offers only start and stop",
   await settle(); await settle();
   assert.match(p.textContent, /flotte-Session-state-running/);
   click(find(p, "data-agent", A1));
-  assert.match(p.textContent, /flotte-ui-screen-none/);
+  assert.match(p.textContent, /flotte-ui-screen-no-right/, "a missing right is not a missing snapshot");
+  assert.doesNotMatch(p.textContent, /flotte-ui-screen-none/);
   assert.equal(find(p, "data-do", "show"), null);
   click(find(p, "data-do", "stop"));
   await settle(); await settle();
@@ -495,6 +496,38 @@ test("the tile marks a pane the agent has not registered", async () => {
   const { p: q } = page({ "POST /v1/modules/flotte/ops/overview": { body: overview(agent({ registered: null })) } });
   await settle(); await settle();
   assert.doesNotMatch(find(q, "data-agent", A1).textContent, /flotte-ui-not-registered-short/);
+});
+
+test("whoever started the session keeps the right as long as it runs: no button to end it", async () => {
+  const OWNER = "00000000-0000-4000-8000-0000000000b1", READER = "00000000-0000-4000-8000-0000000000b2";
+  const holders = [{ mode: "owner", account: OWNER }, { mode: "read", account: READER }];
+  const { p, api } = page({
+    "POST /v1/modules/flotte/ops/overview": { body: overview(agent({ canScreen: true, canShare: true, session: { ...agent({}).session, holders } })) },
+    [`GET /v1/agents/${ACC}/pane`]: { body: { text: "x", ageSeconds: 1 } },
+    "POST /v1/modules/flotte/ops/unsharePane": { body: {} },
+  });
+  await settle(); await settle();
+  click(find(p, "data-agent", A1));
+  await settle(); await settle();
+  assert.match(find(p, "data-holder", OWNER).textContent, /flotte-ui-mode-owner/);
+  assert.equal(find(find(p, "data-holder", OWNER), "data-do", "unshare"), null);
+  click(find(find(p, "data-holder", READER), "data-do", "unshare"));
+  await settle(); await settle();
+  assert.equal(api.calls.find((c) => c.path === "/v1/modules/flotte/ops/unsharePane").body.to, READER);
+});
+
+test("the texts of a tile stand apart", async () => {
+  const { p } = page({ "POST /v1/modules/flotte/ops/overview": { body: overview(agent({})) } });
+  await settle(); await settle();
+  assert.match(find(p, "data-agent", A1).textContent, /^alpha · flotte-Session-state-running · flotte-ui-since 2 min$/);
+});
+
+test("manage fleets: an agent being removed is offered no account", async () => {
+  for (const [state, offered] of [["active", true], ["removing", false]]) {
+    const { p } = fleetsPage({ "POST /v1/modules/flotte/ops/overview": { body: { ...overview(agent({ state, account: null })), canAdmin: true } } });
+    await settle(); await settle();
+    assert.equal(!!find(p, "data-do", "link"), offered, state);
+  }
 });
 
 test("a stop refused to an invited agent says who can stop the session", async () => {

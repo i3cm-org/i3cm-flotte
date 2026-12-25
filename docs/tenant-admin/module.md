@@ -57,7 +57,7 @@ both operations answer `flotte.bad_drone` or `flotte.bad_account`, which never s
 - **Seeing the state** of a session needs `viewer`, `operator`, `fleetOperator` or `fleetAdmin`
   at the fleet.
 - **Seeing the pane** (the snapshot) needs a pane profile at the agent's room. A fleet
-  administrator or an operator without one sees "no snapshot" in the detail.
+  administrator or an operator without one reads in the detail that the right is missing.
 - **Typing** needs `paneOwner` or `paneWriter`, and a token of the caller's own: typing goes only
   through the command line, `i3cm sendkeys <account-id> [--enter] [--] <input>|-` (with `-` the
   input comes from standard input and stays out of the shell history). The kernel refuses input
