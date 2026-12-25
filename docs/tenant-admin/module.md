@@ -248,7 +248,8 @@ everyone who sees the fleet; it goes when the write works again. `The schedule o
 behind` means that a job should have ended at least five minutes ago: the schedule rests, or it cannot
 write that session. A tenant administrator finds the answers of the last runs in
 `GET /v1/generators/<id>` (`created.result`): `deferred` (waits for the next run), `failed`,
-`firstError` (the first error id) and `noteFailed` (a fleet that could not be marked).
+`firstError` (the first error id) and `noteFailed` (a fleet that could not be marked); that of `tick` also
+`rightsLeft` and `rightsError`: rights left behind that it could not end, and why.
 
 **A resting schedule.** After three failed runs in a row the kernel lets a schedule rest. A run fails
 as a whole when it can begin nothing (`flotte.schedule_slow`: reading takes too long), or when nothing

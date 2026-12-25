@@ -454,7 +454,13 @@ by hand carries none of this module and is never ended here.
 `tick` does the same for the two other profiles the module binds: `flotte:drone` at a fleet's room for
 another drone than the fleet's (at a retired fleet for every one; it then also unlinks the drone,
 which may be bound elsewhere again), and `flotte:agent` at an agent's room for another account than the
-agent's. It deletes no account and ends no token.
+agent's. It deletes no account and ends no token. An assignment whose account the carrier cannot read is
+judged by its id alone, and stays when the agent or fleet names none.
+
+A right that cannot end holds up nothing else: when the kernel refuses the order, `tick` writes the
+session, agent or fleet once more without it (`rightsLeft` in its answer counts these), and when the
+assignments cannot be read, the run goes on without them. `rightsError` names the first such error. The next
+run tries again.
 
 ## Filters and schedules
 

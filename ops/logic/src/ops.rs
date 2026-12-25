@@ -539,7 +539,8 @@ fn strays(rights: &[PaneRight], session: &Value, account: Option<&str>) -> Vec<H
 
 /// The assignments of `profile` the module made in `rooms` that act for another account than the one
 /// bound. `bound`: what the module's objects say of that account; `kept`: the id of its assignment,
-/// which counts too, since the carrier may be unable to read the account.
+/// which counts too, since the carrier may be unable to read the account. Of an assignment whose
+/// account it cannot read only `kept` tells whether it is the bound one; without `kept` it stays.
 fn displaced(
     rights: &[PaneRight],
     profile: &str,
@@ -551,7 +552,11 @@ fn displaced(
         .iter()
         .filter(|r| r.ours() && r.profile == profile)
         .filter(|r| r.rooms.iter().any(|x| rooms.contains(x)))
-        .filter(|r| !bound.contains(&r.holder.account) && r.holder.assignment != kept)
+        .filter(|r| match r.holder.account.as_str() {
+            "" => !kept.is_empty(),
+            account => !bound.iter().any(|b| b == account),
+        })
+        .filter(|r| r.holder.assignment != kept)
         .map(|r| r.holder.clone())
         .collect()
 }
@@ -559,7 +564,10 @@ fn displaced(
 /// At the agent's room: `flotte:agent` of an account that is not the agent's.
 fn displaced_accounts(rights: &[PaneRight], agent: &Value, session: &Value) -> Vec<Holder> {
     let mut bound = refs(agent, "account");
-    bound.push(attr_str(session, SESSION, "accountId"));
+    let copy = attr_str(session, SESSION, "accountId");
+    if !copy.is_empty() {
+        bound.push(copy);
+    }
     let kept = attr_str(agent, AGENT, "accountAssignment");
     displaced(rights, AGENT_PROFILE, &rooms_of(session), &bound, &kept)
 }
@@ -2981,10 +2989,14 @@ pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
     let mut agents = query_all(h, AGENT, json!({ "references": true, "limit": 500 }))?;
     let fleets = query_all(h, FLEET, json!({ "references": true, "limit": 500 }))?;
     // read after the objects: a right given in between is only looked at again below, never ended.
-    // A slow kernel does without: jobs come first
+    // A slow kernel does without, and so does a run whose query fails: jobs come first
+    let mut rights_error = None;
     let rights = if run.at_ease() {
         let [o, w, v] = PANE_PROFILES;
-        rights_with(h, &[o, w, v, AGENT_PROFILE, DRONE])?
+        rights_with(h, &[o, w, v, AGENT_PROFILE, DRONE]).unwrap_or_else(|e| {
+            rights_error = Some(error_id(&e));
+            Vec::new()
+        })
     } else {
         Vec::new()
     };
@@ -3067,6 +3079,7 @@ pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
     Ok(run.answer(json!({
         "changed": c.changed, "detached": c.detached, "wipesAdded": c.wipes,
         "accountsGone": c.cleared, "agentsShown": c.shown, "rightsEnded": c.rights,
+        "rightsLeft": run.left, "rightsError": rights_error.or(run.left_error.clone()),
     })))
 }
 
@@ -3090,7 +3103,7 @@ struct TickUnit {
     fleet: String,
     /// a job the drone never took ends: the fleet's drone is silent since now
     silent: bool,
-    /// rights the module made that its objects do not name
+    /// rights the module made that its objects do not name are to end here
     stray: bool,
 }
 
@@ -3151,8 +3164,12 @@ impl Work for TickWork {
         let (s, a) = (get(&u.session), get(&u.agent));
         let mut plan = plan_unit(h, s, a, a, t)?;
         // looked at again on the objects as they are now: a right given since then is named there
-        let mut ends = unbound(&self.rights, s, a);
-        if u.id() == u.fleet
+        let mut ends = Vec::new();
+        if u.stray {
+            ends = unbound(&self.rights, s, a);
+        }
+        if u.stray
+            && u.id() == u.fleet
             && let Some(f) = now.get(&u.fleet)
         {
             ends = displaced_drones(&self.rights, f);
@@ -3188,6 +3205,17 @@ impl Work for TickWork {
             ops: plan.ops,
             done: (plan.count, plan.silent),
         }))
+    }
+
+    /// Without the end of rights: a lock on one of the assignments holds up no job.
+    fn lean(&self, u: &TickUnit) -> Option<TickUnit> {
+        u.stray.then(|| TickUnit {
+            session: u.session.clone(),
+            agent: u.agent.clone(),
+            fleet: u.fleet.clone(),
+            silent: u.silent,
+            stray: false,
+        })
     }
 
     fn done(&mut self, u: &TickUnit, (c, silent): Self::Done, wrote: bool) {

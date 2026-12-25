@@ -580,7 +580,8 @@ pub struct World {
     pub tasks_role: bool,
     /// tests: objects at which the tasks module refuses every write of a task
     pub poison: BTreeSet<String>,
-    /// tests: objects whose reading by module code fails with this error id (409)
+    /// tests: objects whose reading by module code fails with this error id (409); a type's name
+    /// here fails its queries
     pub unreadable: BTreeMap<String, String>,
     /// tests: milliseconds each read (and each `account-info`) of module code takes
     pub read_delay: i64,
@@ -2275,6 +2276,9 @@ impl Host for View<'_> {
     }
     fn query(&self, t: &str, filter: &Value) -> Result<Value, String> {
         self.w.slow(self.w.read_delay);
+        if let Some(e) = self.w.unreadable.get(t) {
+            return Err(err(e, 409));
+        }
         query(self.w, &self.me, t, filter)
     }
     fn ends(&self, id: &str, end: &str, offset: u32, limit: u32) -> Result<Vec<String>, String> {
