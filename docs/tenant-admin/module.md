@@ -202,9 +202,9 @@ drone's or the pane host's trouble and then say "Try again".
 - **What fleet administrators see:** the page "Manage fleets" shows at the agent since when it is
   being removed, that the removal does not get on, or that it failed, with the time, the number of
   attempts and the message. It has no button and reads the same for everyone.
-- **An empty list although the page says "Removal failed"** also comes from an error of kernel
-  0.13.0-alpha.1, when the removal had been tried again before
-  ([release notes](../release-notes/0.7.0.md#known-limits)).
+- **"Try again" works as often as the removal fails.** Only kernel 0.13.0-alpha.1 lost a removal from
+  the list that failed again after a "Try again"; 0.13.0-alpha.2 lists it again from its first start
+  on ([release notes](../release-notes/0.8.0.md)).
 - **Discarding is refused** (`flotte.wipe_required`): the home would stay on the fleet, and the
   agent would hang in `removing` for good. Removing the agent once more writes nothing.
 - **An assignment made by hand can keep an agent.** When somebody assigned at the agent's room a
@@ -339,9 +339,11 @@ own rights.
 - **Agents a person invited** (delegated accounts) never type into a pane: the kernel's input
   route refuses them with `rights.denied` (`reason: delegated`), whatever rights they hold. They
   never start a session and cannot be the agent of a fleet: the module cannot assign them its
-  profiles. The module cannot tell such an account from another, so the page may still offer it
-  the command lines to type (`canWrite: true`) when it holds `write` on the session through
-  rights from outside the module. Only the display is wrong; the input is refused.
+  profiles. Nor do they stop one that somebody started: a stop ends the pane rights of the run, and
+  the kernel lets no order of such an agent end rights (`grant.reserved`). The module cannot tell
+  such an account from another, so the page may still offer it the command lines to type
+  (`canWrite: true`) when it holds `write` on the session through rights from outside the module.
+  Only the display is wrong; the input is refused.
 - **Removing an agent** ends the tokens of an account the module made and **deletes** it; this
   cannot be undone, and a new agent gets a new account. An account a tenant administrator made, or
   one another module made, is only unbound: it stays active, with its token. For an account of
