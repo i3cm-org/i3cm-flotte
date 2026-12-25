@@ -91,6 +91,14 @@ REGISTRY_DIR = ".panehost"
 REGISTRY_FILE = "slots.json"
 
 
+def _say(line: dict) -> None:
+    """Write one line of the log. Not with ``print``: a request's thread that writes as the pane host
+    ends would hold the lock of ``sys.stdout``, and Python then aborts instead of ending."""
+    data = (json.dumps(line) + "\n").encode()
+    while data:
+        data = data[os.write(1, data):]
+
+
 def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
@@ -156,7 +164,7 @@ class PaneHost:
         self.profiles = profiles
         self.tmux = tmux
         self.max_agents = max_agents
-        self.log = log or (lambda msg: print(json.dumps({"ts": _now(), "event": msg}), flush=True))
+        self.log = log or (lambda msg: _say({"ts": _now(), "event": msg}))
         self._lock = threading.Lock()                 # guards the registry
         self._agent_locks: dict[str, threading.Lock] = {}
         self._slots: dict[str, int] = {}              # agent -> slot
@@ -587,7 +595,7 @@ class _Handler(BaseHTTPRequestHandler):
             out["method"] = command
             out["path"] = urlsplit(getattr(self, "path", "")).path[:120]
         out.update({k: v for k, v in line.items() if k != "event"})
-        print(json.dumps(out), flush=True)
+        _say(out)
 
     def send_error(self, code, message=None, explain=None):
         # Malformed request lines and headers: a JSON error like every other one.
