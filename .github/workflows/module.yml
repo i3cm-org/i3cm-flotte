@@ -193,6 +193,29 @@ jobs:
       - name: One version throughout
         run: python3 -I -B tests/version/test_version.py -v
 
+  others:
+    # The release waits for the other workflows too, which `needs` cannot name: on a tag this job asks
+    # GitHub for their runs of the same commit on a branch, waits for those that have not ended, and
+    # fails with their names when one is red, does not end or never ran. On a branch it only looks, so
+    # that the question itself is tried at every push (tests/release/other_workflows.py).
+    name: other workflows
+    # public repository: GitHub-hosted runners only, never the self-hosted ones
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Tests of the check
+        run: python3 -I -B tests/release/test_other_workflows.py -v
+      - name: The other workflows passed for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then set -- --tag "$GITHUB_REF_NAME"; else set -- --look; fi
+          python3 -I -B tests/release/other_workflows.py --repo "$GITHUB_REPOSITORY" --commit "$(git rev-parse HEAD)" "$@"
+
   package:
     # The package as the release packs it carries nothing of the test modules under tests/, every
     # file of its browser code is loaded by a page and every element defined there, it names the
@@ -236,8 +259,8 @@ jobs:
         run: python3 -I tests/notes/test_leftovers.py
 
   release:
-    # only for a version tag, and only once every check of the run has passed
-    needs: [kernel, ci, ui, typecat, features, catalog, version, package, notes]
+    # only for a version tag, and only once every check of the run and the other workflows have passed
+    needs: [kernel, ci, ui, typecat, features, catalog, version, others, package, notes]
     if: github.ref_type == 'tag' && github.event_name == 'push'
     uses: i3cm-org/.github/.github/workflows/release.yml@b52aea1ae3a13e04781df6f322322d20a4ed99de
     permissions:
