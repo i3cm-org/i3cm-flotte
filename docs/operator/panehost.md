@@ -23,8 +23,8 @@ plain build runs the black-box tests of the protocol with real tmux and fails
 if they fail. The build context is the repository root.
 
 ```sh
-docker build -f image/Dockerfile.test -t i3cm-flotte-test:dev .          # tests, then the image
-docker build -f image/Dockerfile.test --target test .                    # tests only
+docker build -f image/Dockerfile.test -t localhost/i3cm-flotte-panehost:0.8.0 .   # tests, then the image
+docker build -f image/Dockerfile.test --target test .                             # tests only
 ```
 
 The image runs the pane host as uid 10020, group 10030, with the socket
@@ -35,8 +35,8 @@ push without publishing it, so build it yourself as above.
 ## Install with compose
 
 `deploy/compose.example.yaml` runs the pane host, its relay and the drone of
-one fleet with placeholders only. Build the images first
-([drone.md](drone.md#with-compose)), then set in `.env` next to it `PANEHOST_IMAGE`,
+one fleet with placeholders only. Build the two images first
+([drone.md](drone.md#with-compose)). Set in `.env` next to the file
 `KERNEL_URL` (the kernel's address, `https://<host>[:<port>]`), `KERNEL_HOST`
 (its host part), `KERNEL_PORT` (its port, default 443) and `KERNEL_UPSTREAM`
 (`<address>:<port>` where the relay reaches the kernel: an IP address or a name

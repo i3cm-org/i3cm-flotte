@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Added to deploy/compose.example.yaml by the CI's compose check: a kernel stand-in outside the
-# pane host's network, reached by the relay as KERNEL_UPSTREAM.
+# pane host's network, reached by the relay as KERNEL_UPSTREAM and by the drone as KERNEL_HOST.
 services:
   kernel-mock:
-    image: ${PANEHOST_IMAGE:?}
+    image: ${MOCK_IMAGE:?}
     entrypoint: ["/usr/bin/python3", "-I", "-B", "/opt/ci/mock_kernel.py"]
     user: "10020:10030"
     environment:
@@ -16,4 +16,7 @@ services:
     read_only: true
     volumes:
       - ${CI_DIR:?}:/opt/ci:ro
-    networks: [default]
+    networks:
+      default:
+        # for the drone, which reaches the kernel by its own name and not through the relay
+        aliases: ["${KERNEL_HOST:?}"]

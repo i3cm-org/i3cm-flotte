@@ -14,6 +14,9 @@ A fleet is one **drone** and one **pane host**:
 - The **drone's control part** (`i3cm-flotte-drone`, built with `image/Dockerfile.drone`)
   talks to the kernel and to the pane host's socket. It has no port of its own.
 
+A release carries the module's package only. **The two images are not published:** build them from
+the source of the release ([With compose](#with-compose)).
+
 | Page | Content |
 |---|---|
 | this page | starting a drone by hand, settings, exit codes, what it does |
@@ -47,32 +50,32 @@ and the pane host as uid 10020; they share only group 10030, and the socket has 
 
 `deploy/compose.example.yaml` runs the pane host, its relay and the drone of one fleet.
 
-**The two images are not published.** Build them from the source of the release; the builds run the
-tests first and take several minutes:
+1. Get the source of the release and build both images. The builds run the tests first and take
+   several minutes:
 
-```sh
-git clone --depth 1 --branch v0.8.0 https://github.com/i3cm-org/i3cm-flotte.git
-cd i3cm-flotte
-docker build -f image/Dockerfile.test -t localhost/i3cm-flotte-panehost:0.8.0 .
-docker build -f image/Dockerfile.drone -t localhost/i3cm-flotte-drone:0.8.0 .
-```
+   ```sh
+   git clone --depth 1 --branch v0.8.0 https://github.com/i3cm-org/i3cm-flotte.git
+   cd i3cm-flotte
+   docker build -f image/Dockerfile.test -t localhost/i3cm-flotte-panehost:0.8.0 .
+   docker build -f image/Dockerfile.drone -t localhost/i3cm-flotte-drone:0.8.0 .
+   ```
 
-Name them in `deploy/.env`:
+   The compose file of the same source names these two images. The name `localhost/` keeps Docker
+   from looking for them in a public registry. `PANEHOST_IMAGE` and `DRONE_IMAGE` in `.env` name
+   others, for example from a registry of your own.
+2. Set in `deploy/.env` `KERNEL_URL`, for the relay `KERNEL_HOST`, `KERNEL_PORT` and
+   `KERNEL_UPSTREAM` ([panehost.md](panehost.md#install-with-compose)), and `FLOTTE_FLEET` when the
+   drone account is bound to several fleets.
+3. Put the token into `deploy/secrets/drone-token`, mode 0600 and owned by uid 10001:
 
-```sh
-PANEHOST_IMAGE=localhost/i3cm-flotte-panehost:0.8.0
-DRONE_IMAGE=localhost/i3cm-flotte-drone:0.8.0
-```
+   ```sh
+   sudo install -D -o 10001 -m 600 /path/to/token deploy/secrets/drone-token
+   ```
+4. Start:
 
-Set in the same file `KERNEL_URL`, for the relay `KERNEL_HOST`,
-`KERNEL_PORT` and `KERNEL_UPSTREAM` ([panehost.md](panehost.md#install-with-compose)), and
-`FLOTTE_FLEET` when the drone account is bound to several fleets.
-
-Put the token into `deploy/secrets/drone-token`, mode 0600 and owned by uid 10001:
-
-```sh
-sudo install -D -o 10001 -m 600 /path/to/token deploy/secrets/drone-token
-```
+   ```sh
+   docker compose -f deploy/compose.example.yaml up -d
+   ```
 
 The drone's container has a read-only root file system, no capabilities and
 `no-new-privileges`; it mounts only the socket volume and reaches the kernel over the network.
@@ -261,7 +264,7 @@ ages in the kernel, and the pane host's enrolment tool still runs to its end (at
 | 2 | wrong arguments |
 | 3 | no fleet: the account is bound to none (or to several and `I3CM_FLOTTE_FLEET` is missing), the fleet is bound to another drone, or it is retired (also while running) |
 | 4 | no token accepted: missing or unreadable file, a file others can read, an account that is not a drone, or a token the kernel refuses (also while running, when reading the token file again brings no accepted token) |
-| 5 | the module takes no drone of this version any more: it answered `409 flotte.drone_outdated`, to `registerDrone` at the start or to any later call. The drone is older than the module's protocol; install a drone image of 0.7.0 or later, best the one of the module's version |
+| 5 | the module takes no drone of this version any more: it answered `409 flotte.drone_outdated`, to `registerDrone` at the start or to any later call. The drone is older than the module's protocol; run a drone of 0.7.0 or later, best of the module's version |
 
 ## Image
 
@@ -269,8 +272,8 @@ ages in the kernel, and the pane host's enrolment tool still runs to its end (at
 (drone, pane host with real tmux, kernel mock) in the build, and only then the runtime stage:
 
 ```sh
-docker build -f image/Dockerfile.drone .                 # tests, then the runtime image
-docker build -f image/Dockerfile.drone --target test .   # tests only
+docker build -f image/Dockerfile.drone -t localhost/i3cm-flotte-drone:0.8.0 .   # tests, then the runtime image
+docker build -f image/Dockerfile.drone --target test .                          # tests only
 ```
 
 ## Registration of panes

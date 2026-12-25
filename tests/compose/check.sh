@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # The compose check of the CI: starts deploy/compose.example.yaml with a kernel stand-in and
 # shows that the pane host reaches the kernel through the relay, enrols an agent and registers its
-# pane that way, and reaches nothing else. Needs Docker with Compose and the test image in
-# PANEHOST_IMAGE. Run from the repository root.
+# pane that way, and reaches nothing else; then that the drone starts as the example runs it. Needs
+# Docker with Compose, sudo, and both images built under the names the example gives them for the
+# version of this tree. Run from the repository root.
 set -eu
 
 ROOT=$(pwd)
@@ -13,9 +14,15 @@ export KERNEL_URL="http://$KERNEL_HOST:$KERNEL_PORT"
 export KERNEL_UPSTREAM=kernel-mock:8080
 export ACCOUNT_ID=0000000a-0000-4000-8000-00000000000a
 export SESSION_ID=0000000b-0000-4000-8000-00000000000b
-export DRONE_IMAGE=unused PANEHOST_MAX_AGENTS=2
-mkdir -p deploy/secrets
-[ -e deploy/secrets/drone-token ] || : > deploy/secrets/drone-token
+export PANEHOST_MAX_AGENTS=2
+# the example's own names, so that a wrong one there fails
+unset PANEHOST_IMAGE DRONE_IMAGE
+VERSION=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' panehost/__init__.py)
+export MOCK_IMAGE="localhost/i3cm-flotte-panehost:$VERSION"
+if [ ! -e deploy/secrets/drone-token ]; then
+  echo "ci-drone-token-not-secret" > /tmp/drone-token
+  sudo install -D -o 10001 -m 600 /tmp/drone-token deploy/secrets/drone-token
+fi
 
 dc() { docker compose -f deploy/compose.example.yaml -f tests/compose/compose.ci.yaml "$@"; }
 inph() { dc exec -T panehost /usr/bin/python3 -I - "$@" < tests/compose/in_panehost.py; }
@@ -75,4 +82,19 @@ seen=$(dc exec -T kernel-mock /usr/bin/python3 -I -c 'import urllib.request; pri
 echo "the kernel stand-in saw: $seen"
 echo "$seen" | grep -q '"/v1/invitations/redeem": 1'
 echo "$seen" | grep -q '"/v1/orders": 1'
+
+echo "== the drone, as the example runs it"
+dc run --rm --no-deps -T drone --version | tee /tmp/drone-version
+grep -qx "i3cm-flotte-drone $VERSION" /tmp/drone-version
+dc run --rm --no-deps -T --entrypoint /usr/bin/test drone -w /run/i3cm-flotte/panehost.sock
+dc up -d --no-deps drone
+# it reads its token file and asks the kernel who it is; the stand-in knows no fleet
+asked=""
+for i in $(seq 1 30); do
+  seen=$(dc exec -T kernel-mock /usr/bin/python3 -I -c 'import urllib.request; print(urllib.request.urlopen("http://127.0.0.1:8080/seen").read().decode())')
+  if echo "$seen" | grep -q '"/v1/drones/me"'; then asked=yes; break; fi
+  sleep 1
+done
+dc logs --no-color drone
+[ -n "$asked" ] || { echo "the drone did not reach the kernel stand-in"; exit 1; }
 echo "== passed"

@@ -2,3 +2,6 @@ target/
 dist/
 node_modules/
 __pycache__/
+# settings and the drone's token beside the compose files
+deploy/.env
+deploy/secrets/
