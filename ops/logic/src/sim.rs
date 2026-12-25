@@ -182,6 +182,8 @@ pub fn profile_rights(name: &str) -> Vec<(&'static [&'static str], &'static [&'s
                 "base:DroneAccount",
             ],
         )],
+        // not of the module either: lets a test account read assignments
+        "test:assignmentReader" => vec![(R, &["base:Assignment"])],
         // the tasks module's own profiles, as far as tasks are concerned
         "tasks:reader" => vec![(R, &["tasks:Task"])],
         "tasks:worker" => vec![(RW, &["tasks:Task"]), (C, &["tasks:Task"])],
@@ -201,6 +203,7 @@ pub const PROFILES: &[&str] = &[
     "flotte:drone",
     "flotte:agent",
     "test:accountReader",
+    "test:assignmentReader",
     "test:tenantAdmin",
     "tasks:reader",
     "tasks:worker",

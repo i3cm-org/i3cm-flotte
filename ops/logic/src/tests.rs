@@ -2878,10 +2878,14 @@ fn audit_count(k: &Kernel, action: &str) -> usize {
 /// A second agent `made` with an account the module made (the fleet administrator its sponsor),
 /// its code redeemed and its pane registered: (agent, session, account, token).
 fn made_agent(t: &T) -> (String, String, String, String) {
+    made_agent_named(t, "made")
+}
+
+fn made_agent_named(t: &T, name: &str) -> (String, String, String, String) {
     let r = ok(t.k.call(
         &t.admin,
         "addAgent",
-        json!({ "fleet": t.fleet, "name": "made", "profile": "shell" }),
+        json!({ "fleet": t.fleet, "name": name, "profile": "shell" }),
         Via::Request,
     ));
     let (agent, session) = (s(&r, "agent"), s(&r, "session"));
@@ -3509,6 +3513,16 @@ fn references_are_checked_at_the_end_of_an_order() {
         ]))
     }));
     assert!(!t.k.w.borrow().objs.contains_key(&acc));
+    // the target first, then what points to it: both go
+    let (agent, session, _, _) = made_agent_named(&t, "both");
+    let screen = t.k.w.borrow().targets(&session, "screen").remove(0);
+    ok(t.k.module_code(&t.admin, |_, s| {
+        s.order(&json!([
+            { "op": "delete", "id": agent },
+            { "op": "delete", "id": session },
+            { "op": "delete", "id": screen },
+        ]))
+    }));
     // outside the module: the account of a bound drone and of a bound agent
     let held = held_by(&t.k.delete_as_admin(&t.drone).unwrap_err());
     let fleet = (
@@ -3638,6 +3652,274 @@ fn link_account_deletes_the_earlier_modules_account() {
     assert_eq!(eid(info(&t.k, &acc)), "agent.not_found");
     assert_eq!(t.k.token_account(&token), None);
     assert!(t.k.w.borrow().holds_at(&other, "flotte:agent", &room));
+}
+
+/// What an account may still do: whether a valid token names it, whether it is on, and the module's
+/// profile at a room.
+fn powers(t: &T, acc: &str, token: &str, room: &str) -> (bool, bool, bool) {
+    let w = t.k.w.borrow();
+    (
+        w.token_account(token).is_some(),
+        !w.deactivated(acc),
+        w.holds_at(acc, "flotte:agent", room),
+    )
+}
+
+/// `account: "keep"`: the module's account stays, switched off, and all its tokens and the open code
+/// end in the same operation, so that not even switching it on again gives anyone access. It works
+/// the same whether references protect their target or not, and whatever points to the account
+/// outside the module still does.
+#[test]
+fn remove_agent_can_keep_the_account_switched_off() {
+    for protect in [false, true] {
+        let t = T::new();
+        let (agent, session, acc, token) = made_agent(&t);
+        let room = t.k.w.borrow().objs[&session].rooms[0].clone();
+        // beside the valid token, a code not yet redeemed
+        let open = {
+            let mut w = t.k.w.borrow_mut();
+            let expires = w.clock + 60_000;
+            let code = crate::sim::Code {
+                account: acc.clone(),
+                expires,
+                used: false,
+                ended: false,
+            };
+            w.codes.insert(crate::sim::hash("inv_open"), code);
+            "inv_open"
+        };
+        assert_eq!(powers(&t, &acc, &token, &room), (true, true, true));
+        let task = {
+            let mut w = t.k.w.borrow_mut();
+            w.protect = protect;
+            let root = w.root.clone();
+            let id = w.add("tasks:Task", json!({ "subject": "theirs" }), &[&root]);
+            w.link("tasks:Task.assignees", &id, &acc);
+            id
+        };
+        // an assignment outside the module's rooms, which stops the deletion, does not stop this
+        t.k.assign("test:accountReader", &acc, "root");
+        let r = ok(t.k.call(
+            &t.admin,
+            "removeAgent",
+            json!({ "agent": agent, "account": "keep" }),
+            Via::Request,
+        ));
+        assert_eq!(
+            (&r["accountKept"], &r["foreignAccount"], &r["state"]),
+            (&json!(acc), &Value::Null, &json!("wiping"))
+        );
+        assert_eq!(r["foreignAssignments"], json!([]));
+        assert_eq!(r["moreForeignAssignments"], json!(false));
+        assert_eq!(powers(&t, &acc, &token, &room), (false, false, false));
+        assert_eq!(eid(t.k.redeem(open)), "invitation.revoked");
+        let i = ok(info(&t.k, &acc));
+        assert_eq!((&i["active"], &i["tokens"]), (&json!(false), &json!(0)));
+        {
+            let w = t.k.w.borrow();
+            assert!(w.targets(&agent, "account").is_empty());
+            assert!(w.targets(&session, "account").is_empty());
+            assert_eq!(w.targets(&task, "assignees"), vec![acc.clone()]);
+            assert_eq!(w.attr(&agent, "state"), json!("removing"));
+            assert_eq!(w.attr(&acc, "deactivatedBy"), json!("module"));
+        }
+        // switched on again by an administrator: no token and no right came back
+        t.k.switch_on(&acc);
+        assert_eq!(powers(&t, &acc, &token, &room), (false, true, false));
+        t.k.switch_off(&acc);
+        // the removal ends as any other, and the account stays
+        let (lock, _) = lock_wipe(&t.k, &t.drone).unwrap();
+        ok(report_wipe(&t.k, &t.drone, &lock, &session));
+        let w = t.k.w.borrow();
+        assert!(!w.objs.contains_key(&agent) && w.objs.contains_key(&acc));
+    }
+}
+
+/// The tokens end and the account goes off together or not at all: when either fails, nothing of
+/// the removal stays. A value the parameter does not know changes nothing either.
+#[test]
+fn keeping_an_account_is_all_or_nothing() {
+    let t = T::new();
+    let (agent, session, acc, token) = made_agent(&t);
+    let room = t.k.w.borrow().objs[&session].rooms[0].clone();
+    let remove = |account: Value| {
+        let p = json!({ "agent": agent, "account": account });
+        eid(t.k.call(&t.admin, "removeAgent", p, Via::Request))
+    };
+    let unchanged = || {
+        assert_eq!(powers(&t, &acc, &token, &room), (true, true, true));
+        assert!(!t.k.w.borrow().is(&session, WIPE));
+    };
+    t.k.w.borrow_mut().fail_deactivate = true;
+    assert_eq!(remove(json!("keep")), "kernel.unavailable");
+    unchanged();
+    t.k.w.borrow_mut().fail_deactivate = false;
+    t.k.w.borrow_mut().fail_revoke = true;
+    assert_eq!(remove(json!("keep")), "kernel.unavailable");
+    unchanged();
+    t.k.w.borrow_mut().fail_revoke = false;
+    for bad in [json!("off"), json!("Keep"), json!(true), json!("")] {
+        assert_eq!(remove(bad), "flotte.bad_parameters");
+        unchanged();
+    }
+    let other = t.k.agent_account("other");
+    let p = json!({ "agent": agent, "account": other, "oldAccount": "off" });
+    let e = t.k.call(&t.admin, "linkAccount", p, Via::Request);
+    assert_eq!(eid(e), "flotte.bad_parameters");
+    unchanged();
+    // the default, given by its name
+    let p = json!({ "agent": agent, "account": "delete" });
+    let r = ok(t.k.call(&t.admin, "removeAgent", p, Via::Request));
+    assert_eq!(r["accountKept"], Value::Null);
+    assert!(r.get("foreignAssignments").is_none());
+    assert!(!t.k.w.borrow().objs.contains_key(&acc));
+}
+
+/// `keep` changes nothing for an account the module did not make: it is unbound, and neither
+/// deleted nor switched off, and none of its tokens ends. The same in `linkAccount`.
+#[test]
+fn keep_leaves_a_foreign_account_alone() {
+    for link in [false, true] {
+        for foreign in [false, true] {
+            let t = T::new();
+            let acc = if foreign {
+                let acc = t.k.module_agent_account("theirs", "other", &t.admin);
+                ok(t.k.call(
+                    &t.admin,
+                    "linkAccount",
+                    json!({ "agent": t.agent, "account": acc }),
+                    Via::Request,
+                ));
+                acc
+            } else {
+                t.account.clone()
+            };
+            let audit = t.k.w.borrow().audit.len();
+            let (op, p) = if link {
+                let new = t.k.agent_account("new");
+                let p = json!({ "agent": t.agent, "account": new, "oldAccount": "keep" });
+                ("linkAccount", p)
+            } else {
+                let p = json!({ "agent": t.agent, "account": "keep" });
+                ("removeAgent", p)
+            };
+            let r = ok(t.k.call(&t.admin, op, p, Via::Request));
+            assert_eq!(r["accountKept"], Value::Null, "{op}");
+            if link {
+                assert_eq!(r["replaced"], json!(acc));
+            } else {
+                assert_eq!(r["foreignAccount"].is_null(), !foreign);
+            }
+            let w = t.k.w.borrow();
+            assert!(w.objs.contains_key(&acc) && !w.deactivated(&acc), "{op}");
+            assert!(w.targets(&t.agent, "account") != vec![acc.clone()]);
+            assert!(!w.audit[audit..].iter().any(|l| l["target"] == json!(acc)));
+        }
+    }
+}
+
+/// An assignment somebody made for the kept account at the agent's room stays and later stops the
+/// deletion of the room. The answer names it to whoever reads it; everyone else learns only that
+/// there is one. Assignments of others, elsewhere or of the module's profiles are not told.
+#[test]
+fn a_kept_account_names_only_the_assignments_the_caller_reads() {
+    for reads in [false, true] {
+        let t = T::new();
+        let (agent, session, acc, _) = made_agent(&t);
+        let room = t.k.w.borrow().objs[&session].rooms[0].clone();
+        if reads {
+            t.k.assign("test:assignmentReader", &t.admin, "root");
+        }
+        let by_hand = t.k.assign("test:tenantAdmin", &acc, &room);
+        t.k.assign("flotte:paneViewer", &acc, &room);
+        t.k.assign("test:accountReader", &acc, &t.fleet_room);
+        let p = json!({ "agent": agent, "account": "keep" });
+        let r = ok(t.k.call(&t.admin, "removeAgent", p, Via::Request));
+        let named = json!([{ "assignment": by_hand, "profile": "test:tenantAdmin" }]);
+        let want = if reads { named } else { json!([]) };
+        assert_eq!(r["foreignAssignments"], want);
+        assert_eq!(r["moreForeignAssignments"], json!(!reads));
+        if !reads {
+            assert!(!r.to_string().contains(&by_hand), "{r}");
+        }
+        let (lock, _) = lock_wipe(&t.k, &t.drone).unwrap();
+        let report = || report_wipe(&t.k, &t.drone, &lock, &session);
+        assert_eq!(eid(report()), "grant.beyond_own");
+        t.k.unassign(&by_hand);
+        ok(report());
+    }
+    // one of somebody else at the same room is not the account's
+    let t = T::new();
+    let (agent, session, _, _) = made_agent(&t);
+    let room = t.k.w.borrow().objs[&session].rooms[0].clone();
+    t.k.assign("test:accountReader", &t.op, &room);
+    let p = json!({ "agent": agent, "account": "keep" });
+    let r = ok(t.k.call(&t.admin, "removeAgent", p, Via::Request));
+    assert_eq!(r["moreForeignAssignments"], json!(false));
+}
+
+/// `linkAccount` with `oldAccount: "keep"`: the new account is bound, the module's earlier one is
+/// switched off with its tokens ended, and what it holds at the agent's room is told.
+#[test]
+fn link_account_can_keep_the_earlier_account_switched_off() {
+    let t = T::new();
+    let (agent, session, acc, token) = made_agent(&t);
+    let room = t.k.w.borrow().objs[&session].rooms[0].clone();
+    t.k.w.borrow_mut().protect = true;
+    let other = t.k.agent_account("replacement");
+    // these stop the deletion of the account
+    t.k.assign("test:accountReader", &acc, "root");
+    t.k.assign("test:accountReader", &acc, &room);
+    let link = |old: Value| {
+        let p = json!({ "agent": agent, "account": other, "oldAccount": old });
+        t.k.call(&t.admin, "linkAccount", p, Via::Request)
+    };
+    assert_eq!(eid(link(Value::Null)), "flotte.account_not_deleted");
+    assert_eq!(powers(&t, &acc, &token, &room), (true, true, true));
+    let r = ok(link(json!("keep")));
+    assert_eq!(
+        (&r["replaced"], &r["accountKept"]),
+        (&json!(acc), &json!(acc))
+    );
+    assert_eq!(r["moreForeignAssignments"], json!(true));
+    assert_eq!(powers(&t, &acc, &token, &room), (false, false, false));
+    {
+        let w = t.k.w.borrow();
+        assert_eq!(w.targets(&agent, "account"), vec![other.clone()]);
+        assert!(w.targets(&session, "account").is_empty());
+        assert!(w.holds_at(&other, "flotte:agent", &room) && !w.deactivated(&other));
+    }
+    // the kept one cannot be bound again, and binding the same account once more keeps nothing
+    let p = json!({ "agent": agent, "account": acc });
+    let e = t.k.call(&t.admin, "linkAccount", p, Via::Request);
+    assert_eq!(eid(e), "flotte.bad_account");
+    let r = ok(link(json!("keep")));
+    assert_eq!(
+        (&r["unchanged"], &r["accountKept"]),
+        (&json!(true), &Value::Null)
+    );
+    assert!(!t.k.w.borrow().deactivated(&other));
+}
+
+/// A kept account counts against its sponsor's 20 until somebody deletes it.
+#[test]
+fn a_kept_account_counts_against_the_limit() {
+    let t = T::new();
+    let (agent, _, acc, _) = made_agent(&t);
+    let count = || {
+        let w = t.k.w.borrow();
+        let sponsor = json!(t.admin);
+        w.objs
+            .iter()
+            .filter(|(id, o)| w.module_agent(id) && o.attrs.get("sponsor") == Some(&sponsor))
+            .count()
+    };
+    let before = count();
+    let p = json!({ "agent": agent, "account": "keep" });
+    ok(t.k.call(&t.admin, "removeAgent", p, Via::Request));
+    assert_eq!(count(), before);
+    t.k.delete_as_admin(&acc).unwrap();
+    assert_eq!(count(), before - 1);
 }
 
 /// `linkAccount` over an earlier account the module did not make (a tenant administrator made it
@@ -3834,6 +4116,11 @@ fn one_place_deletes_an_account() {
     let mut callers: Vec<String> = Vec::new();
     for (file, src) in files {
         for (name, code) in functions(src) {
+            // the value of a parameter, no operation
+            if name == "keeps_account" {
+                assert!(!code.contains("\"op\""));
+                continue;
+            }
             let mut rest = code.as_str();
             while let Some(i) = rest.find("\"delete\"") {
                 assert!(
@@ -7266,7 +7553,7 @@ fn removing_twice_writes_nothing_more() {
     let first = t.remove();
     assert_eq!(
         first,
-        json!({ "agent": t.agent, "job": t.session, "seq": null, "state": "wiping", "foreignAccount": null })
+        json!({ "agent": t.agent, "job": t.session, "seq": null, "state": "wiping", "foreignAccount": null, "accountKept": null })
     );
     let from = t.order_count();
     assert_eq!(t.remove(), first);

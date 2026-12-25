@@ -261,14 +261,20 @@ fn opt_uuid<'a>(p: &'a Value, k: &str) -> Result<Option<&'a str>, String> {
     }
 }
 
-/// An assignment at a room whose profile is not of this module: only whoever made it, or a tenant
-/// administrator, ends it, and the room cannot be deleted before.
-fn foreign_assignment_at(sys: &dyn Host, room: &str) -> Result<Option<String>, String> {
+/// The assignments at a room whose profile is not of this module: only whoever made one, or a
+/// tenant administrator, ends it, and the room cannot be deleted before.
+fn foreign_assignments_at(sys: &dyn Host, room: &str) -> Result<Vec<String>, String> {
     Ok(query_all(sys, "base:Assignment", json!({ "limit": 500 }))?
         .iter()
         .filter(|a| rooms_of(a).iter().any(|r| r == room))
-        .find(|a| !attr_str(a, "base:Assignment", "profile").starts_with("flotte:"))
-        .map(id_of))
+        .filter(|a| !attr_str(a, "base:Assignment", "profile").starts_with("flotte:"))
+        .map(id_of)
+        .collect())
+}
+
+/// The first of them.
+fn foreign_assignment_at(sys: &dyn Host, room: &str) -> Result<Option<String>, String> {
+    Ok(foreign_assignments_at(sys, room)?.into_iter().next())
 }
 
 /// The ids of every assignment of `flotte:agent` at a room, whoever holds it.
@@ -1102,6 +1108,63 @@ fn delete_module_account(sys: &dyn Host, account: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the account the module made is kept, switched off, instead of deleted: the parameter `k`
+/// is `keep` or `delete` (the default).
+fn keeps_account(p: &Value, k: &str) -> Result<bool, String> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::String(s)) if s == "delete" => Ok(false),
+        Some(Value::String(s)) if s == "keep" => Ok(true),
+        Some(_) => Err(bad_value(
+            k,
+            &format!("Give `{k}` as `delete` or `keep`, or leave it out."),
+            None,
+        )),
+    }
+}
+
+/// Instead of [`delete_module_account`]: the tokens and the open code of an account the module made
+/// end, and it is switched off, both in this operation, so that nobody can use it. It stays because
+/// something outside the module needs it, and still counts against its sponsor's limit. Whether it
+/// did: any other account is left as it is.
+fn keep_module_account(sys: &dyn Host, account: &str) -> Result<bool, String> {
+    if !module_account(sys, account)? {
+        return Ok(false);
+    }
+    sys.revoke_tokens(account)?;
+    sys.deactivate_account(account)?;
+    Ok(true)
+}
+
+/// Writes into an answer that `account` was kept, and what it still holds at the agent's room
+/// through profiles that are not the module's. Such an assignment stays (the module may not end it)
+/// and later stops the deletion of the room. Named are those the caller reads; of the others only
+/// that there are more.
+fn tell_kept(
+    r: &mut Value,
+    caller: &dyn Host,
+    sys: &dyn Host,
+    account: &str,
+    room: &str,
+) -> Result<(), String> {
+    let (mut named, mut more) = (Vec::new(), false);
+    for a in foreign_assignments_at(sys, room)? {
+        if !refs(&sys.get(&a)?, "holder").iter().any(|h| h == account) {
+            continue;
+        }
+        match caller.get(&a) {
+            Ok(x) => named.push(json!({
+                "assignment": a, "profile": attr_str(&x, "base:Assignment", "profile"),
+            })),
+            Err(_) => more = true,
+        }
+    }
+    r["accountKept"] = json!(account);
+    r["foreignAssignments"] = json!(named);
+    r["moreForeignAssignments"] = json!(more);
+    Ok(())
+}
+
 /// The error of a refused deletion of the module's account. Passed on as they are: `agent.not_found`,
 /// and what passes by itself, such as someone's delete lock on the account or on an assignment that
 /// ends with it (`lock.held`): nobody has to end anything, and the caller repeats the call.
@@ -1114,7 +1177,7 @@ fn account_not_deleted(account: &str, e: String) -> String {
         "flotte.account_not_deleted",
         409,
         "the agent's account could not be deleted, so nothing was changed",
-        "The account holds assignments or memberships outside this module's rooms: its sponsor or a tenant administrator ends them, or a tenant administrator deletes the account; then try again.",
+        "The account holds assignments or memberships outside this module's rooms: its sponsor or a tenant administrator ends them, or a tenant administrator deletes the account; then try again. Or keep the account, switched off: `account: \"keep\"` for removeAgent, `oldAccount: \"keep\"` for linkAccount.",
         json!({ "account": account, "kernelError": if id.is_empty() { e } else { id } }),
     )
 }
@@ -1396,6 +1459,7 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     let a2a_agent = opt_uuid(p, "a2aAgent")?;
     let a2a_member = opt_uuid(p, "a2aMember")?;
     let waker = opt_uuid(p, "waker")?;
+    let keep = keeps_account(p, "oldAccount")?;
     let ctx = admin_agent(caller, sys, agent_id)?;
     let bad = || bad_account(account, "account", None);
     let theirs = caller.get(account).map_err(|_| bad())?;
@@ -1462,7 +1526,7 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
         .filter(|(k, v)| attr_str(&ctx.agent, AGENT, k) != *v)
         .collect();
     let linker = attr_str(&ctx.agent, AGENT, "linkedBy");
-    let answer = |asg: &str| json!({ "agent": agent_id, "account": account, "accountOrigin": stored_origin, "assignment": asg });
+    let answer = |asg: &str| json!({ "agent": agent_id, "account": account, "accountOrigin": stored_origin, "assignment": asg, "accountKept": null });
     if same && !held.is_empty() {
         let current = attr_str(&ctx.agent, AGENT, "accountAssignment");
         let current = if held.contains(&current) {
@@ -1587,14 +1651,18 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
         let _ = sys.order(&json!([{ "op": "delete", "id": asg }]));
         return Err(e);
     }
-    // last, an old account the module made ends its tokens and is deleted, once the new one is
-    // bound. The operation is one order: when ending the tokens or deleting fails, the kernel
+    // last, an old account the module made ends its tokens and is deleted (or kept, switched off),
+    // once the new one is bound. The operation is one order: when ending the tokens or deleting fails, the kernel
     // aborts the whole order, the binding above included, so nothing is left half done and a
     // repeated call does it all.
     let mut r = answer(&asg);
     if let Some(o) = old.filter(|o| o != account) {
-        delete_module_account(sys, &o)?;
         r["replaced"] = json!(o);
+        if !keep {
+            delete_module_account(sys, &o)?;
+        } else if keep_module_account(sys, &o)? {
+            tell_kept(&mut r, caller, sys, &o, &ctx.agent_room)?;
+        }
     }
     Ok(r)
 }
@@ -1724,11 +1792,13 @@ fn not_removed(ctx: &Ctx) -> Result<(), String> {
 /// nothing and says where the removal stands: `wiping`, or `failed` once the kernel gave it up
 /// (trying again is done in the kernel's failure list, not here). An account the
 /// module made for the agent ends its tokens and is deleted in the same operation; one a tenant
-/// administrator made stays as it is, only unbound. When the kernel refuses to delete the account
+/// administrator made stays as it is, only unbound. With `account: "keep"` the module's account is
+/// switched off instead of deleted ([`keep_module_account`]). When the kernel refuses to delete the account
 /// (it holds assignments or memberships outside the module's rooms), the whole operation is
 /// aborted and the agent stays.
 pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
     let agent_id = param(p, "agent")?;
+    let keep = keeps_account(p, "account")?;
     let room = module_room(sys)?;
     require(caller, &room, ADMIN_RIGHT)?;
     readable(caller, agent_id, AGENT)?;
@@ -1741,7 +1811,7 @@ pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
             "wiping"
         };
         return Ok(
-            json!({ "agent": agent_id, "job": ctx.session_id, "seq": null, "state": state, "foreignAccount": null }),
+            json!({ "agent": agent_id, "job": ctx.session_id, "seq": null, "state": state, "foreignAccount": null, "accountKept": null }),
         );
     }
     // refused before anything is written: a code being redeemed would leave a token in a home that
@@ -1803,14 +1873,17 @@ pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     sys.order(&json!({ "ops": ops, "expectVersions": {
         ctx.session_id.as_str(): version_of(&ctx.session), agent_id: version_of(&ctx.agent),
     } }))?;
+    let mut r = json!({ "agent": agent_id, "job": ctx.session_id, "seq": null, "state": "wiping", "foreignAccount": foreign, "accountKept": null });
     // an account the module made ends its tokens and is deleted: it no longer counts against
-    // its sponsor's limit
+    // its sponsor's limit. Or it is kept, switched off
     if let Some(a) = account {
-        delete_module_account(sys, &a)?;
+        if !keep {
+            delete_module_account(sys, &a)?;
+        } else if keep_module_account(sys, &a)? {
+            tell_kept(&mut r, caller, sys, &a, &ctx.agent_room)?;
+        }
     }
-    Ok(
-        json!({ "agent": agent_id, "job": ctx.session_id, "seq": null, "state": "wiping", "foreignAccount": foreign }),
-    )
+    Ok(r)
 }
 
 /// The order operations that delete an agent whose home is gone: its snapshot, its session with

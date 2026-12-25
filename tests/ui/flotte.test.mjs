@@ -359,9 +359,13 @@ test("manage fleets: removing asks first, and a refused deletion of the account 
   await settle(); await settle();
   click(find(p, "data-do", "remove"));
   await settle(); await settle();
-  assert.deepEqual(asked, ["flotte-ui-remove-confirm flotte-ui-remove-confirm-maybe-deleted flotte-ui-remove-confirm-unbound"],
+  assert.deepEqual(asked, [], "the choice is asked on the page");
+  assert.match(find(p, "data-question", "remove").textContent, /flotte-ui-remove-confirm flotte-ui-remove-confirm-maybe-deleted flotte-ui-remove-confirm-unbound/,
     "without the account's state the page says both, each with its condition");
-  assert.ok(api.calls.some((c) => c.path === "/v1/modules/flotte/ops/removeAgent" && c.body.agent === A1));
+  assert.ok(!api.calls.some((c) => c.path.endsWith("/removeAgent")), "no call before the answer");
+  click(find(p, "data-do", "remove-delete"));
+  await settle(); await settle();
+  assert.deepEqual(opCalls(api, "removeAgent").map((c) => c.body), [{ agent: A1, account: "delete" }]);
   const note = p.querySelector(".flotte-note");
   assert.match(note.querySelector(".flotte-way-out").textContent, /flotte-ui-delete-account-failed/, "the way out");
   assert.doesNotMatch(note.textContent, /flotte-ui-error-rights-denied/, "not the text of the pane route");
@@ -421,6 +425,7 @@ test("manage fleets: a missing right or any other refusal shows no way out", asy
     await settle(); await settle();
     if (op === "linkAccount") find(p, "data-agent", A1).querySelector("input").value = ACC;
     click(find(p, "data-do", op === "linkAccount" ? "link" : "remove"));
+    if (op === "removeAgent") click(find(p, "data-do", "remove-delete"));
     await settle(); await settle();
     const note = p.querySelector(".flotte-note");
     const own = { "rights.denied": "flotte-ui-error-no-right", "flotte.bad_account": "flotte-ui-error-flotte-bad_account" }[body.error_id];
@@ -635,8 +640,92 @@ test("manage fleets: for an account the module made, the question says only that
   await settle(); await settle();
   click(find(p, "data-do", "remove"));
   await settle();
-  assert.deepEqual(asked, ["flotte-ui-remove-confirm flotte-ui-remove-confirm-deleted"]);
+  const question = find(p, "data-question", "remove");
+  assert.match(question.textContent, /flotte-ui-remove-confirm flotte-ui-remove-confirm-deletedflotte-ui-keep-hint/);
+  assert.doesNotMatch(question.textContent, /unbound|maybe/);
+  assert.equal(p.quiet(), false, "the regular reading would take the question away");
+  click(find(p, "data-do", "remove-cancel"));
+  await settle();
+  assert.equal(find(p, "data-question", "remove"), null, "the question is gone");
+  assert.equal(p.quiet(), true);
+  assert.deepEqual(asked, []);
   assert.ok(!api.calls.some((c) => c.path.endsWith("/removeAgent")), "no call without a yes");
+});
+
+test("manage fleets: removing can keep the module's account, and says what is left", async () => {
+  const ASG = "00000000-0000-4000-8000-0000000000c1";
+  const answers = [
+    [{ foreignAssignments: [], moreForeignAssignments: false }, null],
+    [{ foreignAssignments: [{ assignment: ASG, profile: "tasks:worker" }], moreForeignAssignments: false }, /flotte-ui-foreign-assignments tasks:worker$/],
+    [{ foreignAssignments: [], moreForeignAssignments: true }, /flotte-ui-foreign-assignments flotte-ui-foreign-assignments-more$/],
+  ];
+  for (const [left, told] of answers) {
+    const { p, api } = fleetsPage({
+      "POST /v1/modules/flotte/ops/overview": { body: fleetWith(agent({ accountOrigin: "module:flotte" })) },
+      "POST /v1/modules/flotte/ops/removeAgent": { body: { agent: A1, foreignAccount: null, accountKept: ACC, ...left } },
+    });
+    await settle(); await settle();
+    click(find(p, "data-do", "remove"));
+    // asked twice, there is one question
+    click(find(p, "data-do", "remove"));
+    assert.equal(p.querySelectorAll(".flotte-question").length, 1);
+    click(find(p, "data-do", "remove-keep"));
+    await settle(); await settle(); await settle();
+    assert.deepEqual(opCalls(api, "removeAgent").map((c) => c.body), [{ agent: A1, account: "keep" }]);
+    const note = p.querySelector(".flotte-note");
+    assert.match(find(note, "data-notice", "account-kept").textContent, new RegExp(`flotte-ui-account-kept ${ACC}`));
+    const assignments = find(note, "data-notice", "foreign-assignments");
+    if (told) assert.match(assignments.textContent, told);
+    else assert.equal(assignments, null);
+  }
+  const fs = await import("node:fs");
+  for (const lang of ["en", "de"]) {
+    const ftl = fs.readFileSync(`i3cm/i18n/${lang}.ftl`, "utf8");
+    for (const key of ["remove-delete", "remove-keep", "link-delete", "link-keep", "cancel", "keep-hint", "link-another", "link-question", "link-question-maybe", "account-kept", "foreign-assignments", "foreign-assignments-more"]) {
+      assert.match(ftl, new RegExp(`^flotte-ui-${key} = `, "m"), `${key} in ${lang}.ftl`);
+    }
+  }
+});
+
+test("manage fleets: linking another account asks only when the module's own would go", async () => {
+  const NEW = "00000000-0000-4000-8000-00000000acc2";
+  const link = async (extra, answer) => {
+    const { p, api } = fleetsPage({
+      "POST /v1/modules/flotte/ops/overview": { body: fleetWith(agent(extra)) },
+      "POST /v1/modules/flotte/ops/linkAccount": { body: { agent: A1, account: NEW, replaced: ACC, accountKept: answer === "keep" ? ACC : null } },
+    });
+    await settle(); await settle();
+    find(p, "data-agent", A1).querySelector("input").value = NEW;
+    click(find(p, "data-do", "link"));
+    await settle(); await settle();
+    const question = find(p, "data-question", "link")?.textContent ?? null;
+    if (question) {
+      assert.equal(opCalls(api, "linkAccount").length, 0, "no call before the answer");
+      click(find(p, "data-do", `link-${answer}`));
+      await settle(); await settle();
+    }
+    const kept = find(p.querySelector(".flotte-note"), "data-notice", "account-kept");
+    return { question, bodies: opCalls(api, "linkAccount").map((c) => c.body), kept };
+  };
+  const own = { accountOrigin: "module:flotte" };
+  let r = await link(own, "keep");
+  assert.match(r.question, /^flotte-ui-link-questionflotte-ui-keep-hint/);
+  assert.deepEqual(r.bodies, [{ agent: A1, account: NEW, oldAccount: "keep" }]);
+  assert.ok(r.kept);
+  r = await link(own, "delete");
+  assert.deepEqual(r.bodies, [{ agent: A1, account: NEW, oldAccount: "delete" }]);
+  assert.equal(r.kept, null);
+  r = await link(own, "cancel");
+  assert.deepEqual(r.bodies, []);
+  // the page cannot tell whose the account is
+  r = await link({}, "keep");
+  assert.match(r.question, /^flotte-ui-link-question-maybe/);
+  // no account yet, or one the module did not make: nothing would be deleted
+  for (const extra of [{ account: null }, { accountOrigin: "tenant" }, { accountOrigin: "module:other" }]) {
+    r = await link(extra, "keep");
+    assert.equal(r.question, null);
+    assert.deepEqual(r.bodies, [{ agent: A1, account: NEW }]);
+  }
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -879,6 +968,7 @@ test("manage fleets: removing an agent whose account another module made says to
   });
   await settle(); await settle();
   click(find(q, "data-do", "remove"));
+  click(find(q, "data-do", "remove-delete"));
   await settle(); await settle(); await settle();
   assert.equal(find(q.querySelector(".flotte-note"), "data-notice", "foreign-account"), null);
 });

@@ -393,6 +393,12 @@ own rights.
   The agent itself goes within about a minute, when the drone has removed its home
   ([Failed removals](#failed-removals) if it does not).
   The page asks before it removes.
+- **Keeping the account:** for an account the module made, the page offers a second choice next to
+  deleting it, both when you remove the agent and when you link another account: keep it, switched
+  off. Choose it when the account is a member of a team or has tasks. Its tokens end and it is switched off
+  at once. It still counts against its sponsor's 20; a tenant administrator deletes it once nothing
+  needs it. The page then lists assignments somebody made by hand at the agent's room, as far as you may read
+  them: end them, or the removal of the agent can fail after its home is wiped.
 - **When the account cannot be deleted:** an account of the module that holds assignments or
   memberships outside the module's rooms (its sponsor can give it some) cannot be deleted by the
   module; the kernel refuses, the module answers `flotte.account_not_deleted` (with the kernel's

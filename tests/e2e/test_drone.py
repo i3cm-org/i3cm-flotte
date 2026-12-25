@@ -1095,6 +1095,27 @@ class RegistrationTests(World):
         self.assertEqual(status, 200, v)
         self.assertTrue(self.valid(self.agent_account["token"]))
 
+    def test_removing_an_agent_can_keep_the_account_switched_off(self):
+        """removeAgent over HTTP with `account: "keep"`: something else still points to the account,
+        on a kernel that then refuses to delete it. Deleting fails and changes nothing; kept, the
+        account stays, switched off, and its token answers 401."""
+        self.running_drone()
+        r = self.ok(self.admin, "addAgent", {"fleet": self.fleet, "name": "omega", "profile": "shell"})
+        acct = self.ok(self.admin, "createAccount", {"agent": r["agent"]})["account"]
+        token = self.redeemed(self.ok(self.admin, "issueCode", {"agent": r["agent"]})["code"])
+        self.ctl("protect", {"on": True})
+        self.ctl("write", {"ops": [
+            {"op": "attach", "id": self.fleet, "type": "tasks:Task", "values": {"subject": "theirs", "status": "open"}},
+            {"op": "link", "reference": "tasks:Task.assignees", "from": self.fleet, "to": acct}]})
+        status, v = self.call(self.admin, "removeAgent", {"agent": r["agent"]})
+        self.assertEqual((status, v["error_id"]), (409, "object.referenced"), v)
+        self.assertTrue(self.valid(token), "nothing changed: the token stays valid")
+        v = self.ok(self.admin, "removeAgent", {"agent": r["agent"], "account": "keep"})
+        self.assertEqual((v["accountKept"], v["foreignAssignments"]), (acct, []), v)
+        self.assertFalse(self.valid(token), "the kept account's token answers 401")
+        status, v = self.http.call("GET", f"/v1/objects/{acct}", token=self.admin["token"])
+        self.assertEqual(status, 200, v)
+
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 try:

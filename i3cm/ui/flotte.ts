@@ -141,13 +141,21 @@ export interface ScheduleError {
   since: string;
 }
 
+/** What `removeAgent` and `linkAccount` say about an account of the module that was kept, switched
+ * off: what it still holds at the agent's room, as far as the caller reads it. */
+interface KeptAnswer {
+  accountKept?: string | null;
+  foreignAssignments?: { assignment: string; profile: string }[];
+  moreForeignAssignments?: boolean;
+}
+
 /** The answer of `removeAgent`: an account another module made, which stays active. */
-interface RemoveAnswer {
+interface RemoveAnswer extends KeptAnswer {
   foreignAccount?: { account: string; origin: string | null; a2aAgent: string | null } | null;
 }
 
 /** The answer of `linkAccount`. */
-interface LinkAnswer {
+interface LinkAnswer extends KeptAnswer {
   replaced?: string | null;
   relinked?: boolean;
 }
@@ -328,6 +336,15 @@ export function accountKind(a: AgentView): "flotte" | "admin" | "module" | null 
   if (a.accountOrigin === null || a.accountOrigin === "" || a.accountOrigin === "tenant") return "admin";
   if (a.accountOrigin === "module:flotte") return "flotte";
   return "module";
+}
+
+/** Whether the agent's account is one the module made, and so is deleted when the agent goes or gets
+ * another: `maybe` when the page cannot tell. */
+export function ownAccount(a: AgentView): "yes" | "no" | "maybe" {
+  if (!a.account) return "no";
+  const kind = accountKind(a);
+  if (a.accountInfo || kind === "flotte") return "yes";
+  return kind ? "no" : "maybe";
 }
 
 /** Days a token's end is announced ahead. */
@@ -804,9 +821,41 @@ export class FlotteFleets extends FlottePage {
   /** the text fields of the last render: while one holds text, the regular reading does not
    * render (it would empty them, a pasted code among them) */
   private fields: HTMLInputElement[] = [];
+  /** The place of the open question about an account; the regular reading waits for the answer. */
+  private question: HTMLElement | null = null;
 
   protected override quiet(): boolean {
-    return !this.fields.some((f) => !!f.value);
+    return !this.question && !this.fields.some((f) => !!f.value);
+  }
+
+  /** Asks in the place `at` of the agent's row what becomes of the module's account: delete it, keep it switched off,
+   * or do nothing. `run` gets the answer in the words of the operations. */
+  private ask(at: HTMLElement, name: "remove" | "link", text: string, run: (account: "delete" | "keep") => void): void {
+    const close = () => { this.question?.replaceChildren(); this.question = null; };
+    close();
+    const choice = (what: "delete" | "keep") =>
+      el("button", { type: "button", "data-do": `${name}-${what}`, onclick: () => { close(); run(what); } }, this.t(`flotte-ui-${name}-${what}`));
+    const cancel = el("button", { type: "button", "data-do": `${name}-cancel`, onclick: close }, this.t("flotte-ui-cancel"));
+    at.replaceChildren(el("div", { class: "flotte-question", role: "group", "aria-label": text, "data-question": name },
+      el("p", {}, text), el("p", {}, this.t("flotte-ui-keep-hint")),
+      el("div", { class: "flotte-actions" }, choice("delete"), choice("keep"), cancel)));
+    this.question = at;
+    cancel.focus?.();
+  }
+
+  private askRemove(a: AgentView, at: HTMLElement): void {
+    const text = this.removeQuestion(a);
+    const run = (more: Record<string, unknown>) => void this.act<RemoveAnswer>("removeAgent", { agent: a.id, ...more }, (r) => this.removed(r));
+    if (ownAccount(a) === "no") {
+      if (confirm(text)) run({});
+    } else this.ask(at, "remove", text, (account) => run({ account }));
+  }
+
+  private askLink(a: AgentView, account: string, at: HTMLElement): void {
+    const run = (more: Record<string, unknown>) => void this.act<LinkAnswer>("linkAccount", { agent: a.id, account, ...more }, (r) => this.linked(r));
+    const own = ownAccount(a);
+    if (own === "no") run({});
+    else this.ask(at, "link", this.t(own === "yes" ? "flotte-ui-link-question" : "flotte-ui-link-question-maybe"), (oldAccount) => run({ oldAccount }));
   }
 
   private field(label: string, attrs: Record<string, string> = {}): HTMLInputElement {
@@ -819,6 +868,7 @@ export class FlotteFleets extends FlottePage {
     const d = this.data;
     if (!d) return;
     this.fields = [];
+    this.question = null;
     const name = this.field(this.t("flotte-ui-fleet-name"));
     const max = el("input", { type: "number", min: "1", max: "20", value: "10", "aria-label": this.t("flotte-ui-max-agents") }) as HTMLInputElement;
     const create = el("section", { class: "flotte-create" }, el("h3", {}, this.t("flotte-ui-create-fleet")),
@@ -872,12 +922,16 @@ export class FlotteFleets extends FlottePage {
     const agents = el("ul", {});
     for (const a of f.agents) {
       const acct = this.field(this.t("flotte-ui-agent-account"));
+      const question = el("div", {});
+      const linkTo = (key: string) => el("span", {}, acct,
+        el("button", { type: "button", "data-do": "link", onclick: () => this.withAccount(acct, (id) => this.askLink(a, id, question)) }, this.t(key)));
       agents.append(el("li", { "data-agent": a.id }, link(a.id, a.name), ` · ${this.t("flotte-ui-slot")} ${a.slot} · ${a.profile} · ${this.state("Agent", a.state)} `,
         ...this.taskMark(a.task),
         a.state === "removing" ? this.removal(a.wipe, d.now) : "",
-        a.account ? link(a.account, a.account) : a.state !== "active" ? "" : el("span", {}, acct,
-          el("button", { type: "button", "data-do": "link", onclick: () => this.withAccount(acct, (id) => void this.act<LinkAnswer>("linkAccount", { agent: a.id, account: id }, (r) => this.linked(r))) }, this.t("flotte-ui-link-account"))),
-        a.state === "active" ? el("button", { type: "button", "data-do": "remove", onclick: () => { if (confirm(this.removeQuestion(a))) void this.act<RemoveAnswer>("removeAgent", { agent: a.id }, (r) => this.removed(r)); } }, this.t("flotte-ui-remove")) : "",
+        a.account ? link(a.account, a.account) : a.state === "active" ? linkTo("flotte-ui-link-account") : "",
+        a.account && a.state === "active" ? linkTo("flotte-ui-link-another") : "",
+        a.state === "active" ? el("button", { type: "button", "data-do": "remove", onclick: () => this.askRemove(a, question) }, this.t("flotte-ui-remove")) : "",
+        question,
         a.state === "active" ? this.accountState(a, d.now) : "",
         a.state === "active" ? this.delivery(f, a) : "",
         a.state === "active" ? this.accountLines(a) : ""));
@@ -915,10 +969,26 @@ export class FlotteFleets extends FlottePage {
     if (r?.replaced) {
       this.note.append(el("p", { class: "flotte-replaced", "data-notice": "replaced" }, this.t("flotte-ui-replaced"), " ", link(r.replaced, r.replaced)));
     }
+    this.kept(r);
+  }
+
+  /** An account of the module that stays, switched off, and the assignments that would later stop
+   * the deletion of the agent's room. */
+  private kept(r: KeptAnswer | undefined): void {
+    if (!r?.accountKept) return;
+    this.note.append(el("p", { class: "flotte-account-kept", "data-notice": "account-kept" },
+      this.t("flotte-ui-account-kept"), " ", link(r.accountKept, r.accountKept)));
+    const named = r.foreignAssignments ?? [];
+    if (named.length === 0 && !r.moreForeignAssignments) return;
+    this.note.append(el("p", { class: "flotte-foreign-assignments flotte-warning", "data-notice": "foreign-assignments" },
+      this.t("flotte-ui-foreign-assignments"),
+      ...named.flatMap((x) => [" ", link(x.assignment, x.profile || x.assignment)]),
+      r.moreForeignAssignments ? ` ${this.t("flotte-ui-foreign-assignments-more")}` : ""));
   }
 
   /** After `removeAgent`: an account another module made stays active until it is removed there. */
   private removed(r: RemoveAnswer | undefined): void {
+    this.kept(r);
     const fa = r?.foreignAccount;
     if (!fa) return;
     this.note.append(el("p", { class: "flotte-foreign-account flotte-warning", "data-notice": "foreign-account" },
@@ -974,9 +1044,9 @@ export class FlotteFleets extends FlottePage {
   private removeQuestion(a: AgentView): string {
     const parts = [this.t("flotte-ui-remove-confirm")];
     if (a.account) {
-      const kind = accountKind(a);
-      if (a.accountInfo || kind === "flotte") parts.push(this.t("flotte-ui-remove-confirm-deleted"));
-      else if (kind) parts.push(this.t("flotte-ui-remove-confirm-unbound"));
+      const own = ownAccount(a);
+      if (own === "yes") parts.push(this.t("flotte-ui-remove-confirm-deleted"));
+      else if (own === "no") parts.push(this.t("flotte-ui-remove-confirm-unbound"));
       else parts.push(this.t("flotte-ui-remove-confirm-maybe-deleted"), this.t("flotte-ui-remove-confirm-unbound"));
     }
     return parts.join(" ");
