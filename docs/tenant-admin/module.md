@@ -287,6 +287,21 @@ tenant administrator resumes it; the module cannot. While `tick` rests, jobs do 
   cause is removed (for example the module's account was switched off). The error is in `notice` and
   `runs` of `GET /v1/generators/<id>`.
 
+### Size of an installation
+
+**From about 150 to 200 agents on one installation it gets tight.** The pages and the schedules read
+all agents, and the kernel gives a call ten seconds. In a test with 174 agents the overview took about five
+seconds at rest and ran out of time while much was being written; with 302 agents it took about eight
+([figures](../release-notes/0.8.1.md#known-limits)). You notice it so:
+
+- The pages "Fleets" and "Manage fleets" open slowly or show nothing (`module.timeout`).
+- `tick` and `syncTasks` leave objects for later runs, in the test already with 174 agents under constant writing.
+- With more agents they fail with `flotte.schedule_slow` and rest after three failed runs in a row: in the test
+  `syncTasks` first at about 250 agents and `tick` at just under 300 (both numbers calculated, not counted). Jobs do
+  not age then until a tenant administrator resumes `tick` (above), and it rests again if reading still takes too long.
+
+### An older `tasks`
+
 **"tasks too old".** The module installs only next to a `tasks` that knows the attribute `role`: with
 an older one, such as the 0.6.0 bundled with kernel 0.12.8, the kernel refuses the package with
 `path.unknown_attribute` and keeps the version of flotte it has. As a second line, a running
