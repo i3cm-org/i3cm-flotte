@@ -460,14 +460,14 @@ test("manage fleets: a refusal by another module names its reason and the way ou
   for (const op of ["removeAgent", "linkAccount"]) {
     // caught by the module: its own error with the reason
     let n = await note(op, "delete", 409, { error_id: "flotte.account_not_deleted", description: "x", hint: "", params: { kernelError: "other.account_bound" } });
-    assert.match(n.querySelector(".flotte-way-out").textContent, /flotte-ui-delete-account-failed \(other\.account_bound\)/);
+    assert.match(n.querySelector(".flotte-way-out").textContent, /flotte-ui-delete-account-failed \(other\.account_bound\)\.$/);
     // given at the end of the order: as it is, with the way out beside it
     for (const status of [400, 409, 422]) {
       n = await note(op, "delete", status, bound);
-      assert.match(n.querySelector(".flotte-way-out").textContent, /still in a team\. Release it there\. \(other\.account_bound\) flotte-ui-delete-account-refused/);
+      assert.match(n.querySelector(".flotte-way-out").textContent, /still in a team\. Release it there\. \(other\.account_bound\)\. flotte-ui-delete-account-refused/);
     }
     n = await note(op, "delete", 409, integrity(short, short));
-    assert.match(n.querySelector(".flotte-way-out").textContent, /integrity rules \(integrity\.violated, cardinality\.violated\) flotte-ui-delete-account-refused/);
+    assert.match(n.querySelector(".flotte-way-out").textContent, /integrity rules \(integrity\.violated, cardinality\.violated\)\. flotte-ui-delete-account-refused/);
     // about something else: its text, its hint and its reason, and no way out
     for (const [body, ids] of [
       [{ ...bound, params: { hook: "other:check", module: "flotte", op, reason: "busy" } }, "other.account_bound"], [{ ...bound, params: undefined }, "other.account_bound"],
@@ -478,7 +478,7 @@ test("manage fleets: a refusal by another module names its reason and the way ou
       [{ ...bound, params: { violations: [short] } }, "other.account_bound, cardinality.violated"],
     ]) {
       n = await note(op, "delete", 409, body);
-      assert.ok(n.textContent.includes(`${body.description}. Release it there. (${ids})`), n.textContent);
+      assert.ok(n.textContent.includes(`${body.description}. Release it there. (${ids}).`), n.textContent);
       assert.equal(n.querySelector(".flotte-way-out"), null, JSON.stringify(body));
     }
     // the account was kept, or the refusal is of another kind
@@ -1006,6 +1006,7 @@ test("manage fleets: the field for an account to link has a visible label", asyn
     const label = find(p, "data-agent", A1).querySelector("label");
     assert.match(label.textContent, /flotte-ui-agent-account/, String(account));
     assert.ok(label.querySelector("input"), "the field belongs to it");
+    if (account) assert.ok(find(p, "data-agent", A1).textContent.includes(`${ACC} flotte-ui-agent-account`), "apart from the id");
   }
 });
 

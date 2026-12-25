@@ -559,11 +559,11 @@ abstract class FlottePage extends I3cmElement {
       const params = (e.params ?? {}) as Record<string, unknown>;
       const elsewhere = refusedElsewhere(e);
       const said = [e.description && e.hint ? sentence(e.description) : e.description, e.hint,
-        elsewhere ? `(${refusalIds(e).join(", ")})` : ""].filter((x) => !!x).join(" ");
+        elsewhere ? `(${refusalIds(e).join(", ")}).` : ""].filter((x) => !!x).join(" ");
       const reason = typeof params.reason === "string" ? params.reason
         : typeof params.kernelError === "string" ? params.kernelError : null;
       if (e.error_id === "flotte.account_not_deleted") {
-        text = el("span", { class: "flotte-way-out" }, this.t("flotte-ui-delete-account-failed"), reason ? ` (${reason})` : "");
+        text = el("span", { class: "flotte-way-out" }, this.t("flotte-ui-delete-account-failed"), reason ? ` (${reason}).` : "");
       } else if (heldOnly(e)) {
         text = this.t("flotte-ui-error-lock-held");
       } else if (deletes && elsewhere && holdsAccount(e, deletes)) {
@@ -980,7 +980,7 @@ export class FlotteFleets extends FlottePage {
         ...this.taskMark(a.task),
         a.state === "removing" ? this.removal(a.wipe, d.now) : "",
         a.account ? link(a.account, a.account) : a.state === "active" ? linkTo("flotte-ui-link-account") : "",
-        a.account && a.state === "active" ? linkTo("flotte-ui-link-another") : "",
+        ...(a.account && a.state === "active" ? [" ", linkTo("flotte-ui-link-another")] : []),
         a.account && a.state === "removing" && a.accountActive === false ? el("span", { "data-state": "account-disabled" }, ` (${this.t("flotte-ui-account-disabled")})`) : "",
         a.state === "active" ? el("button", { type: "button", "data-do": "remove", onclick: () => this.askRemove(a, question) }, this.t("flotte-ui-remove")) : "",
         question,
