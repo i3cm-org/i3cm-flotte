@@ -518,17 +518,28 @@ abstract class FlottePage extends I3cmElement {
   });
   protected data: Overview | null = null;
   private loaded = false;
+  /** How many readings are under way. */
+  private readings = 0;
 
   override update(): void {
-    if (!this.loaded) {
-      this.loaded = true;
-      void this.reload();
-      const h = setInterval(() => {
-        if (!this.isConnected) clearInterval(h);
-        else if (this.quiet()) void this.reload();
-      }, TICK_MS);
-      (h as unknown as { unref?: () => void }).unref?.();
-    }
+    if (this.loaded) return;
+    this.loaded = true;
+    void this.reload();
+    const again = () => {
+      if (this.isConnected) return void this.regular();
+      clearInterval(h);
+      document.removeEventListener("visibilitychange", again);
+    };
+    const h = setInterval(again, TICK_MS);
+    (h as unknown as { unref?: () => void }).unref?.();
+    // back in sight, the page reads at once what it left out while hidden
+    document.addEventListener("visibilitychange", again);
+  }
+
+  /** The regular reading. A page nobody sees reads nothing, and none begins while another is under way. */
+  private async regular(): Promise<void> {
+    if (document.visibilityState === "hidden" || this.readings > 0 || !this.quiet()) return;
+    await this.reload(() => this.quiet());
   }
 
   /** Whether the regular reading may render now. */
@@ -622,13 +633,21 @@ abstract class FlottePage extends I3cmElement {
     }
   }
 
-  async reload(): Promise<void> {
+  /** Reads the overview and shows it. `may` is asked once the answer is there, as someone may have
+   * begun to type meanwhile: without it the answer, or the error, is dropped. */
+  async reload(may: () => boolean = () => true): Promise<void> {
+    this.readings++;
     try {
-      this.data = await this.op<Overview>("overview", {});
+      const data = await this.op<Overview>("overview", {});
+      if (!may()) return;
+      this.data = data;
       this.render();
     } catch (e) {
+      if (!may()) return;
       this.fail(e);
       this.replaceChildren(this.note);
+    } finally {
+      this.readings--;
     }
   }
 

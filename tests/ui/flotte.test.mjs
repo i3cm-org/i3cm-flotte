@@ -5,6 +5,13 @@ import assert from "node:assert/strict";
 import { fakeApi, installDom, settle } from "@i3cm/testing";
 
 installDom();
+// what the pages ask of the browser's tab, which the kernel's small DOM lacks
+const tab = new EventTarget();
+Object.assign(document, {
+  visibilityState: "visible",
+  addEventListener: (...a) => tab.addEventListener(...a),
+  removeEventListener: (...a) => tab.removeEventListener(...a),
+});
 const { visible, signal, commands, accountCommands, tokenEndsSoon, FlotteMain, seal, SealError, MAX_CODE_BYTES, MAX_SEALED, canDeliverAgain } = await import("./flotte.js");
 
 const ACC = "00000000-0000-4000-8000-00000000acc1";
@@ -302,6 +309,107 @@ const fleetsPage = (routes) => {
   Object.assign(p, { api, t: (k) => k, lang: "en", theme: "light" });
   return { p, api };
 };
+
+const OVERVIEW = "POST /v1/modules/flotte/ops/overview";
+/** The browser's tab goes out of sight, or comes back. */
+const turn = (state) => { document.visibilityState = state; tab.dispatchEvent(new Event("visibilitychange")); };
+
+/** Both pages, each with the clock of its regular reading and the number of overviews it read. */
+async function onBothPages(t, routes, run) {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  t.after(() => { document.visibilityState = "visible"; });
+  for (const make of [page, fleetsPage]) {
+    const { p, api } = make(routes);
+    await settle(); await settle();
+    const reads = () => api.calls.filter((c) => c.path.endsWith("/ops/overview")).length;
+    assert.equal(reads(), 1, "the first reading");
+    await run(p, reads, async (ms) => { t.mock.timers.tick(ms); await settle(); await settle(); });
+    // gone from the document: its clock and its listener end
+    p.isConnected = false;
+    const before = reads();
+    turn("visible"); await settle();
+    t.mock.timers.tick(60_000); await settle();
+    assert.equal(reads(), before, "a page that is gone reads nothing");
+  }
+}
+
+test("a page in a hidden browser tab reads nothing, and reads at once when it is shown again", async (t) => {
+  await onBothPages(t, { [OVERVIEW]: { body: overview(agent({})) } }, async (p, reads, pass) => {
+    await pass(15_000);
+    assert.equal(reads(), 2, "shown, it reads every 15 seconds");
+    turn("hidden");
+    await pass(60_000);
+    assert.equal(reads(), 2, "hidden, it does not");
+    turn("visible");
+    await settle(); await settle();
+    assert.equal(reads(), 3, "at once, without waiting for the next turn");
+    await pass(15_000);
+    assert.equal(reads(), 4, "and then as before");
+  });
+});
+
+test("shown again while a reading is under way, a page starts no second one", async (t) => {
+  let answer = null;
+  const body = overview(agent({}));
+  await onBothPages(t, { [OVERVIEW]: () => (answer === null ? { body } : new Promise((done) => { answer = () => done({ body }); })) }, async (p, reads, pass) => {
+    answer = () => {};
+    await pass(15_000);
+    assert.equal(reads(), 2);
+    turn("hidden"); turn("visible");
+    await pass(15_000);
+    assert.equal(reads(), 2, "the reading under way is enough");
+    const done = answer;
+    answer = null;
+    done();
+    await settle(); await settle();
+    await pass(15_000);
+    assert.equal(reads(), 3, "once it is there, the next turn reads");
+  });
+});
+
+test("manage fleets: shown again, the page takes away neither what someone types nor an open question", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  t.after(() => { document.visibilityState = "visible"; });
+  let wait = null;
+  const body = { ...overview(agent({ accountOrigin: "module:flotte" })), canAdmin: true };
+  const { p, api } = fleetsPage({ [OVERVIEW]: () => (wait ? new Promise((done) => { wait = (r) => done(r ?? { body }); }) : { body }) });
+  await settle(); await settle();
+  const reads = () => api.calls.filter((c) => c.path.endsWith("/ops/overview")).length;
+  const back = async () => { turn("hidden"); turn("visible"); await settle(); await settle(); };
+  const field = () => p.querySelectorAll("input").find((f) => f.getAttribute("aria-label") === "flotte-ui-agent-name");
+
+  const typed = field();
+  typed.value = "new-one";
+  await back();
+  assert.equal(reads(), 1, "someone is typing");
+  assert.equal(field(), typed);
+  typed.value = "";
+  click(find(p, "data-do", "remove"));
+  assert.ok(find(p, "data-question", "remove"));
+  await back();
+  assert.equal(reads(), 1, "a question is open");
+  assert.ok(find(p, "data-question", "remove"));
+  click(find(p, "data-do", "remove-cancel"));
+
+  // the reading has begun, and only then somebody types: its answer is dropped, and so is an error
+  for (const answer of [undefined, { status: 503, body: { error_id: "server.busy", description: "busy", hint: "" } }]) {
+    wait = () => {};
+    const n = reads();
+    await back();
+    assert.equal(reads(), n + 1);
+    const f = field();
+    f.value = "typed";
+    wait(answer);
+    wait = null;
+    await settle(); await settle();
+    assert.equal(field(), f, "the field is the same, with its text");
+    f.value = "";
+  }
+  const before = field();
+  t.mock.timers.tick(15_000); await settle(); await settle();
+  assert.notEqual(field(), before, "left alone, the page shows the next reading");
+  p.isConnected = false;
+});
 
 test("the token's end is announced 14 days ahead", () => {
   const now = "2026-12-07T10:00:00.000Z";
