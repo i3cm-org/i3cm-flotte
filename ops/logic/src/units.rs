@@ -402,7 +402,8 @@ fn in_transaction<D>(
     });
     let r = r.unwrap_or_else(Tried::Failed);
     if !matches!(r, Tried::Done(_, true)) {
-        // one an error has ended already refuses this: nothing is left to do then
+        // an end that ran into a lock leaves the transaction open, and so do a lock and an order; one
+        // an error has ended already refuses this, and nothing is left to do then
         let _ = h.rollback_transaction(&tx);
     }
     r

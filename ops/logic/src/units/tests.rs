@@ -228,6 +228,26 @@ fn no_unit_begins_after_its_time() {
     assert_eq!(f.written().len(), 3);
 }
 
+/// An end that runs into a lock leaves the transaction open in the kernel. The unit is rolled back
+/// and waits for the next run; none of its locks stays behind.
+#[test]
+fn an_end_that_meets_a_lock_leaves_nothing_open() {
+    let f = f(2);
+    f.k.w.borrow_mut().busy_ends.insert(f.ids[0].clone());
+    f.at(0, 2);
+    let r = f.run();
+    assert_eq!(r.tried, [f.ids[0].clone()]);
+    let v = json!({ "deferred": 2, "failed": 0, "firstError": null, "noteFailed": 0 });
+    assert_eq!(r.r, Ok(v));
+    let states: Vec<_> = f.k.w.borrow().txs.values().map(|t| t.state).collect();
+    assert_eq!(states, ["rolledBack"]);
+    assert!(f.written().is_empty());
+    f.k.w.borrow_mut().busy_ends.clear();
+    f.k.advance(MINUTE);
+    f.run();
+    assert_eq!(f.written(), f.ids);
+}
+
 #[test]
 fn an_error_costs_its_unit_alone() {
     let f = f(4);

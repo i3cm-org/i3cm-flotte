@@ -15,13 +15,15 @@
 //!   another order is writing (`order.retry`).
 //!
 //! An error in an order of a transaction throws the transaction away, except a passing one
-//! ([`TRANSIENT`]); it does not fail the open order. Any error of the end throws it away. The errors of
-//! `transaction-lock` never do. An existing object the transaction wrote carries a write lock of the
+//! ([`TRANSIENT`]); it does not fail the open order. An end that runs into a lock (`order.retry`)
+//! leaves the transaction open, to be ended again or rolled back; any other error of the end throws
+//! it away. The errors of `transaction-lock` never do. An existing object the transaction wrote carries a write lock of the
 //! transaction, an object it only links to a delete lock; the locks hold until the transaction ends
 //! or passes its deadline.
 //!
 //! Not modelled: operations that run inside a transaction (`tx.in_use`), module code inside an end
-//! (`tx.nested_end`), unique values reserved by a transaction (`value.reserved`), the limit of objects
+//! (`tx.nested_end`; an end during which it made a side request throws the transaction away also
+//! after `order.retry`), unique values reserved by a transaction (`value.reserved`), the limit of objects
 //! (`tx.too_large`), and rooms and assignments inside a transaction, which the kernel partly refuses
 //! (`tx.unsupported`).
 
@@ -397,7 +399,12 @@ impl World {
         who: &Owner,
         ids: impl IntoIterator<Item = &'a String>,
     ) -> Result<(), String> {
-        if ids.into_iter().any(|id| self.busy_rows.contains(id)) {
+        self.wait(who, ids.into_iter().any(|id| self.busy_rows.contains(id)))
+    }
+
+    /// `order.retry` after the wait for a row, if one is `busy`.
+    fn wait(&self, who: &Owner, busy: bool) -> Result<(), String> {
+        if busy {
             if who.module.is_some() {
                 self.slow(ROW_WAIT_MS);
             }
@@ -654,8 +661,9 @@ impl World {
         Ok(answer)
     }
 
-    /// Ends a transaction: `{"expect", "dry_run"}`. Once begun, the end leads only to `committed` or
-    /// `aborted`: also a passing error throws the transaction away.
+    /// Ends a transaction: `{"expect", "dry_run"}`. Once begun, the end leads to `committed` or
+    /// `aborted`, or back to `open` when it ran into a lock: then nothing of it happened, its
+    /// `expect` is forgotten, and the deadline stays.
     pub(super) fn tx_end(&mut self, who: &Owner, id: &str, req: &Value) -> Result<Value, String> {
         const F: &str = "end-transaction";
         let r = object(req, F)?;
@@ -681,8 +689,10 @@ impl World {
         }
         let now = self.now();
         if let Err(e) = r {
-            t.abort(&e, now);
-            self.put(&t);
+            if crate::error_id(&e) != "order.retry" {
+                t.abort(&e, now);
+                self.put(&t);
+            }
             return Err(e);
         }
         self.txn += 1;
@@ -694,8 +704,22 @@ impl World {
         Ok(answer)
     }
 
+    /// The existing objects an end locks before it checks anything: what the transaction wrote, both
+    /// ends of the links it makes or ends, and the objects of its expected versions.
+    fn end_locks<'a>(&self, t: &'a Tx) -> BTreeSet<&'a String> {
+        let links = t.links_made.iter().chain(&t.links_ended);
+        t.writes
+            .keys()
+            .chain(links.flat_map(|l| [&l.from, &l.to]))
+            .chain(t.expect.keys())
+            .filter(|id| !t.made.contains(*id))
+            .collect()
+    }
+
     fn tx_end_checks(&self, t: &Tx) -> Result<(), String> {
         let base = self.committed();
+        let busy = |id: &&String| self.busy_rows.contains(*id) || self.busy_ends.contains(*id);
+        self.wait(&t.owner, self.end_locks(t).iter().any(busy))?;
         let changed: Vec<Value> = t
             .expect
             .iter()
@@ -720,7 +744,6 @@ impl World {
                 }),
             ));
         }
-        self.rows(&t.owner, t.writes.keys())?;
         if let Some((id, e)) = self
             .refuse_end
             .iter()

@@ -71,7 +71,8 @@ pub trait Host {
     /// `order.retry`) and `server.busy` leave the transaction open, any other error throws it away.
     fn order_in(&self, tx: &str, ops: &Value) -> Result<Value, String>;
     /// Makes the transaction valid: `{"expect": {id: version}, "dry_run": bool}`, both optional.
-    /// Once the end began, every error throws the transaction away.
+    /// An end that runs into a lock (`order.retry`) leaves the transaction open: end it again or roll
+    /// it back. Any other error of the end throws it away.
     fn end_transaction(&self, tx: &str, request: &Value) -> Result<Value, String>;
     fn rollback_transaction(&self, tx: &str) -> Result<Value, String>;
     /// Locks objects for the transaction until it ends: `{"objects": [id], "mode": "write" |

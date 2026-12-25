@@ -212,7 +212,7 @@ fn an_error_in_an_order_throws_the_transaction_away_but_not_the_open_order() {
 }
 
 #[test]
-fn every_error_of_the_end_throws_the_transaction_away() {
+fn an_error_of_the_end_throws_the_transaction_away() {
     let f = f();
     // the version expected at the beginning, checked at the end only
     let tx = f.begin(json!({ "expect": { f.b.clone(): 1 } }));
@@ -225,7 +225,7 @@ fn every_error_of_the_end_throws_the_transaction_away() {
     );
     assert_eq!(eid(r), "version.changed");
     assert_eq!(f.state(&tx), ("aborted", Some("rejected")));
-    // a hook of the end, and a passing conflict
+    // a hook of the end
     let run = |tx: &str| {
         f.code(|s| s.order_in(tx, &set(&f.a, 1))).unwrap();
         f.code(|s| s.end_transaction(tx, &json!({})))
@@ -234,16 +234,45 @@ fn every_error_of_the_end_throws_the_transaction_away() {
     f.k.w.borrow_mut().refuse_end = [(f.a.clone(), "tasks.refused".to_string())].into();
     assert_eq!(eid(run(&tx)), "tasks.refused");
     assert_eq!(f.state(&tx).0, "aborted");
-    f.k.w.borrow_mut().refuse_end.clear();
-    let tx = f.begin(json!({}));
-    f.code(|s| s.order_in(&tx, &set(&f.a, 1))).unwrap();
-    f.k.w.borrow_mut().busy_rows = [f.a.clone()].into();
-    assert_eq!(
-        eid(f.code(|s| s.end_transaction(&tx, &json!({})))),
-        "order.retry"
-    );
-    assert_eq!(f.state(&tx).0, "aborted");
     assert_eq!((f.max(&f.a), f.version(&f.a)), (Value::Null, 1));
+}
+
+#[test]
+fn an_end_that_runs_into_a_lock_leaves_the_transaction_open() {
+    let f = f();
+    let agent = {
+        let mut w = f.k.w.borrow_mut();
+        let room = w.flotte.clone();
+        let agent = w.add(crate::AGENT, json!({ "name": "x" }), &[&room]);
+        w.link("flotte:Agent.fleet", &agent, &f.c);
+        agent
+    };
+    // written, linked to, no longer linked to, and only expected
+    let tx = f.begin(json!({ "ttl": 60, "expect": { f.me.clone(): 1 } }));
+    let ops = json!([{ "op": "unlink", "id": agent, "end": "fleet" },
+        { "op": "link", "reference": "flotte:Agent.fleet", "from": agent, "to": f.b }]);
+    f.code(|s| {
+        s.order_in(&tx, &set(&f.a, 1))?;
+        s.order_in(&tx, &ops)
+    })
+    .unwrap();
+    let deadline = f.k.w.borrow().txs[&tx].deadline;
+    // before anything is checked: the wrong version of the refused end does not count, nor later
+    let wrong = json!({ "expect": { f.a.clone(): 9 } });
+    for id in [&f.a, &agent, &f.b, &f.c, &f.me] {
+        f.k.w.borrow_mut().busy_ends = [id.clone()].into();
+        let from = f.k.now();
+        let r = f.code(|s| s.end_transaction(&tx, &wrong));
+        assert_eq!(eid(r), "order.retry");
+        assert_eq!(f.k.now() - from, ROW_WAIT_MS);
+        assert_eq!((f.state(&tx).0, f.version(&f.a)), ("open", 1));
+    }
+    assert_eq!(f.k.w.borrow().txs[&tx].deadline, deadline);
+    // it keeps its locks, and the end is repeated
+    assert_eq!(eid(f.code(|s| s.order(&set(&f.a, 5)))), "lock.held");
+    f.k.w.borrow_mut().busy_ends.clear();
+    f.code(|s| s.end_transaction(&tx, &json!({}))).unwrap();
+    assert_eq!((f.state(&tx).0, f.max(&f.a)), ("committed", json!(1)));
 }
 
 #[test]
