@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Example: one fleet (its pane host, its relay and its drone), started by hand with Compose.
 # Placeholders only; set in .env next to this file:
-#   PANEHOST_IMAGE, DRONE_IMAGE
+#   PANEHOST_IMAGE, DRONE_IMAGE   the two images; none is published, build them from the source
+#                    of the release (docs/operator/drone.md, "With compose")
 #   KERNEL_URL       the kernel's address, https://<host>[:<port>]
 #   KERNEL_HOST      the host part of KERNEL_URL
 #   KERNEL_PORT      its port (default 443)
@@ -27,7 +28,7 @@
 name: flotte
 services:
   panehost:
-    image: ${PANEHOST_IMAGE:?image reference, e.g. ghcr.io/i3cm-org/i3cm-flotte-test@sha256:...}
+    image: ${PANEHOST_IMAGE:?image reference, built from the source, e.g. localhost/i3cm-flotte-panehost:0.8.0}
     restart: unless-stopped
     # Reaps ended tmux servers and session programs; without it they stay as zombies.
     init: true
@@ -69,7 +70,7 @@ services:
     mem_limit: 64m
     pids_limit: 128
   drone:
-    image: ${DRONE_IMAGE:?image reference, e.g. ghcr.io/i3cm-org/i3cm-flotte-drone@sha256:...}
+    image: ${DRONE_IMAGE:?image reference, built from the source, e.g. localhost/i3cm-flotte-drone:0.8.0}
     # Exit 3 (no fleet) and 4 (no token accepted) need a person; a few attempts are enough.
     restart: on-failure:5
     # The drone ends on SIGTERM itself; an init as PID 1 passes the signal on and reaps.

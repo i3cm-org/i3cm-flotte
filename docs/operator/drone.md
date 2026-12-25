@@ -8,10 +8,10 @@
 
 A fleet is one **drone** and one **pane host**:
 
-- The **pane host** (`i3cm-flotte-panehost`, image `ghcr.io/i3cm-org/i3cm-flotte-test` for test
+- The **pane host** (`i3cm-flotte-panehost`, built with `image/Dockerfile.test`, for test
   sessions) owns the agents' homes and tmux servers and speaks only over a Unix socket
   ([panehost.md](panehost.md)).
-- The **drone's control part** (`i3cm-flotte-drone`, image `ghcr.io/i3cm-org/i3cm-flotte-drone`)
+- The **drone's control part** (`i3cm-flotte-drone`, built with `image/Dockerfile.drone`)
   talks to the kernel and to the pane host's socket. It has no port of its own.
 
 | Page | Content |
@@ -45,8 +45,26 @@ and the pane host as uid 10020; they share only group 10030, and the socket has 
 
 ### With compose
 
-`deploy/compose.example.yaml` runs the pane host, its relay and the drone of one fleet. Set in
-`.env` next to it `PANEHOST_IMAGE`, `DRONE_IMAGE` and `KERNEL_URL`, for the relay `KERNEL_HOST`,
+`deploy/compose.example.yaml` runs the pane host, its relay and the drone of one fleet.
+
+**The two images are not published.** Build them from the source of the release; the builds run the
+tests first and take several minutes:
+
+```sh
+git clone --depth 1 --branch v0.8.0 https://github.com/i3cm-org/i3cm-flotte.git
+cd i3cm-flotte
+docker build -f image/Dockerfile.test -t localhost/i3cm-flotte-panehost:0.8.0 .
+docker build -f image/Dockerfile.drone -t localhost/i3cm-flotte-drone:0.8.0 .
+```
+
+Name them in `deploy/.env`:
+
+```sh
+PANEHOST_IMAGE=localhost/i3cm-flotte-panehost:0.8.0
+DRONE_IMAGE=localhost/i3cm-flotte-drone:0.8.0
+```
+
+Set in the same file `KERNEL_URL`, for the relay `KERNEL_HOST`,
 `KERNEL_PORT` and `KERNEL_UPSTREAM` ([panehost.md](panehost.md#install-with-compose)), and
 `FLOTTE_FLEET` when the drone account is bound to several fleets. Put the token into `secrets/drone-token`, mode 0600 and owned by uid
 10001. The drone's container has a read-only root file system, no capabilities and

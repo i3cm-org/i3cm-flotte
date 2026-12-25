@@ -35,7 +35,8 @@ push without publishing it, so build it yourself as above.
 ## Install with compose
 
 `deploy/compose.example.yaml` runs the pane host, its relay and the drone of
-one fleet with placeholders only. Set in `.env` next to it `PANEHOST_IMAGE`,
+one fleet with placeholders only. Build the images first
+([drone.md](drone.md#with-compose)), then set in `.env` next to it `PANEHOST_IMAGE`,
 `KERNEL_URL` (the kernel's address, `https://<host>[:<port>]`), `KERNEL_HOST`
 (its host part), `KERNEL_PORT` (its port, default 443) and `KERNEL_UPSTREAM`
 (`<address>:<port>` where the relay reaches the kernel: an IP address or a name
