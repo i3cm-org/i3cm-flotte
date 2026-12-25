@@ -366,6 +366,60 @@ fn simulated_profiles_match_module_ts() {
     assert_eq!(checked, 11);
 }
 
+/// Every error of the module that a page can meet has a text of the page's own in both languages:
+/// the server's texts are English only.
+#[test]
+fn the_pages_explain_the_errors_they_meet() {
+    // only drones, the kernel, the command line or a direct write meet these
+    const ELSEWHERE: &[&str] = &[
+        "account_exists",
+        "bad_report",
+        "bad_text",
+        "internal",
+        "job_closed",
+        "managed",
+        "not_bound",
+        "not_sponsor",
+        "report_budget",
+        "unknown_operation",
+        "wipe_required",
+    ];
+    let page = include_str!("../../../i3cm/ui/flotte.ts");
+    let texts = [
+        include_str!("../../../i3cm/i18n/en.ftl"),
+        include_str!("../../../i3cm/i18n/de.ftl"),
+    ];
+    let mut met = 0;
+    let code = concat!(include_str!("ops.rs"), include_str!("lib.rs"));
+    for id in code.split("\"flotte.").skip(1) {
+        let id = id.split('"').next().unwrap();
+        if ELSEWHERE.contains(&id)
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || "_0123456789".contains(c))
+        {
+            continue;
+        }
+        met += 1;
+        assert!(
+            page.contains(&format!("\"flotte.{id}\"")),
+            "flotte.{id} in the page"
+        );
+        let key = if id == "account_not_deleted" {
+            "flotte-ui-delete-account-failed".to_string()
+        } else {
+            format!("flotte-ui-error-flotte-{id}")
+        };
+        for t in texts {
+            assert!(
+                t.lines().any(|l| l.starts_with(&format!("{key} = "))),
+                "{key}"
+            );
+        }
+    }
+    assert!(met > 20, "{met}");
+}
+
 /// The operations as `i3cm/module.ts` declares them match the table the code dispatches on, and
 /// the expected typecat warnings are exactly the operations that impersonate a carrier with
 /// `grant` and lack `humanOnly` (the part that can be checked without the kernel).

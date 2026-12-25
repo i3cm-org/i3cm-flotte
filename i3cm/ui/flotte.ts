@@ -350,6 +350,10 @@ const PANE_ERRORS = [
 const MODULE_ERRORS = [
   "flotte.session_busy", "flotte.no_account", "flotte.fleet_not_running", "flotte.enroll_pending",
   "flotte.no_code", "flotte.bad_starter", "flotte.foreign_account", "flotte.invited_agent",
+  "flotte.agent_removed", "flotte.bad_drone", "flotte.bad_name", "flotte.drone_outdated",
+  "flotte.fleet_not_empty", "flotte.fleet_retired", "flotte.human_required", "flotte.inconsistent",
+  "flotte.input_pending", "flotte.job_pending", "flotte.name_taken", "flotte.no_slot",
+  "flotte.session_not_running", "flotte.session_running", "flotte.unknown_profile",
 ];
 
 /** Reasons of `flotte.bad_account` with a text of their own. */
@@ -452,7 +456,12 @@ export function link(id: string, text: string = id): HTMLElement | string {
 }
 
 abstract class FlottePage extends I3cmElement {
-  protected note: HTMLElement = el("div", { class: "flotte-note", role: "status" });
+  /** What became of the last action. It stays in sight while the page scrolls below it: the button
+   * may be far down a long list. */
+  protected note: HTMLElement = el("div", {
+    class: "flotte-note", role: "status", "aria-live": "polite", "aria-atomic": "true",
+    style: "position:sticky;top:0;z-index:2;background:var(--colorNeutralBackground1,Canvas);color:var(--colorNeutralForeground1,CanvasText)",
+  });
   protected data: Overview | null = null;
   private loaded = false;
 
@@ -504,17 +513,23 @@ abstract class FlottePage extends I3cmElement {
       } else if (e.error_id === "flotte.bad_parameters") {
         text = reason === "memberTaken"
           ? this.t("flotte-ui-error-flotte-bad_parameters-memberTaken")
-          : [this.t("flotte-ui-error-flotte-bad_parameters"), e.description].filter((x) => !!x).join(" ");
+          : `${this.t("flotte-ui-error-flotte-bad_parameters")}${typeof params.parameter === "string" ? ` (${params.parameter})` : ""}`;
       } else if (e.error_id === "flotte.bad_account") {
         if (reason && BAD_ACCOUNT_REASONS.includes(reason)) text = this.t(`flotte-ui-error-flotte-bad_account-${reason}`);
         else if (reason) text = `${this.t("flotte-ui-error-flotte-bad_account")} (${reason})`;
-        else text = [this.t("flotte-ui-error-flotte-bad_account"), e.description].filter((x) => !!x).join(" ");
+        else text = this.t("flotte-ui-error-flotte-bad_account");
+      } else if (e.error_id === "rights.denied" && !pane) {
+        text = this.t("flotte-ui-error-no-right");
       } else {
-        text = e.error_id && PANE_ERRORS.includes(e.error_id) && (pane || e.error_id !== "rights.denied")
+        text = e.error_id && PANE_ERRORS.includes(e.error_id)
           ? this.t(`flotte-ui-error-${e.error_id.replace(".", "-")}`)
           : [e.description, e.hint].filter((x) => !!x).join(" ");
       }
     }
+    this.refused(text);
+  }
+
+  private refused(text: HTMLElement | string): void {
     this.note.replaceChildren(el("strong", {}, this.t("flotte-ui-error")), ": ", text);
   }
 
@@ -524,9 +539,11 @@ abstract class FlottePage extends I3cmElement {
     try {
       const answer = await this.op<T>(name, params);
       this.note.replaceChildren();
-      after?.(answer);
       this.changed();
+      // the notice comes last: rendering puts the note into the page anew, and a reader of the page
+      // hears only what changes in it afterwards
       await this.reload();
+      after?.(answer);
     } catch (e) {
       this.fail(e);
     }

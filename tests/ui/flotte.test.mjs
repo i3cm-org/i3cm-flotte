@@ -422,7 +422,9 @@ test("manage fleets: a missing right or any other refusal shows no way out", asy
     click(find(p, "data-do", op === "linkAccount" ? "link" : "remove"));
     await settle(); await settle();
     const note = p.querySelector(".flotte-note");
-    assert.match(note.textContent, new RegExp(body.description), `${op} ${body.error_id}: the message`);
+    const own = { "rights.denied": "flotte-ui-error-no-right", "flotte.bad_account": "flotte-ui-error-flotte-bad_account" }[body.error_id];
+    assert.match(note.textContent, new RegExp(own ?? body.description), `${op} ${body.error_id}: the message`);
+    if (own) assert.doesNotMatch(note.textContent, new RegExp(body.description), "no text of the server beside the page's own");
     assert.equal(note.querySelector(".flotte-way-out"), null, `${op} ${body.error_id}: no way out`);
     assert.doesNotMatch(note.textContent, /flotte-ui-delete-account-failed|flotte-ui-error-rights-denied/, `${op} ${body.error_id}`);
   }
@@ -472,6 +474,23 @@ test("a stop refused to an invited agent says who can stop the session", async (
   const note = p.querySelector(".flotte-note").textContent;
   assert.match(note, /flotte-ui-error-flotte-invited_agent/);
   assert.doesNotMatch(note, /raw/);
+});
+
+test("a message stays in sight, is read out, and names the parameter in the page's own words", async () => {
+  const { p } = page({
+    "POST /v1/modules/flotte/ops/overview": { body: overview(agent({})) },
+    "POST /v1/modules/flotte/ops/stopSession": { status: 422, body: { error_id: "flotte.bad_parameters", description: "raw", hint: "raw hint", params: { parameter: "agent" } } },
+  });
+  await settle(); await settle();
+  click(find(p, "data-agent", A1));
+  click(find(p, "data-do", "stop"));
+  await settle(); await settle();
+  const note = p.querySelector(".flotte-note");
+  assert.match(note.getAttribute("style"), /position:sticky;top:0/);
+  assert.equal(note.getAttribute("role"), "status");
+  assert.equal(note.getAttribute("aria-live"), "polite");
+  assert.match(note.textContent, /flotte-ui-error-flotte-bad_parameters \(agent\)/);
+  assert.doesNotMatch(note.textContent, /raw/);
 });
 
 test("every error id of the pane routes has its own text", async () => {
