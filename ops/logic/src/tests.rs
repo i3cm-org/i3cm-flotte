@@ -10156,6 +10156,28 @@ fn an_unreadable_list_ends_no_right() {
     assert_eq!(ok(t.k.run_schedule("endRights"))["rightsEnded"], json!(1));
 }
 
+/// While the removal of an agent waits, the schedule leaves its rights alone: they end with its room,
+/// and the drone may hold the session.
+#[test]
+fn rights_of_an_agent_being_removed_end_with_its_room() {
+    let t = T::new();
+    ok(t.k.call(
+        &t.admin,
+        "removeAgent",
+        json!({ "agent": t.agent }),
+        Via::Request,
+    ));
+    stray(&t, "flotte:paneWriter", &t.k.person("lost"));
+    stray(&t, "flotte:agent", &t.k.agent_account("x"));
+    let from = t.order_count();
+    let r = ok(t.k.run_schedule("endRights"));
+    assert_eq!(
+        (&r["rightsEnded"], &r["objectsLeft"]),
+        (&json!(0), &json!(0))
+    );
+    assert_eq!(t.order_count(), from);
+}
+
 /// The schedule and the operations that give rights, each overtaken by the other: whoever comes
 /// second is told so, no valid right ends, and what was left behind is gone in the end.
 #[test]
