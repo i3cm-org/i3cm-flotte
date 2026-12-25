@@ -235,5 +235,6 @@ flotte-ui-error-flotte-session_not_running = Die Sitzung läuft nicht.
 flotte-ui-error-flotte-session_running = Die Sitzung läuft oder startet gerade.
 flotte-ui-error-flotte-unknown_profile = Die Drohne der Flotte bietet dieses Startprofil nicht. Die Profile sind bekannt, sobald die Drohne einmal gestartet ist.
 flotte-ui-account-id = Die ID des Kontos eingeben (Form 00000000-0000-4000-8000-000000000000), nicht den Anmeldenamen.
-flotte-ui-screen-no-right = Ihnen fehlt das Recht, das Bild dieses Agenten zu sehen. Wer die Sitzung gestartet hat, kann es mit Ihnen teilen.
+flotte-ui-screen-no-right = Ihnen fehlt das Recht, das Bild dieses Agenten zu sehen.
+flotte-ui-screen-ask = Wer die Sitzung gestartet hat, kann es mit Ihnen teilen.
 flotte-ui-mode-owner = Hat die Sitzung gestartet; endet mit ihr

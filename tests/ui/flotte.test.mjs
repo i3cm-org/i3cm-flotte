@@ -516,6 +516,20 @@ test("whoever started the session keeps the right as long as it runs: no button 
   assert.equal(api.calls.find((c) => c.path === "/v1/modules/flotte/ops/unsharePane").body.to, READER);
 });
 
+test("who may pass the pane on without seeing the screen gets the form; the hint shows only where it helps", async () => {
+  for (const [state, canShare, hint] of [["running", false, true], ["stopped", false, false], ["exited", false, false], ["running", true, false]]) {
+    const { p } = page({ "POST /v1/modules/flotte/ops/overview": { body: overview(withSession(state, { canShare })) } });
+    await settle(); await settle();
+    click(find(p, "data-agent", A1));
+    const text = p.querySelector(".flotte-no-screen").textContent;
+    assert.match(text, /^flotte-ui-screen-no-right/);
+    assert.equal(/flotte-ui-screen-ask/.test(text), hint, `${state}, ${canShare}`);
+    assert.equal(!!find(p, "data-do", "share"), canShare);
+  }
+  const fs = await import("node:fs");
+  for (const lang of ["en", "de"]) assert.match(fs.readFileSync(`i3cm/i18n/${lang}.ftl`, "utf8"), /^flotte-ui-screen-ask = /m);
+});
+
 test("the texts of a tile stand apart", async () => {
   const { p } = page({ "POST /v1/modules/flotte/ops/overview": { body: overview(agent({})) } });
   await settle(); await settle();

@@ -708,7 +708,10 @@ export class FlotteMain extends FlottePage {
           : el("button", { type: "button", "data-do": "stop", onclick: () => void this.act("stopSession", { agent: a.id }) }, this.t("flotte-ui-stop"))));
     }
     if (!a.canScreen) {
-      box.append(el("p", { class: "flotte-no-screen" }, this.t("flotte-ui-screen-no-right")));
+      // the hint only where it helps: somebody started the session, and the caller cannot share it themselves
+      const ask = !startable && !a.canShare;
+      box.append(el("p", { class: "flotte-no-screen" }, this.t("flotte-ui-screen-no-right"), ask ? ` ${this.t("flotte-ui-screen-ask")}` : ""));
+      if (a.canShare) box.append(this.share(a));
       return box;
     }
     if (!a.account) {
