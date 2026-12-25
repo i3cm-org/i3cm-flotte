@@ -66,9 +66,12 @@ both operations answer `flotte.bad_drone` or `flotte.bad_account`, which never s
   to whoever may type it shows the command lines to copy, with the agent account's id and never a
   token. The kernel accepts at most 1,024 characters, the module no control characters; the drone
   types the input only within 30 s of the request.
-- **Whoever starts a session** holds `paneOwner` for that run. When the session is stopped, every
+- **Whoever starts a session** holds `paneOwner` for that run. When somebody stops the session, every
   pane profile of the run ends; when the program merely exits, they stay until the next stop or
-  start.
+  start. They stay as well when the session ends with its pane host, because that was stopped or replaced.
+  The session is `stopped` then without a stop, and since a stopped session cannot be stopped again, the next start ends
+  them. Until then whoever may share the pane sees them at the session, and typing is refused
+  (`flotte.session_not_running`): nothing runs.
 - **Passing a pane on:** the holder of `paneOwner`, if a person, shares it with other people, to
   read or to write (mode `read` or `write`), and ends the sharing again. Agent accounts cannot
   receive a share. Someone who holds only a pane profile sees the shared session on the page

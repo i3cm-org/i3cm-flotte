@@ -56,6 +56,10 @@ A refused installation changes nothing: the version installed before goes on run
    i3cm-server module install flotte-0.8.1.tar.gz
    ```
 
+   **When you change from unsigned to signed packages,** install `tasks` anew from its signed package too.
+   Once the kernel no longer allows unsigned packages, an unsigned `tasks` stays out (`module.untrusted`), and
+   flotte with it, because it requires `tasks`.
+
 ## When the module is not loaded
 
 Whoever goes back to an older kernel leaves flotte 0.8.1 in the modules directory. A kernel from
