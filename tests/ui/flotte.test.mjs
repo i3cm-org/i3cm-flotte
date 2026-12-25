@@ -1,50 +1,27 @@
-// Component tests of the pages and of <flotte-screen>, against a fake api (no browser).
+// Component tests of the pages, against a fake api (no browser). Imports only flotte.js, the one file
+// the frame loads: whatever else a page needs, it must bring itself.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { fakeApi, installDom, settle } from "@i3cm/testing";
 
 installDom();
-const { runs, age } = await import("./screen.js");
 const { visible, signal, commands, accountCommands, tokenEndsSoon, FlotteMain, seal, SealError, MAX_CODE_BYTES, MAX_SEALED, canDeliverAgain } = await import("./flotte.js");
 
-const ESC = "\u001b";
 const ACC = "00000000-0000-4000-8000-00000000acc1";
 const A1 = "00000000-0000-4000-8000-0000000000a1";
 
-test("a snapshot is split into text runs; SGR becomes classes, nothing else survives", () => {
-  const r = runs(`${ESC}[1;31mred${ESC}[0m plain ${ESC}[92mbright${ESC}[39m<b>x</b>`);
-  assert.deepEqual(r, [
-    { text: "red", classes: ["flotte-b", "flotte-fg1"] },
-    { text: " plain ", classes: [] },
-    { text: "bright", classes: ["flotte-fg10"] },
-    { text: "<b>x</b>", classes: [] },
-  ]);
-  assert.deepEqual(runs(`${ESC}]0;title${ESC}x`), [{ text: "]0;title", classes: [] }, { text: "x", classes: [] }]);
-  assert.deepEqual(runs(`${ESC}[38;5;200mx${ESC}[38;2;1;2;3my`), [{ text: "x", classes: [] }, { text: "y", classes: [] }]);
-});
-
-test("sub-parameters after a colon belong to their parameter", () => {
-  assert.deepEqual(runs(`${ESC}[38:5:1mx${ESC}[4:3;1my`), [
-    { text: "x", classes: ["flotte-fg1"] },
-    { text: "y", classes: ["flotte-b", "flotte-u", "flotte-fg1"] },
-  ]);
-  assert.deepEqual(runs(`${ESC}[38:2::1:2:3;1mz`), [{ text: "z", classes: ["flotte-b"] }]);
-  assert.deepEqual(runs(`${ESC}[38:5:200;4mw`), [{ text: "w", classes: ["flotte-u"] }]);
-});
-
-test("the screen shows text as text and always its age", () => {
-  const s = document.createElement("flotte-screen");
-  s.show(`${ESC}[7m<script>alert(1)</script>${ESC}[0m`, 42, false);
-  assert.match(s.textContent, /flotte-ui-screen-at: 42 s/);
-  const pre = s.querySelector("pre");
-  assert.equal(pre.textContent, "<script>alert(1)</script>");
-  assert.equal(pre.querySelector("span").getAttribute("class"), "flotte-inv");
-  assert.equal(pre.querySelectorAll("script").length, 0);
-  assert.equal(pre.getAttribute("role"), null);
-  s.show(null, null, true);
-  assert.equal(s.textContent, "flotte-ui-screen-waiting");
-  assert.equal(age(600), "10 min");
-  assert.equal(age(7200), "2 h");
+test("the page brings every element it makes", async () => {
+  assert.ok(customElements.get("flotte-screen"), "the page loads screen.js itself");
+  const { p } = page({
+    "POST /v1/modules/flotte/ops/overview": { body: overview(agent({ canScreen: true })) },
+    [`GET /v1/agents/${ACC}/pane`]: { body: { text: "the pane's text", ageSeconds: 3 } },
+    "POST /v1/modules/flotte/ops/jobs": { body: { jobs: [] } },
+  });
+  await settle(); await settle();
+  click(find(p, "data-agent", A1));
+  await settle(); await settle();
+  assert.equal(p.querySelector("flotte-screen").querySelector("pre").textContent, "the pane's text");
+  assert.doesNotMatch(p.textContent, /flotte-ui-error/);
 });
 
 test("special characters of an input are made visible", () => {

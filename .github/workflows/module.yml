@@ -88,10 +88,16 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-      - name: Component tests
+      - name: Component tests, against the browser code as the package carries it
+        env:
+          TASKS_URL: https://github.com/i3cm-org/i3cm-tasks/releases/download/v0.7.0-alpha.11/tasks-0.7.0-alpha.11.tar.gz
+          TASKS_SHA256: 1dbbc0d0c70160b684bdf82280664aa1dcfd272a7f1182db43db2c8b2c94126a
         run: |
           (cd .i3cm-kernel/tools/typecat && npm ci --no-audit --no-fund)
-          node tests/ui/run.mjs .i3cm-kernel
+          f="$RUNNER_TEMP/$(basename "$TASKS_URL")"
+          curl -fsSL --proto '=https' -o "$f" "$TASKS_URL"
+          echo "$TASKS_SHA256  $f" | sha256sum -c -
+          node tests/ui/run.mjs .i3cm-kernel "$f"
 
   typecat:
     # typecat against the kernel of KERNEL_REF, with the tasks package. Errors listed in tests/typecat/expected-errors.txt
@@ -172,7 +178,8 @@ jobs:
           node tests/catalog/check.mjs "$RUNNER_TEMP/catalog.json"
 
   package:
-    # The package as the release packs it carries nothing of the test modules under tests/, and the
+    # The package as the release packs it carries nothing of the test modules under tests/, every
+    # file of its browser code is loaded by a page and every element defined there, and the
     # rights of the profile flotte:agent are exactly the listed ones (tests/package/check.mjs).
     name: package
     # public repository: GitHub-hosted runners only, never the self-hosted ones
@@ -188,7 +195,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-      - name: Package contents and agent rights
+      - name: Package contents, browser code and agent rights
         env:
           TASKS_URL: https://github.com/i3cm-org/i3cm-tasks/releases/download/v0.7.0-alpha.11/tasks-0.7.0-alpha.11.tar.gz
           TASKS_SHA256: 1dbbc0d0c70160b684bdf82280664aa1dcfd272a7f1182db43db2c8b2c94126a

@@ -21,7 +21,9 @@
 // Everything goes through the module's operations and the kernel's snapshot route; the server
 // checks every call. Texts from the pane are shown as text, never as markup.
 import { I3cmElement, ApiError, el, objectHref } from "@i3cm/ui";
-import { FlotteScreen } from "./screen.ts";
+// for its effect: it defines <flotte-screen>. An import of the type alone is dropped by the translation.
+import "./screen.ts";
+import type { FlotteScreen } from "./screen.ts";
 
 export interface SessionView {
   id: string;
