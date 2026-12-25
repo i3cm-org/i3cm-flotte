@@ -15,7 +15,8 @@
 # tests/typecat/expected-errors.txt (none) and only the warnings listed in
 # tests/typecat/expected-warnings.txt; on a tag it must pass without errors. The job `catalog`
 # checks that the module's writes of tasks:Task name exactly the attributes and ends of the
-# pinned tasks catalog.
+# pinned tasks catalog. The job `features` checks that this kernel names every feature the module
+# needs; it fails while KERNEL_REF names a kernel without `pane-typed`.
 name: module
 
 on:

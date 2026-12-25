@@ -731,7 +731,11 @@ that pass through the module keep theirs (`403 agent.token_required`, for exampl
 Tests run in CI only: `.github/workflows/module.yml` (logic, component and UI tests; typecat and
 the UI tests against the kernel commit whose WIT the component is built with, typecat with the package of `tasks` 0.7.0-alpha.11; the jobs
 `catalog` and `package`), `drone.yml` (drone image with its
-integration tests), `test-image.yml` (pane host). The job `catalog` builds the catalog with `tasks`
+integration tests), `test-image.yml` (pane host). Every job of `module.yml` uses the one kernel
+commit `KERNEL_REF` at its top names: the job `kernel` checks that `ops/wit/module.wit` is that
+kernel's, the job `features` that it names the features the module needs
+(`module-transactions`, `pane-typed`). A newer kernel is one change there, with its WIT copied
+alongside. The job `catalog` builds the catalog with `tasks`
 and checks that the module's writes of `tasks:Task` name exactly the attributes and ends of that
 pinned catalog (`tests/catalog/check.mjs`). The job `package` packs the module as the release
 does and fails if the package carries any file of `tests/modules/` or names the test module, and
