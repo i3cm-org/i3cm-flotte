@@ -1,9 +1,10 @@
 # The module `flotte`: profiles and rights
 
-> **Version 0.8.1, before 1.0.** The module needs kernel 0.13.0-alpha.2 or later with the
+> **Version 0.8.2, before 1.0.** The module needs kernel 0.13.0-alpha.2 or later with the
 > features `module-transactions` and `pane-typed`
 > ([installing the module](../operator/module-install.md)), and the module `tasks`
 > 0.7.0-alpha.11 or newer. What changed, and how to upgrade:
+> [../release-notes/0.8.2.md](../release-notes/0.8.2.md) (from 0.8.1),
 > [../release-notes/0.8.1.md](../release-notes/0.8.1.md) (from 0.8.0),
 > [../release-notes/0.8.0.md](../release-notes/0.8.0.md) (from 0.7).
 
@@ -292,16 +293,19 @@ tenant administrator resumes it; the module cannot. While `tick` rests, jobs do 
 
 ### Size of an installation
 
-**From about 150 to 200 agents on one installation it gets tight.** The pages and the schedules read
-all agents, and the kernel gives a call ten seconds. In a test with 174 agents the overview took about five
-seconds at rest and ran out of time while much was being written; with 302 agents it took about eight
-([figures](../release-notes/0.8.1.md#known-limits)). You notice it so:
+**Up to about 175 agents on one installation no run failed in the test. Be careful above that; about 300 are too
+many.** The schedules read all agents, and the kernel gives a call ten seconds. The schedules set the limit, no longer
+the pages: with 302 agents the overview took a tenant administrator about three seconds. Sizes between 174 and
+302 agents were not measured ([figures](../release-notes/0.8.2.md#known-limits)). You notice it so:
 
-- The pages "Fleets" and "Manage fleets" open slowly or show nothing (`module.timeout`).
-- `tick` and `syncTasks` leave objects for later runs, in the test already with 174 agents under constant writing.
-- With more agents they fail with `flotte.schedule_slow` and rest after three failed runs in a row: in the test
-  `syncTasks` first at about 250 agents and `tick` at just under 300 (both numbers calculated, not counted). Jobs do
-  not age then until a tenant administrator resumes `tick` (above), and it rests again if reading still takes too long.
+- `tick` leaves objects for later runs (`deferred`), in the test already with 174 agents.
+- With more agents `tick` fails with `flotte.schedule_slow`, and rests after three failed runs in a row: with 302
+  agents 9 of 19 runs failed. Jobs do not age then until a tenant administrator resumes `tick` (above), and it rests
+  again if reading still takes too long.
+- `syncTasks` and `syncAccountTasks` fail in the same way. With 302 agents `syncTasks` still ran while no task was
+  due; with 313 agents and two tasks due most of its runs failed.
+- `endRights` ends nothing and answers `rightsError: "too_slow"` (above). The kernel does not count that as a failure:
+  the schedule does not rest and no page warns. Look at the answers of its last runs.
 
 ### An older `tasks`
 
