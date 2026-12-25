@@ -5,6 +5,9 @@
 // `role` and `description` empty (EMPTY_ATTRS in ops/logic/src/tasks.rs), and the detach unlinks
 // every end of the task first (ENDS). Both lists must be the type as the catalog has it; the unit
 // tests check the names of the job parts against the same lists.
+//
+// And what the search finds: the text of a snapshot is in no index, a session is found by the name
+// of its agent, and the search in the frame's header knows fleets and agents, nothing else.
 import fs from "node:fs";
 import path from "node:path";
 
@@ -37,5 +40,15 @@ for (const [name, want] of [["EMPTY_ATTRS", attributes], ["ENDS", ends]]) {
   const unknown = [...have].filter((x) => !want.has(x)).sort();
   if (missing.length || unknown.length) fail(`${name}: missing ${JSON.stringify(missing)}, unknown ${JSON.stringify(unknown)}`);
 }
+
+const screen = (catalog.textTypes ?? []).find((t) => t.name === "flotte:screen");
+if (!screen) fail("the text flotte:screen is not in the catalog");
+else if (screen.search !== false) fail("the text flotte:screen is in the search index");
+for (const lang of ["de", "en"]) {
+  const name = fs.readFileSync(path.join(repo, `i3cm/i18n/${lang}.ftl`), "utf8").match(/^flotte-Session-name = (.*)$/m)?.[1] ?? "";
+  if (!name.includes("{ $agentName }")) fail(`${lang}: the display name of a session does not name its agent`);
+}
+const shown = (catalog.types ?? []).filter((t) => t.name.startsWith("flotte:") && t.defaultView).map((t) => t.name).sort();
+if (shown.join() !== "flotte:Agent,flotte:Fleet") fail(`default views: ${shown.join() || "none"}`);
 if (failed) process.exit(1);
-console.log("the writes of tasks:Task follow the catalog");
+console.log("the writes of tasks:Task and what the search finds follow the catalog");

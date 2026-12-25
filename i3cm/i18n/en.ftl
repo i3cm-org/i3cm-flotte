@@ -1,8 +1,18 @@
 flotte-Fleet-name = Fleet { $name }
 flotte-Fleet-description = A fleet drone with its pane host and slots for agents
+flotte-Fleet--view-description = Fleet of agents, { $state ->
+        [requested] requested
+        [running] running
+        [stopped] stopped
+       *[retired] retired
+    }
 flotte-Agent-name = { $name }
 flotte-Agent-description = An agent of a fleet with a fixed start profile
-flotte-Session-name = Session ({ $state })
+flotte-Agent--view-description = Agent of a fleet, { $state ->
+        [removing] being removed
+       *[active] active
+    }
+flotte-Session-name = Session { $agentName } ({ $state })
 flotte-Session-description = The session of an agent, the same object across runs
 flotte-Screen-name = Screen
 flotte-Screen-description = The last snapshot of a session's pane

@@ -1,9 +1,10 @@
-import { ns, indexed, unique, uniqueIn, texts, noFreeze, requires, retries, failureContext, Ref, DateTime, LocalDate, Enum, Int } from "@i3cm/lib";
+import { ns, indexed, unique, uniqueIn, texts, noSearch, defaultView, noFreeze, requires, retries, failureContext, Ref, DateTime, LocalDate, Enum, Int } from "@i3cm/lib";
 import { Account, AgentAccount, DroneAccount } from "@i3cm/base";
 
 /** A fleet: one fleet drone and its pane host, with a number of slots for agents. Lies in its own
- * room below `flotte`. Written only by the module. */
-@ns("flotte") @noFreeze
+ * room below `flotte`. Written only by the module. The default view (an icon and a line of text)
+ * lets the search in the frame's header find it by its name. */
+@ns("flotte") @noFreeze @defaultView({ icon: "fleet.svg" })
 export class Fleet {
   /** `[a-z0-9][a-z0-9-]{0,39}`, unique in the tenant. */
   @unique @indexed name!: string;
@@ -38,7 +39,7 @@ export class Fleet {
 
 /** An agent of a fleet: a name, a slot, a fixed start profile, and the agent account its pane is
  * routed by. Lies in the fleet's room. */
-@ns("flotte") @noFreeze @uniqueIn("room", "name")
+@ns("flotte") @noFreeze @uniqueIn("room", "name") @defaultView({ icon: "agent.svg" })
 export class Agent {
   @indexed name!: string;
   /** 0 to maxAgents − 1; never given out again while the agent is being removed. */
@@ -105,7 +106,8 @@ export class Session {
   /** The pane profiles the module assigned for this run, `<mode>:<account>:<assignment>`. */
   holders?: string[];
   /** The agent's name and its account's id, copied here for holders of a pane profile, who may
-   * read neither the agent nor the account. */
+   * read neither the agent nor the account. The name is part of the session's display name, which
+   * the kernel makes only for whoever reads the session. */
   agentName?: string;
   accountId?: string;
   agent!: Ref<Agent, "session", "0..1">;
@@ -119,8 +121,9 @@ export class Session {
 }
 
 /** The last snapshot of a session's pane, in the text `flotte:screen`; earlier ones are versions.
- * Read only by holders of a pane profile. Lies in the agent's room. */
-@ns("flotte") @noFreeze @texts("screen:text/plain")
+ * Read only by holders of a pane profile. Lies in the agent's room. `@noSearch`: a screen can show
+ * secrets, so the kernel's search index holds no second copy of its text. */
+@ns("flotte") @noFreeze @texts("screen:text/plain") @noSearch("screen")
 export class Screen {
   at?: DateTime;
   paneRef?: string;
