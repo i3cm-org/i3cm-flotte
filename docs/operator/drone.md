@@ -210,7 +210,9 @@ while the round lasts, the drone refreshes all locks it holds every 4 minutes). 
   not know counts as removed. Then it tells the module, which deletes the session and the agent.
 - **When someone else holds the agent** as the drone reports the removal, it keeps its lock and reports
   again after 1, 2, 4 and 8 s. Then it leaves the removal to a later round; this counts as no failed
-  attempt.
+  attempt. It does the same when the agent is written again and again (`version.changed`), but the
+  third such round of a removal, and each one after it, counts as a failed attempt, so that the reason
+  gets into the failure list. A conflict of a moment does not get there.
 - **When that fails** it reports the attempt to the kernel and lets go; it does not try again by
   itself. The kernel gives the removal out again after 60, 120, 240 and 480 s. After the fifth failed
   attempt, about 15 minutes, or at once when the pane host refuses the request as invalid, the
@@ -243,6 +245,7 @@ does not reach the kernel, or it ends in the middle of each removal. Look at the
 | `pane host could not remove the home` | the pane host's log: the file system of the homes, or tmux |
 | `pane host refused the removal` | versions of drone and pane host that do not fit together |
 | `module refused the report (grant.beyond_own)` | the home is gone, the kernel or the module refused to delete the session; the error id in brackets is the reason. A drone before 0.8.1 leaves it out, and so does this one when the answer has none; its log says more |
+| `module refused the report (version.changed)` | the home is gone, but for minutes something kept writing the agent, its session or its fleet each time the drone reported: look for a program that writes there all the time |
 | `the lock expired before the work was done` | the drone ended or hung during the removal |
 
 **A fleet whose drone never comes back** keeps its agents `removing`: nobody else can say that the

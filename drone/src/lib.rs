@@ -95,6 +95,9 @@ pub const KEYS_PUT_OFF_S: u32 = 20;
 pub const REPORT_PUT_OFF_S: u32 = 150;
 /// A report of a removal is made again after so many seconds each, while the drone holds the lock.
 pub const WIPE_REPORT_S: [u32; 4] = [1, 2, 4, 8];
+/// From this round on a removal whose report met `version.changed` to the end of the round counts as
+/// a failed attempt, so that the reason reaches the kernel's failure list. Rounds are a minute apart.
+pub const WIPE_OVERTAKEN_ROUNDS: u32 = 3;
 /// The filter of sessions whose agent is to be removed, as the lock names it.
 pub const WIPES_FILTER: &str = "@flotte:wipes";
 /// Removals carried out per reconcile, one after the other.
@@ -844,6 +847,8 @@ pub struct Drone {
     claims: Mutex<BTreeMap<Slot, PutOff>>,
     /// reports that met a held object
     reports: Mutex<BTreeMap<Slot, Remembered>>,
+    /// by session, the rounds in which a removal's report met `version.changed` to the end
+    wipes_overtaken: Mutex<BTreeMap<String, u32>>,
     /// one second of the waits for held objects (shorter in tests)
     second: Duration,
 }
@@ -1026,6 +1031,7 @@ impl Drone {
             wipe_refresh: WIPE_REFRESH_EVERY,
             claims: Mutex::new(BTreeMap::new()),
             reports: Mutex::new(BTreeMap::new()),
+            wipes_overtaken: Mutex::default(),
             second: Duration::from_secs(1),
         })
     }
@@ -1955,6 +1961,22 @@ impl Drone {
             std::thread::sleep(self.second * s);
             r = report();
         }
+        let rounds = {
+            let mut all = lock(&self.wipes_overtaken);
+            match &r {
+                Err(e) if overtaken(e) => {
+                    let n = all.entry(session.clone()).or_default();
+                    *n += 1;
+                    *n
+                }
+                // held by someone else: says nothing about the writing
+                Err(e) if others(e) => 0,
+                _ => {
+                    all.remove(session);
+                    0
+                }
+            }
+        };
         let e = match r {
             Ok(_) => {
                 log(&format!("removal {session}: done"));
@@ -1967,6 +1989,8 @@ impl Drone {
         match e.error_id() {
             // no removal hangs there any more
             "flotte.job_closed" => return Wiped::LeftAlone,
+            // written again and again for minutes: that is no passing conflict any more
+            _ if rounds >= WIPE_OVERTAKEN_ROUNDS => self.report_refused(g, &e),
             // still held: a later round removes the home, which is gone, and reports again
             _ if others(&e) => return Wiped::LeftAlone,
             // the drone's own lock ran out, which the kernel counted
@@ -2006,10 +2030,14 @@ impl Drone {
         });
         let path = format!("/v1/objects/{session}/fail");
         match self.with_token(|| self.client.post(&path, &body, None)) {
-            Ok(r) if r.body["failed"] == json!(true) => log(&format!(
-                "removal {session}: {}; failed for good, see the kernel's failure list",
-                f.message
-            )),
+            Ok(r) if r.body["failed"] == json!(true) => {
+                // tried again by a person, it starts anew
+                lock(&self.wipes_overtaken).remove(session);
+                log(&format!(
+                    "removal {session}: {}; failed for good, see the kernel's failure list",
+                    f.message
+                ));
+            }
             Ok(_) => log(&format!("removal {session}: {}", f.message)),
             Err(e) => {
                 log(&format!("removal {session}: {}: {e}", f.message));
@@ -2732,7 +2760,7 @@ mod tests {
         claim: Value,
         /// the session as it is read, when given
         objects: Option<Value>,
-        /// the next answers of `fail`; then a counted attempt
+        /// the next answers of `fail` (200: the attempt was the last one); then a counted attempt
         fails: Vec<(u16, &'static str)>,
         /// sessions cannot be read once a report came
         blind_after_report: bool,
@@ -2835,6 +2863,9 @@ mod tests {
             if line.ends_with("/fail") {
                 if !self.fails.is_empty() {
                     let (status, id) = self.fails.remove(0);
+                    if status == 200 {
+                        return (200, json!({ "attempts": 5, "failed": true }));
+                    }
                     return refused(status, id);
                 }
                 return (200, json!({ "attempts": 1, "failed": false }));
@@ -2972,6 +3003,7 @@ mod tests {
             wipe_refresh: WIPE_REFRESH_EVERY,
             claims: Mutex::new(BTreeMap::new()),
             reports: Mutex::new(BTreeMap::new()),
+            wipes_overtaken: Mutex::default(),
             second: Duration::from_secs(1),
         }
     }
@@ -3483,6 +3515,62 @@ mod tests {
                 "the agent is still there"
             );
         }
+    }
+
+    /// A removal whose report keeps being overtaken counts as a failed attempt from the third round
+    /// on, with the reason; one that is held never does, and a conflict that passes neither.
+    #[test]
+    fn a_removal_overtaken_round_after_round_tells_the_reason() {
+        // one round per answer list; how many attempts are counted after each
+        let rounds = |answers: &[&'static str], fails: Vec<(u16, &'static str)>| {
+            let (socket, _) = pane_host(vec![(200, ""); answers.len()], Duration::ZERO);
+            let (base, shared) = kernel(Script {
+                fails,
+                ..Script::default()
+            });
+            let d = quick(&base, &socket, &["s1"]);
+            let counted: Vec<usize> = answers
+                .iter()
+                .map(|a| {
+                    {
+                        let mut s = lock(&shared);
+                        s.due.push("s1".into());
+                        s.reports = match *a {
+                            "" => vec![],
+                            a => vec![(409, a); WIPE_REPORT_S.len() + 1],
+                        };
+                    }
+                    d.run_wipes();
+                    calls(&shared, "/fail").len()
+                })
+                .collect();
+            assert_eq!(
+                calls(&shared, "DELETE /v1/locks/lk-s1").len(),
+                answers.iter().filter(|a| !a.is_empty()).count(),
+                "each lock is given back once"
+            );
+            (counted, calls(&shared, "/fail"))
+        };
+        const V: &str = "version.changed";
+        const H: &str = "lock.held a1";
+        let (counted, fails) = rounds(&[V; 5], vec![]);
+        assert_eq!(counted, [0, 0, 1, 2, 3]);
+        assert_eq!(
+            fails[0].body["message"],
+            "module refused the report (version.changed)"
+        );
+        assert_eq!(fails[0].body["final"], false);
+        // failed for good and tried again by a person: counted anew
+        let (counted, _) = rounds(&[V; 6], vec![(200, "")]);
+        assert_eq!(counted, [0, 0, 1, 1, 1, 2]);
+        // held in between: not counted, nor forgotten
+        assert_eq!(rounds(&[V, H, V, H, V, H], vec![]).0, [0, 0, 0, 0, 1, 1]);
+        // held only, or over in time
+        assert_eq!(rounds(&[H; 6], vec![]).0, [0; 6]);
+        assert_eq!(rounds(&[V, V, ""], vec![]).0, [0; 3]);
+        // another refusal in between is an attempt of its own, and the rounds start anew
+        let (counted, _) = rounds(&[V, V, "grant.beyond_own", V, V, V], vec![]);
+        assert_eq!(counted, [0, 0, 1, 1, 1, 2]);
     }
 
     /// A report that meets a held session is made again with the same key and body, while the
