@@ -302,6 +302,13 @@ module that meets a `tasks` without `role` lets its task schedules write nothing
 Who holds `viewer` and `operator` per fleet is managed on the kernel's generic page "Profiles of
 flotte".
 
+**"Delete…" on the kernel's object page.** From v0.13.0-alpha.3 on the kernel offers it at a fleet, an
+agent and a session too. The module refuses it (`flotte.managed`): use "Remove" at the agent or "Retire" at
+the fleet, on the page "Manage fleets". The kernel refuses to delete the room of an agent while something
+lies in it (`room.not_empty`). The account of an agent can be deleted there: nobody can type at the
+agent then until it has a new one (see "An account deleted outside the module" under
+[Agent accounts](#agent-accounts)).
+
 ## Agent accounts
 
 Each agent gets an account of its own, so that its pane can be found and that it acts with its
