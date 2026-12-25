@@ -10071,11 +10071,12 @@ fn the_end_of_a_share_names_a_right_given_by_hand() {
     ok(t.keys(&t.op, "x"));
 }
 
-/// Rights left behind end one object a minute, and one that cannot end holds up no other: neither
-/// one that somebody keeps for good, which the kernel does not count as a failure, nor one that
-/// some module refuses, for which every third run only looks. The schedule never rests.
+/// Rights left behind end one object a minute. One that somebody keeps for good holds up no other:
+/// the kernel does not count that as a failure. One that some module refuses rests the schedule
+/// after three failures in a row; the rights left then stay, jobs age all the same, and once the
+/// cause is gone and the schedule is resumed, all end.
 #[test]
-fn a_right_that_cannot_end_holds_up_no_other() {
+fn a_right_that_cannot_end_rests_the_schedule_or_waits() {
     for refused in [true, false] {
         let t = T::new();
         let lost = t.k.person("lost");
@@ -10093,34 +10094,69 @@ fn a_right_that_cannot_end_holds_up_no_other() {
             };
             set.insert(id.clone());
         }
-        let mut most = 0;
+        let mut row = 0;
         for _ in 0..60 {
             let before = gone.iter().filter(|id| there(id)).count();
             let r = t.k.run_schedule("endRights");
             let after = gone.iter().filter(|id| there(id)).count();
             assert!(before - after <= 1, "one object a run");
-            if let Err(e) = r {
-                let e = error_id(&e);
+            if let Err(e) = &r {
+                let e = error_id(e);
                 assert_eq!(e, if refused { "some.hook" } else { "lock.held" });
             }
+            row = if refused && r.is_err() { row + 1 } else { 0 };
             let (state, failures) = t.k.generator("endRights");
-            assert_eq!(state, "active");
-            most = most.max(failures);
+            assert_eq!(failures, row);
+            assert_eq!(state, if row == 3 { "resting" } else { "active" });
             t.k.advance(60_000);
+            if state == "resting" {
+                break;
+            }
         }
-        assert_eq!(most, if refused { 2 } else { 0 });
-        assert!(gone[..2].iter().all(there) && !gone[2..].iter().any(there));
+        assert!(gone[..2].iter().all(there));
+        if refused {
+            assert_eq!(eid(t.k.run_schedule("endRights")), "generator.resting");
+            let ov = ok(t.k.call(&t.admin, "overview", json!({}), Via::Request));
+            let shown = ov["health"]["schedules"].as_array().unwrap();
+            assert!(
+                shown
+                    .iter()
+                    .any(|g| g["op"] == "endRights" && g["state"] == "resting")
+            );
+        } else {
+            assert!(!gone[2..].iter().any(there));
+        }
         // the jobs aged all the while
         let r = ok(t.k.schedule());
         assert_eq!((&r["changed"], &r["failed"]), (&json!(5), &json!(0)), "{r}");
         t.k.w.borrow_mut().undeletable.clear();
         t.k.w.borrow_mut().delete_locks.clear();
+        if refused {
+            t.k.resume("endRights");
+        }
         for _ in 0..10 {
             t.k.advance(60_000);
             ok(t.k.run_schedule("endRights"));
         }
         assert!(!gone.iter().any(there));
     }
+}
+
+/// A run that meets a lock leaves the count of failures as it was.
+#[test]
+fn a_lock_neither_adds_a_failure_nor_forgets_one() {
+    let t = T::new();
+    let id = stray(&t, "flotte:paneWriter", &t.k.person("lost"));
+    t.k.w.borrow_mut().undeletable = [id.clone()].into();
+    assert_eq!(eid(t.k.run_schedule("endRights")), "some.hook");
+    assert_eq!(t.k.generator("endRights").1, 1);
+    t.k.w.borrow_mut().undeletable.clear();
+    t.k.w.borrow_mut().delete_locks = [id.clone()].into();
+    assert_eq!(eid(t.k.run_schedule("endRights")), "lock.held");
+    assert_eq!(t.k.generator("endRights").1, 1);
+    t.k.w.borrow_mut().delete_locks.clear();
+    assert_eq!(ok(t.k.run_schedule("endRights"))["rightsEnded"], json!(1));
+    assert_eq!(t.k.generator("endRights").1, 0);
 }
 
 /// When the assignments cannot be read, the run writes nothing and says why.

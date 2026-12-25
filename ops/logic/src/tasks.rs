@@ -379,18 +379,13 @@ pub fn carrier_runs(h: &dyn Host, op: &str) -> bool {
 
 /// A text the kernel keeps of the module's generator `schedule:<op>`.
 fn schedule_text(h: &dyn Host, op: &str, key: &str) -> Option<String> {
-    schedule_value(h, op, key)?.as_str().map(String::from)
-}
-
-/// What the kernel keeps of that generator under `key`.
-pub fn schedule_value(h: &dyn Host, op: &str, key: &str) -> Option<Value> {
     let name = format!("schedule:{op}");
     h.generator(&json!({ "action": "list" }))
         .ok()?
         .as_array()?
         .iter()
         .find(|g| g.get("name").and_then(Value::as_str) == Some(name.as_str()))
-        .and_then(|g| g.get(key).cloned())
+        .and_then(|g| g.get(key).and_then(Value::as_str).map(String::from))
 }
 
 /// The counts of a run, as its answer gives them.

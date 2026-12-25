@@ -3162,8 +3162,8 @@ impl Work for TickWork {
 /// one takes the whole run with it. So this is a schedule of its own, apart from `tick`, and a run
 /// writes one object, in one order: the object first, in the version its rights were judged by, as
 /// every operation does that gives such a right. Which one, chance decides anew each minute, so that
-/// one that always fails holds up no other. After two failed runs in a row the next only looks: a
-/// third would let the kernel rest the schedule.
+/// others get their turn beside one that fails. After three failed runs in a row the kernel rests the
+/// schedule; the rights still left then stay until a tenant administrator resumes it.
 pub fn end_rights(h: &dyn Host, p: &Value) -> Result<Value, String> {
     if !crate::tasks::carrier_runs(h, "endRights") {
         return Ok(json!({}));
@@ -3176,9 +3176,8 @@ pub fn end_rights(h: &dyn Host, p: &Value) -> Result<Value, String> {
         Ok(x) => x,
         Err(e) => return answer(0, 0, Some(error_id(&e))),
     };
-    let failures = crate::tasks::schedule_value(h, "endRights", "failures");
-    if found.is_empty() || failures.and_then(|f| f.as_u64()).unwrap_or(0) >= 2 {
-        return answer(0, found.len(), None);
+    if found.is_empty() {
+        return answer(0, 0, None);
     }
     // an order may wait five seconds for an object, and the kernel ends the run after ten
     if now(h)? - start >= crate::units::UNIT_START_MS {
@@ -3267,8 +3266,7 @@ fn session_strays(rights: &[PaneRight], s: &Value) -> Vec<Holder> {
     strays(rights, s, None)
 }
 
-/// One of `len` places by chance (splitmix64 of `n`), the same for the same `n`: a fixed round could
-/// go in step with the runs that only look, and never reach some.
+/// One of `len` places by chance (splitmix64 of `n`), the same for the same `n`.
 fn any_of(n: i64, len: usize) -> usize {
     let mut x = (n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);

@@ -466,9 +466,11 @@ judged by its id alone, and stays when the agent or fleet names none.
   the object first, which gives it a new version, then the deletions. The operations that give rights
   write the same object with the version they read, so one of the two gets `409 version.changed` and
   nothing of it stays; no valid right ends;
-- takes one by chance, anew each minute, so that one that always fails holds up no other. After two
-  failed runs in a row the next only looks: a third would let the kernel rest the schedule.
-  `lock.held`, `version.changed` and the like do not count as failures there.
+- takes one by chance, anew each minute, so that others get their turn beside one that fails.
+  `lock.held`, `version.changed` and the like do not count as failures in the kernel. After three
+  other failures in a row it rests the schedule, as it does every one. So a right that can never end
+  can rest it, and the rights still left then stay until a tenant administrator resumes it
+  ([Schedules](../tenant-admin/module.md#schedules)).
 
 Its answer: `rightsEnded`, `objectsLeft` (sessions, agents and fleets that still have such rights) and
 `rightsError`: why the assignments or objects could not be read (nothing is written then), or

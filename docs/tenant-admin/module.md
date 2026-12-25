@@ -78,7 +78,7 @@ both operations answer `flotte.bad_drone` or `flotte.bad_account`, which never s
   marked as assigned by hand. One assigned at the fleet's room or at a room above it, up to the root
   room, acts at every agent below, and the page does not list it: look for it in `GET /v1/assignments`.
 - **An agent profile given by hand.** `linkAccount` and `removeAgent` end every assignment of
-  `flotte:agent` at the agent's room, also one assigned by hand; `tick` ends only those the module made.
+  `flotte:agent` at the agent's room, also one assigned by hand; `endRights` ends only those the module made.
 - **The pane needs a registered agent account:** the kernel's pane routes find a session by its
   agent account, and only when the agent made that link itself. Without an account the detail
   says so; without a registration it says "not registered" and shows no pane.
@@ -252,20 +252,38 @@ write that session. A tenant administrator finds the answers of the last runs in
 `GET /v1/generators/<id>` (`created.result`): `deferred` (waits for the next run), `failed`,
 `firstError` (the first error id) and `noteFailed` (a fleet that could not be marked). `endRights` answers `rightsEnded`,
 `objectsLeft` (how many sessions, agents and fleets still have such rights) and `rightsError` (why it could
-not read them); a right it cannot end shows as a failed run with the error, for example `lock.held`,
-and is tried again. This does not put the schedule to rest and holds up no other right.
+not read them).
+
+**When `endRights` cannot end a right.** The pages do not name it.
+
+- Someone keeps a lock on the session, agent, fleet or assignment: the kernel does not count the run as
+  failed and writes no answer of it (`runs` has a gap for that minute). It is tried again, and the others end
+  meanwhile.
+- The kernel or a module refuses it for another reason: the run fails, with the error in `runs`. After
+  three failures in a row the schedule rests, and then **the other rights left behind stay too**, until a
+  tenant administrator removes the cause and resumes it. No right in use ends by this, and jobs age all the same.
+- `rightsError: "too_slow"`: on a very large installation reading takes so long that no time is left for an
+  order. The schedule then ends nothing, and does not rest; if reading takes over ten seconds, the
+  runs fail with `module.timeout`, and it rests.
+
+The script `leftovers.sh` in the [release notes of 0.8.0](../release-notes/0.8.0.md#finding-rights-left-behind)
+lists what is left. `unsharePane` for the person, or the next start or stop of the session, ends
+pane rights without the schedule.
 
 **A resting schedule.** After three failed runs in a row the kernel lets a schedule rest. A run fails
 as a whole when it can begin nothing (`flotte.schedule_slow`: reading takes too long), or when nothing
-works and no fleet can be marked (`flotte.schedule_failed`). Only a
-tenant administrator resumes it; the module cannot. While `tick` rests, jobs do not age; while a task schedule rests, tasks neither appear nor disappear.
+works and no fleet can be marked (`flotte.schedule_failed`); `endRights` when it cannot end the
+right it took (above). Only a
+tenant administrator resumes it; the module cannot. While `tick` rests, jobs do not age; while a task schedule rests, tasks neither appear nor disappear; while
+`endRights` rests, rights left behind stay.
 
 - **Seeing it:** the page "Manage fleets" shows a warning to fleet administrators, with the
   schedule's name and the generator's id: `Schedule <op> is resting after repeated failures. A
   tenant administrator resumes it (POST /v1/generators/<id>/resume).` A tenant administrator
   without a profile of the module finds the kernel's notice with `GET /v1/generators/notices`.
 - **Resuming it:** a tenant administrator calls `POST /v1/generators/<id>/resume`, after the
-  cause is removed (for example the module's account was switched off).
+  cause is removed (for example the module's account was switched off). The error is in `notice` and
+  `runs` of `GET /v1/generators/<id>`.
 
 **"tasks too old".** The module installs only next to a `tasks` that knows the attribute `role`: with
 an older one, such as the 0.6.0 bundled with kernel 0.12.8, the kernel refuses the package with

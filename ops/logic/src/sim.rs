@@ -2914,18 +2914,20 @@ impl Kernel {
     /// One run of a schedule of the module, as its carrier, counted as the kernel counts: a failed
     /// run adds one (a passing conflict, [`PASSING`], does not count, and after `order.retry` the
     /// kernel runs it once more at once), three in a row and the schedule rests; one that works sets the count back. A resting schedule does
-    /// not run (`generator.resting`).
+    /// not run (`generator.resting`). The kernel sets the count to 0 in the run's own order when it
+    /// begins, so module code sees 0 there; a failed run counts on from the committed value.
     pub fn run_schedule(&self, op: &str) -> Result<Value, String> {
-        let (carrier, state) = {
+        let (carrier, state, failures) = {
             let w = self.w.borrow();
             let Some(g) = w.generators.get(op) else {
                 return Err(err("generator.not_found", 404));
             };
-            (w.carrier.clone(), g.state.clone())
+            (w.carrier.clone(), g.state.clone(), g.failures)
         };
         if state == "resting" {
             return Err(err("generator.resting", 409));
         }
+        self.w.borrow_mut().generators.get_mut(op).unwrap().failures = 0;
         let params = json!({ "scheduled": crate::time::iso(self.now()) });
         let mut r = self.run(&carrier, op_def(op).unwrap(), &params);
         if r.as_ref()
@@ -2937,9 +2939,9 @@ impl Kernel {
         let g = w.generators.get_mut(op).unwrap();
         match &r {
             Ok(_) => g.failures = 0,
-            Err(e) if PASSING.contains(&crate::error_id(e).as_str()) => {}
+            Err(e) if PASSING.contains(&crate::error_id(e).as_str()) => g.failures = failures,
             Err(_) => {
-                g.failures += 1;
+                g.failures = failures + 1;
                 if g.failures >= 3 {
                     g.state = "resting".into();
                 }
