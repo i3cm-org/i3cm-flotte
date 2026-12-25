@@ -210,9 +210,21 @@ jobs:
           echo "$TASKS_SHA256  $f" | sha256sum -c -
           node tests/package/check.mjs .i3cm-kernel "$f"
 
+  notes:
+    # The script of the release notes 0.8.0 that lists rights left behind, run as it stands there
+    # against answers in the kernel's format (tests/notes).
+    name: release notes
+    # public repository: GitHub-hosted runners only, never the self-hosted ones
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The script tells valid rights from those left behind
+        run: python3 -I tests/notes/test_leftovers.py
+
   release:
     # only for a version tag, and only once every check of the run has passed
-    needs: [kernel, ci, ui, typecat, features, catalog, package]
+    needs: [kernel, ci, ui, typecat, features, catalog, package, notes]
     if: github.ref_type == 'tag' && github.event_name == 'push'
     uses: i3cm-org/.github/.github/workflows/release.yml@b52aea1ae3a13e04781df6f322322d20a4ed99de
     permissions:
