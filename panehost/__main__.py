@@ -10,7 +10,7 @@ import signal
 import sys
 
 from . import __version__
-from .panehost import DEFAULT_MAX_AGENTS, MAX_AGENTS_LIMIT, PaneHost, load_profiles, serve
+from .panehost import DEFAULT_MAX_AGENTS, MAX_AGENTS_LIMIT, PaneHost, Stop, load_profiles, serve
 
 # A Unix socket path has at most 107 bytes. The longest agent socket is
 # <homes>/<40 characters>/.i3cm-flotte/tmux.sock.
@@ -74,14 +74,15 @@ def main(argv: list[str] | None = None) -> int:
         profiles = load_profiles(args.profiles)
     except (OSError, ValueError) as exc:
         p.error(f"profiles: {exc}")
+    stop = Stop()
+    signal.signal(signal.SIGTERM, stop)
     try:
         host = PaneHost(args.homes.rstrip("/") or "/", profiles, tmux, max_agents=args.max_agents,
                         kernel=args.kernel, tenant=args.tenant)
     except (OSError, ValueError) as exc:
         p.error(f"settings: {exc}")
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     print(f"i3cm-flotte-panehost {__version__} on {args.socket}, at most {args.max_agents} agents", flush=True)
-    serve(args.socket, host, mode=args.socket_mode)
+    serve(args.socket, host, mode=args.socket_mode, stop=stop)
     return 0
 
 

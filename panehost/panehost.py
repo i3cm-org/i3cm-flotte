@@ -744,11 +744,34 @@ BUSY = (b"HTTP/1.0 503 Service Unavailable\r\nContent-Type: application/json\r\n
         b"Content-Length: " + str(len(_BUSY_BODY)).encode() + b"\r\nConnection: close\r\n\r\n" + _BUSY_BODY)
 
 
+POLL = 0.1  # seconds until an idle server sees that a stop was asked for
+
+
+class Stop:
+    """The handler of SIGTERM. It only takes a note, and the server ends between two requests.
+
+    An exception from a signal handler comes up wherever the main thread happens to be, also in
+    code that swallows it: the signal would be lost and the pane host would run on. The note is a
+    plain attribute, not a ``threading.Event``, whose lock a second signal could find taken.
+    """
+
+    asked = False
+
+    def __call__(self, *_signal) -> None:
+        self.asked = True
+
+
+class _Stopped(Exception):
+    """Leaves ``serve_forever`` after a stop was asked for."""
+
+
 class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
     request_queue_size = 64  # a burst of connections is accepted and answered, not refused by the kernel
 
-    def __init__(self, path: str, host: PaneHost, mode: int = 0o660, max_connections: int = MAX_CONNECTIONS):
+    def __init__(self, path: str, host: PaneHost, mode: int = 0o660, max_connections: int = MAX_CONNECTIONS,
+                 stop: Stop | None = None):
+        self._stop = stop or Stop()
         self._slots = threading.BoundedSemaphore(max_connections)
         handler = type("BoundHandler", (_Handler,), {"host": host})
         if os.path.lexists(path):
@@ -763,6 +786,11 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         os.chmod(path, mode)
         self.path = path
 
+    def service_actions(self):
+        # After every request, and at least every POLL seconds.
+        if self._stop.asked:
+            raise _Stopped
+
     def process_request(self, request, client_address):
         if not self._slots.acquire(blocking=False):
             # Over the limit: answer at once and close, never queue.
@@ -775,7 +803,9 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             return
         try:
             super().process_request(request, client_address)
-        except BaseException:
+        except Exception:
+            # The thread did not start. Anything else (an interrupt) can come after its start, and
+            # then the thread itself releases the slot.
             self._slots.release()
             raise
 
@@ -786,10 +816,12 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             self._slots.release()
 
 
-def serve(path: str, host: PaneHost, mode: int = 0o660) -> None:
-    srv = Server(path, host, mode=mode)
+def serve(path: str, host: PaneHost, mode: int = 0o660, stop: Stop | None = None) -> None:
+    srv = Server(path, host, mode=mode, stop=stop)
     try:
-        srv.serve_forever()
+        srv.serve_forever(poll_interval=POLL)
+    except _Stopped:
+        pass
     finally:
         srv.server_close()
         try:
@@ -798,4 +830,4 @@ def serve(path: str, host: PaneHost, mode: int = 0o660) -> None:
             pass
 
 
-__all__ = ["PaneHost", "Rejected", "Server", "load_profiles", "serve"]
+__all__ = ["PaneHost", "Rejected", "Server", "Stop", "load_profiles", "serve"]

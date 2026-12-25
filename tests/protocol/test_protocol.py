@@ -20,6 +20,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -376,6 +377,41 @@ class SlotRegistry(Base):
         self.assertEqual(self.ph.call("DELETE", "/v1/agents/stray")[0], 200)
         self.assertFalse(os.path.exists(os.path.join(self.ph.homes, "stray")))
         self.ph.start("stray", 0, "idle")
+
+
+class Ending(Base):
+    """SIGTERM ends the pane host, whatever it is doing."""
+
+    def test_right_after_an_answer(self):
+        for n in range(20):
+            with self.subTest(n=n):
+                self.assertEqual(self.ph.call("GET", "/v1/health")[0], 200)
+                self.ph.proc.terminate()
+                self.assertEqual(self.ph.proc.wait(5), 0)
+                self.assertFalse(os.path.exists(self.ph.socket))
+                self.ph._spawn()
+        self.assertNotIn("Traceback", self.ph.output())
+
+    def test_a_second_signal(self):
+        for _ in range(50):
+            if self.ph.proc.poll() is None:
+                self.ph.proc.terminate()
+        self.assertEqual(self.ph.proc.wait(5), 0)
+
+    def test_while_it_starts(self):
+        self.ph.proc.terminate()
+        self.ph.proc.wait(5)
+        for n in range(20):
+            with self.subTest(n=n):
+                proc = subprocess.Popen(self.ph.args, stdout=self.ph.log, stderr=subprocess.STDOUT, env=self.ph.env)
+                time.sleep(n * 0.01)
+                proc.terminate()
+                try:
+                    self.assertIn(proc.wait(5), (0, -signal.SIGTERM))
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
 
 
 class HomeDeletedBeside(Base):
