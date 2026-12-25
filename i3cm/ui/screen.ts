@@ -143,23 +143,36 @@ export class FlotteScreen extends I3cmElement {
   screen: string | null = null;
   ageSeconds: number | null = null;
   waiting = false;
+  /** When `ageSeconds` was told; the age goes on from there. */
+  private toldAt = 0;
+  private head: HTMLElement | null = null;
 
   show(screen: string | null, ageSeconds: number | null, waiting = false): void {
     this.screen = screen;
     this.ageSeconds = ageSeconds;
+    this.toldAt = Date.now();
     this.waiting = waiting;
     this.update();
   }
 
+  /** The line above the snapshot with its age by now; the snapshot itself is neither read nor drawn anew. */
+  aged(): void {
+    if (!this.head) return;
+    const passed = Math.max(0, Math.floor((Date.now() - this.toldAt) / 1000));
+    this.head.replaceChildren(`${this.t("flotte-ui-screen-at")}: ${age(this.ageSeconds === null ? null : this.ageSeconds + passed)}`,
+      this.waiting ? ` · ${this.t("flotte-ui-screen-waiting")}` : "");
+  }
+
   override update(): void {
     const head = el("div", { class: "flotte-screen-age" });
+    this.head = null;
     if (this.screen === null || this.screen === "") {
       head.append(this.t(this.waiting ? "flotte-ui-screen-waiting" : "flotte-ui-screen-none"));
       this.replaceChildren(head);
       return;
     }
-    head.append(`${this.t("flotte-ui-screen-at")}: ${age(this.ageSeconds)}`);
-    if (this.waiting) head.append(` · ${this.t("flotte-ui-screen-waiting")}`);
+    this.head = head;
+    this.aged();
     const pre = el("pre", { class: "flotte-screen-text" });
     for (const r of runs(this.screen)) {
       pre.append(r.classes.length ? el("span", { class: r.classes.join(" ") }, r.text) : r.text);

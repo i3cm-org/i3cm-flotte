@@ -422,6 +422,8 @@ const SCHEDULE_ERROR_MS = 5 * 60_000;
 const READS = ["overview"];
 /** How often the overview is read again, and how a new snapshot is waited for. */
 export const TICK_MS = 15_000;
+/** After this time a reading without an answer no longer keeps the regular one from starting anew. */
+export const READING_MS = 60_000;
 export const FOLLOW_MS = 2_000;
 export const FOLLOW_TIMES = 5;
 
@@ -518,8 +520,14 @@ abstract class FlottePage extends I3cmElement {
   });
   protected data: Overview | null = null;
   private loaded = false;
-  /** How many readings are under way. */
-  private readings = 0;
+  /** The number of the newest reading, the only one that is shown, and since when it is under way. */
+  private newest = 0;
+  private began: number | null = null;
+  /** Whether the note says that a reading failed: the next one that works takes it away. */
+  private unread = false;
+  /** The fields of the last render with the value each was drawn with, and the place of the open question. */
+  private fields: { field: HTMLInputElement | HTMLSelectElement; drawn: string }[] = [];
+  protected question: HTMLElement | null = null;
 
   override update(): void {
     if (this.loaded) return;
@@ -538,13 +546,31 @@ abstract class FlottePage extends I3cmElement {
 
   /** The regular reading. A page nobody sees reads nothing, and none begins while another is under way. */
   private async regular(): Promise<void> {
-    if (document.visibilityState === "hidden" || this.readings > 0 || !this.quiet()) return;
-    await this.reload(() => this.quiet());
+    if (document.visibilityState === "hidden") return;
+    this.passed();
+    const underWay = this.began !== null && Math.abs(Date.now() - this.began) < READING_MS;
+    if (!underWay && this.quiet()) await this.reload(() => this.quiet());
   }
 
-  /** Whether the regular reading may render now. */
-  protected quiet(): boolean {
-    return true;
+  /** What changes on the page with time alone, without a reading. */
+  protected passed(): void {}
+
+  /** Whether the regular reading may render now: it would take away what someone typed or chose, a
+   * pasted code among it, and an open question. */
+  private quiet(): boolean {
+    return !this.question && this.fields.every((f) => (f.field.value ?? "") === f.drawn);
+  }
+
+  /** Has the regular reading wait while the field has another value than it was drawn with. */
+  protected watched<T extends HTMLInputElement | HTMLSelectElement>(field: T): T {
+    this.fields.push({ field, drawn: field.value ?? "" });
+    return field;
+  }
+
+  /** The fields and the question of the last render go: the page is drawn anew. */
+  protected anew(): void {
+    this.fields = [];
+    this.question = null;
   }
 
   /** Calls an operation. One key for all repeats: the kernel runs it once at most. */
@@ -601,6 +627,7 @@ abstract class FlottePage extends I3cmElement {
   }
 
   private refused(text: HTMLElement | string): void {
+    this.unread = false;
     this.note.replaceChildren(el("strong", {}, this.t("flotte-ui-error")), ": ", text);
   }
 
@@ -623,6 +650,7 @@ abstract class FlottePage extends I3cmElement {
         return this.op<T>(name, params);
       });
       this.note.replaceChildren();
+      this.unread = false;
       this.changed();
       // the notice comes last: rendering puts the note into the page anew, and a reader of the page
       // hears only what changes in it afterwards
@@ -633,21 +661,28 @@ abstract class FlottePage extends I3cmElement {
     }
   }
 
-  /** Reads the overview and shows it. `may` is asked once the answer is there, as someone may have
-   * begun to type meanwhile: without it the answer, or the error, is dropped. */
+  /** Reads the overview and shows it. Whether it is shown is asked once the answer is there: only the
+   * newest reading is, never an older one whose answer comes later, and only if it `may`, as someone
+   * may have begun to type meanwhile. Otherwise the answer, or the error, is dropped. */
   async reload(may: () => boolean = () => true): Promise<void> {
-    this.readings++;
+    const n = ++this.newest;
+    this.began = Date.now();
+    const shown = () => n === this.newest && may();
     try {
       const data = await this.op<Overview>("overview", {});
-      if (!may()) return;
+      if (!shown()) return;
       this.data = data;
+      if (this.unread) this.note.replaceChildren();
+      this.unread = false;
       this.render();
     } catch (e) {
-      if (!may()) return;
+      if (!shown()) return;
       this.fail(e);
+      this.unread = true;
+      this.anew();
       this.replaceChildren(this.note);
     } finally {
-      this.readings--;
+      if (n === this.newest) this.began = null;
     }
   }
 
@@ -697,6 +732,7 @@ export class FlotteMain extends FlottePage {
   protected render(): void {
     const d = this.data;
     if (!d) return;
+    this.anew();
     const body = el("div", { class: "flotte-body" });
     const shared = d.shared ?? [];
     if (d.fleets.length === 0 && shared.length === 0) body.append(el("p", {}, this.t("flotte-ui-no-fleets")));
@@ -719,6 +755,11 @@ export class FlotteMain extends FlottePage {
     }
     const agent = this.agent();
     this.replaceChildren(this.note, body, ...(agent ? [this.detail(agent[0], agent[1])] : []));
+  }
+
+  /** The snapshots grow older. */
+  protected override passed(): void {
+    for (const s of this.screens.values()) s.aged();
   }
 
   private agent(): [FleetView | null, AgentView] | null {
@@ -858,10 +899,10 @@ export class FlotteMain extends FlottePage {
   }
 
   private share(a: AgentView): HTMLElement {
-    const to = el("input", { type: "text", "aria-label": this.t("flotte-ui-share-account") }) as HTMLInputElement;
-    const mode = el("select", { "aria-label": this.t("flotte-ui-share-mode") },
+    const to = this.watched(el("input", { type: "text", "aria-label": this.t("flotte-ui-share-account") }) as HTMLInputElement);
+    const mode = this.watched(el("select", { "aria-label": this.t("flotte-ui-share-mode") },
       el("option", { value: "read" }, this.t("flotte-ui-mode-read")),
-      el("option", { value: "write" }, this.t("flotte-ui-mode-write"))) as HTMLSelectElement;
+      el("option", { value: "write" }, this.t("flotte-ui-mode-write"))) as HTMLSelectElement);
     const list = el("ul", {});
     for (const h of a.session?.holders ?? []) {
       // the right of whoever started the session ends with the session, and with nothing else
@@ -882,16 +923,6 @@ export class FlotteMain extends FlottePage {
 // Page "Manage fleets"
 
 export class FlotteFleets extends FlottePage {
-  /** the text fields of the last render: while one holds text, the regular reading does not
-   * render (it would empty them, a pasted code among them) */
-  private fields: HTMLInputElement[] = [];
-  /** The place of the open question about an account; the regular reading waits for the answer. */
-  private question: HTMLElement | null = null;
-
-  protected override quiet(): boolean {
-    return !this.question && !this.fields.some((f) => !!f.value);
-  }
-
   /** Asks in the place `at` of the agent's row, with a button per choice and one to do nothing. With
    * the choice `keep` stands when to take it. `run` gets the choice. */
   private ask<C extends string>(at: HTMLElement, name: "remove" | "link", text: string, choices: C[], run: (choice: C) => void): void {
@@ -951,18 +982,15 @@ export class FlotteFleets extends FlottePage {
   }
 
   private field(label: string, attrs: Record<string, string> = {}): HTMLInputElement {
-    const f = el("input", { type: "text", "aria-label": label, ...attrs }) as HTMLInputElement;
-    this.fields.push(f);
-    return f;
+    return this.watched(el("input", { type: "text", "aria-label": label, ...attrs }) as HTMLInputElement);
   }
 
   protected render(): void {
     const d = this.data;
     if (!d) return;
-    this.fields = [];
-    this.question = null;
+    this.anew();
     const name = this.field(this.t("flotte-ui-fleet-name"));
-    const max = el("input", { type: "number", min: "1", max: "20", value: "10", "aria-label": this.t("flotte-ui-max-agents") }) as HTMLInputElement;
+    const max = this.field(this.t("flotte-ui-max-agents"), { type: "number", min: "1", max: "20", value: "10" });
     const create = el("section", { class: "flotte-create" }, el("h3", {}, this.t("flotte-ui-create-fleet")),
       el("label", {}, this.t("flotte-ui-fleet-name"), " ", name), el("label", {}, this.t("flotte-ui-max-agents"), " ", max),
       el("button", { type: "button", "data-do": "create", onclick: () => void this.act("createFleet", { name: name.value.trim(), maxAgents: Number(max.value) }) }, this.t("flotte-ui-create-fleet")));
@@ -993,6 +1021,7 @@ export class FlotteFleets extends FlottePage {
     const agentName = this.field(this.t("flotte-ui-agent-name"));
     const profile = el("select", { "aria-label": this.t("flotte-ui-profile") }) as HTMLSelectElement;
     for (const p of f.profiles) profile.append(el("option", { value: p }, p));
+    this.watched(profile);
     const retired = f.state === "retired";
     const box = el("section", { class: "flotte-fleet", "data-fleet": f.id },
       el("h3", {}, link(f.id, f.name), " · ", this.state("Fleet", f.state)),

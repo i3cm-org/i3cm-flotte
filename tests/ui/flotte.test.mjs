@@ -7,10 +7,11 @@ import { fakeApi, installDom, settle } from "@i3cm/testing";
 installDom();
 // what the pages ask of the browser's tab, which the kernel's small DOM lacks
 const tab = new EventTarget();
+let listening = 0;
 Object.assign(document, {
   visibilityState: "visible",
-  addEventListener: (...a) => tab.addEventListener(...a),
-  removeEventListener: (...a) => tab.removeEventListener(...a),
+  addEventListener: (...a) => { listening++; tab.addEventListener(...a); },
+  removeEventListener: (...a) => { listening--; tab.removeEventListener(...a); },
 });
 const { visible, signal, commands, accountCommands, tokenEndsSoon, FlotteMain, seal, SealError, MAX_CODE_BYTES, MAX_SEALED, canDeliverAgain } = await import("./flotte.js");
 
@@ -313,12 +314,15 @@ const fleetsPage = (routes) => {
 const OVERVIEW = "POST /v1/modules/flotte/ops/overview";
 /** The browser's tab goes out of sight, or comes back. */
 const turn = (state) => { document.visibilityState = state; tab.dispatchEvent(new Event("visibilitychange")); };
+/** The page goes out of the document, and ends its clock and its listener at the next event. */
+const leave = (p) => { p.isConnected = false; turn("visible"); };
 
 /** Both pages, each with the clock of its regular reading and the number of overviews it read. */
 async function onBothPages(t, routes, run) {
-  t.mock.timers.enable({ apis: ["setInterval"] });
+  t.mock.timers.enable({ apis: ["setInterval", "Date"] });
   t.after(() => { document.visibilityState = "visible"; });
   for (const make of [page, fleetsPage]) {
+    const others = listening;
     const { p, api } = make(routes);
     await settle(); await settle();
     const reads = () => api.calls.filter((c) => c.path.endsWith("/ops/overview")).length;
@@ -330,6 +334,7 @@ async function onBothPages(t, routes, run) {
     turn("visible"); await settle();
     t.mock.timers.tick(60_000); await settle();
     assert.equal(reads(), before, "a page that is gone reads nothing");
+    assert.equal(listening, others, "and listens to nothing");
   }
 }
 
@@ -408,7 +413,148 @@ test("manage fleets: shown again, the page takes away neither what someone types
   const before = field();
   t.mock.timers.tick(15_000); await settle(); await settle();
   assert.notEqual(field(), before, "left alone, the page shows the next reading");
-  p.isConnected = false;
+  leave(p);
+});
+
+/** A page whose overviews the test answers itself, one by one, with the clock of its regular reading. */
+async function answered(t, make, routes = {}) {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"] });
+  const open = [];
+  const { p, api } = make({ [OVERVIEW]: () => new Promise((done) => open.push(done)), ...routes });
+  t.after(() => leave(p));
+  await settle(); await settle();
+  const answer = async (n, r) => { open[n](r); await settle(); await settle(); };
+  const pass = async (ms) => { t.mock.timers.tick(ms); await settle(); await settle(); };
+  return { p, api, open, answer, pass };
+}
+const session = (state) => ({ body: { ...overview(withSession(state, { canStart: true, canStop: true, canScreen: true, canShare: true })), canAdmin: true } });
+const noted = (p) => p.querySelector(".flotte-note").textContent;
+const labelled = (p, tag, label) => p.querySelectorAll(tag).find((f) => f.getAttribute("aria-label") === label);
+
+test("fleets: the page takes away neither an account someone types at \"Share\" nor the mode chosen there", async (t) => {
+  const { p, open, answer, pass } = await answered(t, page, { [`GET /v1/agents/${ACC}/pane`]: { body: { text: "hello", ageSeconds: 3 } } });
+  await answer(0, session("running"));
+  click(find(p, "data-agent", A1));
+  await settle(); await settle();
+  for (const [tag, label, value] of [["input", "flotte-ui-share-account", ACC], ["select", "flotte-ui-share-mode", "write"]]) {
+    const field = () => labelled(p, tag, label);
+    const f = field();
+    const drawn = f.value;
+    const n = open.length;
+    // the reading at the return into the tab has begun already when the id is pasted
+    turn("hidden"); turn("visible"); await settle();
+    assert.equal(open.length, n + 1);
+    f.value = value;
+    await answer(n, session("running"));
+    assert.equal(field(), f, "the field is the same, with what was typed");
+    turn("hidden"); turn("visible"); await settle();
+    await pass(15_000);
+    assert.equal(open.length, n + 1, "and nothing is read while it stands there");
+    f.value = drawn;
+    await pass(15_000);
+    await answer(n + 1, session("running"));
+    assert.notEqual(field(), f, "left alone, the page shows the next reading");
+  }
+});
+
+test("manage fleets: the regular reading leaves a changed number and a chosen profile alone", async (t) => {
+  const { p, open, answer, pass } = await answered(t, fleetsPage);
+  await answer(0, session("running"));
+  for (const [tag, label, value] of [["input", "flotte-ui-max-agents", "4"], ["select", "flotte-ui-profile", "claude"]]) {
+    const n = open.length;
+    const f = labelled(p, tag, label);
+    const drawn = f.value;
+    f.value = value;
+    await pass(15_000);
+    assert.equal(open.length, n, label);
+    assert.equal(labelled(p, tag, label), f);
+    f.value = drawn;
+    await pass(15_000);
+    assert.equal(open.length, n + 1);
+    await answer(n, session("running"));
+  }
+});
+
+test("a reading that never ends holds the regular one up for a minute only, and its late answer is not shown", async (t) => {
+  const { p, open, answer, pass } = await answered(t, page);
+  await answer(0, session("running"));
+  await pass(15_000);
+  assert.equal(open.length, 2);
+  await pass(45_000);
+  assert.equal(open.length, 2, "one at a time");
+  await pass(15_000);
+  assert.equal(open.length, 3, "after a minute the page reads anew");
+  await answer(2, session("exited"));
+  assert.match(p.textContent, /flotte-Session-state-exited/);
+  await answer(1, session("running"));
+  assert.match(p.textContent, /flotte-Session-state-exited/, "the older answer comes too late");
+  await pass(15_000);
+  assert.equal(open.length, 4);
+});
+
+test("an answer older than an action does not take back what the action changed", async (t) => {
+  const { p, open, answer, pass } = await answered(t, page, { "POST /v1/modules/flotte/ops/stopSession": { body: {} } });
+  await answer(0, session("running"));
+  click(find(p, "data-agent", A1));
+  await pass(15_000);
+  assert.equal(open.length, 2, "the regular reading is under way");
+  click(find(p, "data-do", "stop"));
+  await settle(); await settle();
+  assert.equal(open.length, 3, "the action reads too");
+  await answer(2, session("stopped"));
+  await answer(1, session("running"));
+  assert.match(p.textContent, /flotte-Session-state-stopped/);
+  assert.doesNotMatch(p.textContent, /flotte-Session-state-running/);
+});
+
+test("the error of a reading goes with the next one that works, the message of an action stays", async (t) => {
+  const failed = { status: 503, body: { error_id: "server.busy", description: "not there", hint: "" } };
+  const { p, open, answer, pass } = await answered(t, fleetsPage, {
+    "POST /v1/modules/flotte/ops/bindDrone": { status: 409, body: { error_id: "other.refused", description: "no drone today", hint: "" } },
+    "POST /v1/modules/flotte/ops/addAgent": { body: {} },
+  });
+  await answer(0, session("running"));
+  await pass(15_000);
+  await answer(1, failed);
+  assert.match(noted(p), /not there/);
+  await pass(15_000);
+  await answer(2, session("running"));
+  assert.doesNotMatch(noted(p), /not there/, "it works again");
+  labelled(p, "input", "flotte-ui-drone-account").value = ACC;
+  click(find(p, "data-do", "bind"));
+  await settle(); await settle();
+  assert.match(noted(p), /no drone today/);
+  labelled(p, "input", "flotte-ui-drone-account").value = "";
+  await pass(15_000);
+  await answer(3, session("running"));
+  assert.match(noted(p), /no drone today/, "what an action said stays");
+  // the reading after an action fails while another field holds text: the fields are gone, so the page reads on
+  labelled(p, "input", "flotte-ui-fleet-name").value = "typed";
+  labelled(p, "input", "flotte-ui-agent-name").value = "beta";
+  click(find(p, "data-do", "add"));
+  await settle(); await settle();
+  await answer(4, failed);
+  assert.match(noted(p), /not there/);
+  await pass(15_000);
+  assert.equal(open.length, 6);
+  await answer(5, session("running"));
+  assert.doesNotMatch(noted(p), /not there/);
+});
+
+test("the age of a snapshot goes on with time, without fetching the pane again", async (t) => {
+  const { p, api, answer, pass } = await answered(t, page, { [`GET /v1/agents/${ACC}/pane`]: { body: { text: "hello", ageSeconds: 3 } } });
+  await answer(0, session("running"));
+  click(find(p, "data-agent", A1));
+  await settle(); await settle();
+  const shown = () => p.querySelector(".flotte-screen-age").textContent;
+  assert.match(shown(), /flotte-ui-screen-at: 3 s/);
+  await pass(15_000);
+  assert.match(shown(), /flotte-ui-screen-at: 18 s/, "while the overview is still being read");
+  turn("hidden");
+  await pass(3_600_000);
+  turn("visible"); await settle(); await settle();
+  assert.match(shown(), /flotte-ui-screen-at: 60 min/, "at once when the page is shown again");
+  assert.equal(paneCalls(api), 1);
 });
 
 test("the token's end is announced 14 days ahead", () => {
