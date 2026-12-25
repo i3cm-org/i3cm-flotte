@@ -2917,11 +2917,11 @@ fn find<'a>(caller: &dyn Host, list: &'a ById, id: &str) -> Option<std::borrow::
     }
 }
 
-/// Agents and sessions are read as one list each: for every agent there is then no read of its own, only
-/// questions about rights, and for administrators the state of its account. With `fleet` the lists
-/// would be longer than what is asked for, so the agents of that fleet are read one by one. A caller with
-/// a profile of the tenant's own that reads agents everywhere but few fleets gets a longer list than it
-/// needs; the module's profiles always give both together.
+/// Agents and sessions are read as one list each. For each agent there remain three questions about rights
+/// and at most two about its account: its state (administrators), and whether the caller reads it, unless a
+/// reference tells. With `fleet` the agents of that fleet are read one by one: the lists would be longer. A
+/// profile of the tenant's own that reads agents everywhere but few fleets gets a longer list than it needs;
+/// the module's profiles always give both together.
 pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
     let only = opt_str(p, "fleet")?;
     let t = now(caller)?;

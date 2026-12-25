@@ -317,6 +317,9 @@ fn every_caller_gets_the_answer_as_before() {
                 assert_eq!(now, before, "{name}, {what} in no list");
             } else {
                 assert_eq!(now["shared"], json!([]), "{name}, {what} in no list");
+                for part in ["fleets", "canAdmin", "health"] {
+                    assert_eq!(now[part], before[part], "{name}, {what} in no list: {part}");
+                }
             }
         }
         let list = entries(&before);
@@ -364,14 +367,16 @@ fn every_caller_gets_the_answer_as_before() {
 }
 
 /// With more agents than a page holds the answer is the one as before, and what is asked of the
-/// kernel for one more agent is three questions about rights and one about its account:
-/// its state for administrators, whether it is readable for others. No agent, session or snapshot is
-/// read alone.
+/// kernel for one more agent is three questions about rights and at most two about its
+/// account: its state for administrators, and for whoever does not read it whether they do. No agent,
+/// session or snapshot is read alone.
 #[test]
 fn a_limited_number_of_calls_for_each_agent() {
     let t = T::new();
     let reader = t.k.person("reader");
     t.k.assign("flotte:operator", &reader, "flotte");
+    let manager = t.k.person("manager");
+    t.k.assign("flotte:fleetAdmin", &manager, "flotte");
     let mut n = 1;
     let mut last: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
     for part in ["a", "b", "c"] {
@@ -395,7 +400,12 @@ fn a_limited_number_of_calls_for_each_agent() {
                 n += 1;
             }
         }
-        for (name, who) in [("administrator", &t.admin), ("operator", &reader)] {
+        // how many questions about an account, and whether the caller reads accounts
+        for (name, who, about, reads) in [
+            ("administrator who reads accounts", &t.admin, 1, true),
+            ("administrator who does not", &manager, 2, false),
+            ("operator", &reader, 1, false),
+        ] {
             let h = Watched::new(&t.k, who);
             let now = ok(overview(&h, &json!({})));
             assert_eq!(entries(&now).len(), n, "{name}");
@@ -411,12 +421,14 @@ fn a_limited_number_of_calls_for_each_agent() {
             }
             // the caller's own account; and for whoever reads no accounts each agent's, since only the
             // refusal tells that its registration is not theirs to know
-            let single = if name == "administrator" { 1 } else { n + 1 };
+            let single = if reads { 1 } else { n + 1 };
             assert!(h.asked("get") <= single, "{name}: {:?}", h.calls);
             assert!(h.asked("may") <= 3 * n + 1, "{name}: {:?}", h.calls);
             if let Some((m, calls)) = last.insert(name, (n, h.all())) {
                 // and at most one more page of each list
-                assert!(h.all() - calls <= 4 * (n - m) + 2, "{name}: {:?}", h.calls);
+                let each = (3 + about) * (n - m);
+                let more = h.all() - calls;
+                assert!((each..=each + 2).contains(&more), "{name}: {:?}", h.calls);
             }
         }
     }
