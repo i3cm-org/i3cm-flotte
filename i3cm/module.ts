@@ -2,8 +2,11 @@ import type { ProfileDef, OperationDef, HookDef, CarrierDef, FilterDef, Schedule
 
 /** The flotte module: fleets of agent sessions on tmux panes. A pane is read and typed into only
  * through the kernel (`showpane`, `sendkeys`), with the kernel's rights and audit; the fleet's
- * drone types only what it read as a job from the kernel and claimed there. */
-export const module = { name: "flotte", requires: ["base", "tasks"], version: "0.8.0", minKernel: "0.13.0" };
+ * drone types only what it read as a job from the kernel and claimed there.
+ *
+ * `minKernel` with a pre-release: v0.13.0-alpha.1 has neither feature and ignores
+ * `kernelFeatures`, but refuses the module for the version it cannot read. */
+export const module = { name: "flotte", requires: ["base", "tasks"], version: "0.8.0", minKernel: "0.13.0-alpha.2", kernelFeatures: ["module-transactions", "pane-typed"] };
 
 /** The module's own room. Below it the carrier creates one room per fleet, and below that one
  * room per agent. `Fleet` and `Agent` lie in the fleet's room; `Session`, `Screen` and `Job` in

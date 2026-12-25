@@ -8161,7 +8161,9 @@ fn only_the_removal_is_a_processing_type() {
         ts.contains("wipes: { type: \"flotte:WipeJob\", where: \"wipeRequestedAt.exists()\" },")
     );
     assert!(crate::sim::FILTERS.contains(&("flotte:wipes", WIPE, "wipeRequestedAt.exists()")));
-    assert!(ts.contains("minKernel: \"0.13.0\""));
+    assert!(ts.contains(
+        "minKernel: \"0.13.0-alpha.2\", kernelFeatures: [\"module-transactions\", \"pane-typed\"]"
+    ));
     assert!(ts.contains(&format!("version: \"{}\"", crate::VERSION)));
 }
 
@@ -9693,6 +9695,15 @@ fn unread(answer: &str) {
     };
     assert_eq!(link(&t.op), answer);
     assert_eq!(link(&nobody), "flotte.managed");
+    // a room it cannot read is as unknown as one that does not exist
+    for room in [t.agent_room().as_str(), unknown] {
+        let op = json!([{ "op": "create", "room": room, "types": { "base:Assignment": { "profile": "flotte:viewer" } } }]);
+        let e = t.k.order(&nobody, &op).unwrap_err();
+        assert_eq!(
+            (error_id(&e).as_str(), &params(&e)["room"]),
+            ("room.unknown", &json!(room))
+        );
+    }
     // the carrier is told no more
     let carrier = t.k.w.borrow().carrier.clone();
     t.k.w.borrow_mut().unseen.insert(t.agent.clone());

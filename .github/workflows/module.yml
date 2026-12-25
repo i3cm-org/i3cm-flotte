@@ -5,7 +5,7 @@
 # the module (unsigned); the job release signs the package on a GitHub-hosted runner and attaches
 # it to the tag's release (only for a commit on the default branch).
 #
-# The module needs kernel 0.13.0 and the module tasks 0.7.0-alpha.11 or newer (the part type
+# The module needs kernel 0.13.0-alpha.2 and the module tasks 0.7.0-alpha.11 or newer (the part type
 # tasks:Task with `role`). The component uses the transactions of WIT i3cm:module@0.13.0,
 # which kernel v0.13.0-alpha.1 does not have; the first tag that has them, v0.13.0-alpha.2, follows.
 # Every job uses the kernel named in `KERNEL_REF` below; the job `kernel` checks that
@@ -16,7 +16,7 @@
 # tests/typecat/expected-warnings.txt; on a tag it must pass without errors. The job `catalog`
 # checks that the module's writes of tasks:Task name exactly the attributes and ends of the
 # pinned tasks catalog. The job `features` checks that this kernel names every feature the module
-# needs (`module-transactions`, `pane-typed`).
+# asks for (`kernelFeatures` in i3cm/module.ts).
 name: module
 
 on:
@@ -31,7 +31,7 @@ permissions:
 env:
   # The one place that names the kernel: a commit on the way to the tag v0.13.0-alpha.2, which
   # follows. Then: the tag's commit, and its name here.
-  KERNEL_REF: 23e7b31911cf440976d750b2e1d9bc7f9baabc55
+  KERNEL_REF: a2a4081c8f7fc2198ca8d4a796472f02109af6d9
 
 jobs:
   kernel:
@@ -130,22 +130,26 @@ jobs:
           node tests/typecat/compare.mjs "$RUNNER_TEMP/typecat.json" ${{ github.ref_type == 'tag' && '--strict' || '' }}
 
   features:
-    # minKernel does not tell apart the kernels 0.13.0 with and without what the module needs; the
-    # features of GET /v1/version do. Without pane-typed nobody could type into a pane.
+    # The features of `kernelFeatures` in i3cm/module.ts, as the kernel lists them in
+    # GET /v1/version: a kernel that lacks one refuses to install the module.
     name: kernel features
     # public repository: GitHub-hosted runners only, never the self-hosted ones
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: i3cm-org/i3cm-base
           ref: ${{ env.KERNEL_REF }}
+          path: .i3cm-kernel
       - name: The kernel names the features the module needs
         run: |
           missing=0
-          for f in module-transactions pane-typed; do
-            grep -Eq "^ *\"$f\",$" crates/i3cm-api/src/lib.rs || { echo "::error::the kernel lacks the feature $f"; missing=1; }
+          needs=$(sed -n 's/^export const module = .*kernelFeatures: \[\([^]]*\)\].*/\1/p' i3cm/module.ts | tr ',' ' ' | tr -d '"')
+          test -n "$needs" || { echo "::error::no kernelFeatures in i3cm/module.ts"; exit 1; }
+          for f in $needs; do
+            grep -Eq "^ *\"$f\",$" .i3cm-kernel/crates/i3cm-api/src/lib.rs || { echo "::error::the kernel lacks the feature $f"; missing=1; }
           done
           exit $missing
 

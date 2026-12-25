@@ -1925,7 +1925,7 @@ impl World {
     /// Every operation on an existing object first needs read on it, a link at both ends:
     /// `object.not_found` as for an unknown id, before the hooks, the rights and the state of the
     /// object. Not at the account an assignment is for, nor at the caller's own account; what the
-    /// order made counts as read. Not modelled: `room.unknown` for a room the caller cannot read.
+    /// order made counts as read. For the room of a create see [`World::denied_at`].
     fn check_visible(&self, account: &str, op: &Value, ids: [&str; 3]) -> Result<(), String> {
         let [id, from, to] = ids;
         let named = match op["op"].as_str().unwrap_or_default() {
@@ -1946,6 +1946,21 @@ impl World {
             )),
             None => Ok(()),
         }
+    }
+
+    /// A create refused for want of rights: `room.unknown` to a caller who cannot read the room, as
+    /// for a room that does not exist.
+    fn denied_at(&self, account: &str, room: &str) -> String {
+        if self.right(account, "read", "base:Room", &[room.to_string()]) {
+            return err("rights.denied", 404);
+        }
+        error(
+            "room.unknown",
+            404,
+            "the room does not exist (any more)",
+            "choose a room that exists; GET /v1/rooms lists them",
+            json!({ "room": room }),
+        )
     }
 
     fn delete_account_checked(&mut self, account: &str, id: &str) -> Result<(), String> {
@@ -2535,7 +2550,10 @@ fn allowed(w: &World, caller: &str, list: &[Value]) -> Result<(), String> {
             _ => w.may(caller, s("id"), "write"),
         };
         if !allowed {
-            return Err(err("rights.denied", 404));
+            return Err(match s("op") {
+                "create" => w.denied_at(caller, s("room")),
+                _ => err("rights.denied", 404),
+            });
         }
     }
     Ok(())
