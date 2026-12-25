@@ -398,14 +398,28 @@ own rights.
   off. Choose it when the account is a member of a team or has tasks. Its tokens end and it is switched off
   at once. It still counts against its sponsor's 20; a tenant administrator deletes it once nothing
   needs it. The page then lists assignments somebody made by hand at the agent's room, as far as you may read
-  them: end them, or the removal of the agent can fail after its home is wiped.
-- **When the account cannot be deleted:** an account of the module that holds assignments or
-  memberships outside the module's rooms (its sponsor can give it some) cannot be deleted by the
-  module; the kernel refuses, the module answers `flotte.account_not_deleted` (with the kernel's
+  them: end them, or the removal of the agent can fail after its home is wiped
+  ([Failed removals](#failed-removals)). On the command line:
+
+  ```sh
+  i3cm op flotte removeAgent --param agent=<agent-id> --param account=keep
+  i3cm op flotte linkAccount --param agent=<agent-id> --param account=<account-id> --param oldAccount=keep
+  ```
+
+  Decide before you confirm: removing the agent a second time neither deletes nor keeps its account.
+  A team of the messaging module goes on showing a kept account as its member, although it is
+  switched off.
+- **Before you delete a person** who has tasks of this module, switch their account off. The next
+  runs of the schedules, within an hour, give a task at an agent to the sponsor of the agent's account
+  or to whoever linked it, if one of them is active. If not, and for a task at a fleet, whose assignee
+  stays, give the task away in the module `tasks` yourself, or remove the agent.
+- **When the account cannot be deleted:** the kernel may refuse to delete an account of the module, for
+  one of two reasons: it holds assignments or memberships outside the module's rooms (its sponsor
+  can give it some), or an object outside the module still points to it. The module answers `flotte.account_not_deleted` (with the kernel's
   error id in `params.kernelError`) and `removeAgent` (or `linkAccount`) is
-  aborted as a whole: the agent stays, with its account and token. Way out: the sponsor or a
-  tenant administrator ends those assignments, or a tenant administrator deletes the account;
-  then run the operation again. The page shows this way out for that error only; a missing right
+  aborted as a whole: the agent stays, with its account and token. Way out: do it again and keep the
+  account (above). Or the sponsor or a tenant administrator ends what holds the account, or a tenant
+  administrator deletes it; then run the operation again. The page shows this way out for that error only; a missing right
   of the caller (`rights.denied`) or any other refusal is shown as it is.
 - **An account deleted outside the module** (by a tenant administrator) leaves the agent without
   an account: `issueCode` answers `flotte.no_account`, the pane is not found, and

@@ -248,7 +248,9 @@ wake path ([decisions/0015](decisions/0015-waking-an-agent.md)).
   no longer counts against the sponsor's limit of 20 agent accounts of the
   module, a switched-off one would. An account a tenant administrator made is
   only unbound. When the kernel refuses to delete the account (it holds rights
-  outside the module's rooms), the whole removal is aborted.
+  outside the module's rooms, or another object still points to it), the whole
+  removal is aborted. Whoever removes the agent can keep the module's account
+  instead: its tokens end and it is switched off.
 - **Open question:** keys other than Enter (Escape, Tab, arrows, Ctrl-C),
   which some trust questions need, are not available through `sendkeys` yet.
 
