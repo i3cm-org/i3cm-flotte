@@ -805,7 +805,7 @@ fn the_overview_offers_what_the_operations_allow() {
     let mut offered = std::collections::BTreeSet::new();
     for phase in ["new", "running", "stopped"] {
         for case in cases.iter().map(Some).chain([None]) {
-            for robot in [false, true] {
+            for kind in ["person", "agent", "agent of another module"] {
                 // a world of its own for each question, as the operations change it
                 let world = || {
                     let t = T::new();
@@ -818,7 +818,10 @@ fn the_overview_offers_what_the_operations_allow() {
                     let who = match case {
                         // the agent's own account, with `flotte:agent` from the module
                         None => t.account.clone(),
-                        Some(_) if robot => t.k.agent_account("caller"),
+                        Some(_) if kind == "agent" => t.k.agent_account("caller"),
+                        Some(_) if kind != "person" => {
+                            t.k.module_agent_account("caller", "other", &t.admin)
+                        }
                         Some(_) => t.k.person("caller"),
                     };
                     for (profile, at) in case.into_iter().copied().flatten() {
@@ -849,6 +852,7 @@ fn the_overview_offers_what_the_operations_allow() {
                         "rights.denied",
                         "operation.human_only",
                         "flotte.own_pane",
+                        "flotte.bad_starter",
                         // the route: the caller reads no session of the account
                         "pane.no_provider",
                     ]
@@ -896,7 +900,7 @@ fn the_overview_offers_what_the_operations_allow() {
                     assert_eq!(
                         *seen == json!(true),
                         allowed(&r),
-                        "{field} is {seen}, {phase}, {case:?}, agent account {robot}: {r:?}"
+                        "{field} is {seen}, {phase}, {case:?}, {kind}: {r:?}"
                     );
                     if allowed(&r) {
                         offered.insert(field);
@@ -906,6 +910,28 @@ fn the_overview_offers_what_the_operations_allow() {
         }
     }
     assert_eq!(offered.len(), 6, "every field was true once: {offered:?}");
+}
+
+/// Whoever cannot read their own account is offered nothing that depends on what it is.
+#[test]
+fn an_account_that_does_not_read_itself_counts_as_no_person() {
+    let t = T::new();
+    let who = t.k.person("caller");
+    t.k.assign("flotte:operator", &who, &t.fleet_room);
+    t.k.assign("flotte:paneOwner", &who, &t.agent_room());
+    t.k.assign("flotte:fleetAdmin", &who, "flotte");
+    for reads in [true, false] {
+        if !reads {
+            t.k.w.borrow_mut().unseen.insert(who.clone());
+        }
+        let ov = ok(t.k.call(&who, "overview", json!({}), Via::Request));
+        let e = &ov["fleets"][0]["agents"][0];
+        assert_eq!(ov["canAdmin"], json!(reads));
+        for field in ["canStart", "canShare"] {
+            assert_eq!(e[field], json!(reads), "{field}");
+        }
+        assert_eq!(e["canStop"], json!(true), "whatever the account is");
+    }
 }
 
 /// The page offers "Start" by this field; an operator never reads the agent's room.

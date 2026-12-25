@@ -974,7 +974,8 @@ impl World {
         };
         let t = o.types[0].as_str();
         if t.ends_with("Account") {
-            return id == account || self.right(account, "read", t, &o.rooms);
+            return (id == account && !self.unseen.contains(id))
+                || self.right(account, "read", t, &o.rooms);
         }
         if t.starts_with("base:") {
             return false;

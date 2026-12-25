@@ -125,12 +125,30 @@ fn may_stop(caller: &dyn Host, at: &str) -> Result<bool, String> {
     Ok(may_start(caller, at)? || may_share(caller, at)?)
 }
 
-/// Whether the caller can call an operation for people only (`humanOnly`): not when its account
-/// shows as one of an agent or a drone.
-fn person(caller: &dyn Host) -> bool {
-    !caller
-        .get(&caller.me())
-        .is_ok_and(|a| matches!(account_kind(&a), AccountKind::Agent | AccountKind::Drone))
+/// An agent account another module made never starts a session: the kernel would refuse it the pane
+/// profile anyway (only its sponsor's own request assigns it one).
+fn never_starts(account: &Value) -> bool {
+    account_kind(account) == AccountKind::Agent && foreign_origin(&origin_of(account))
+}
+
+/// What the caller's own account keeps it from, whatever rights it holds. Every account reads its own
+/// login parts; should one not, nothing is offered to it.
+#[derive(Clone, Copy)]
+struct Own {
+    /// it can call the operations for people only (`humanOnly`)
+    person: bool,
+    /// it can start a session
+    starts: bool,
+}
+
+fn own_account(caller: &dyn Host) -> Own {
+    let me = caller.get(&caller.me());
+    Own {
+        person: me
+            .as_ref()
+            .is_ok_and(|a| account_kind(a) == AccountKind::Person),
+        starts: me.is_ok_and(|a| !never_starts(&a)),
+    }
 }
 
 fn require(caller: &dyn Host, room: &str, marker: &str) -> Result<(), String> {
@@ -1652,13 +1670,8 @@ pub fn start_session(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Val
     if !may_start(caller, &ctx.agent_room)? {
         return Err(denied(START_RIGHT));
     }
-    // an agent account another module made never starts a session: the kernel would refuse it
-    // the pane profile anyway (only its sponsor's own request assigns it one)
     let me = caller.me();
-    if sys
-        .get(&me)
-        .is_ok_and(|a| account_kind(&a) == AccountKind::Agent && foreign_origin(&origin_of(&a)))
-    {
+    if sys.get(&me).is_ok_and(|a| never_starts(&a)) {
         return Err(error(
             "flotte.bad_starter",
             422,
@@ -2395,7 +2408,7 @@ pub fn report_state(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
 
 /// The session part of an overview entry, with the actions the caller may take, each asked as its
 /// operation asks.
-fn session_entry(caller: &dyn Host, entry: &mut Value, sid: &str, s: &Value, t: i64) {
+fn session_entry(caller: &dyn Host, own: Own, entry: &mut Value, sid: &str, s: &Value, t: i64) {
     let state = attr_str(s, SESSION, "state");
     let since = attr_time(s, SESSION, "stateSince");
     let shares = may_share(caller, sid).unwrap_or(false);
@@ -2429,9 +2442,9 @@ fn session_entry(caller: &dyn Host, entry: &mut Value, sid: &str, s: &Value, t: 
     } else {
         Value::Null
     };
-    entry["canStart"] = json!(agent && may_start(caller, sid).unwrap_or(false));
+    entry["canStart"] = json!(agent && own.starts && may_start(caller, sid).unwrap_or(false));
     entry["canStop"] = json!(agent && may_stop(caller, sid).unwrap_or(false));
-    entry["canShare"] = json!(agent && shares && person(caller));
+    entry["canShare"] = json!(agent && own.person && shares);
     // asked as `sendKeys` asks: `write` on the session's own type, and never the agent's account
     // at its own pane (it holds that right only to register the pane)
     let own_pane = caller.me() == attr_str(s, SESSION, "accountId");
@@ -2502,6 +2515,7 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
         Some(r) => holds(caller, r, ADMIN_RIGHT).unwrap_or(false),
         None => false,
     };
+    let own = own_account(caller);
     let mut seen = std::collections::BTreeSet::new();
     let mut fleets = Vec::new();
     for f in query_all(caller, FLEET, json!({ "references": true, "limit": 100 }))? {
@@ -2555,7 +2569,7 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
                 && let Ok(s) = caller.get(&sid)
             {
                 seen.insert(sid.clone());
-                session_entry(caller, &mut entry, &sid, &s, t);
+                session_entry(caller, own, &mut entry, &sid, &s, t);
                 overdue |= job_overdue(&s, t);
             }
             agents.push(entry);
@@ -2585,7 +2599,7 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
             // the agent may not be readable: the session stands in for it
             let id = first_ref(&s, "agent").unwrap_or_else(|| sid.clone());
             let mut entry = json!({ "id": id, "name": attr_str(&s, SESSION, "agentName"), "account": first_ref(&s, "account") });
-            session_entry(caller, &mut entry, &sid, &s, t);
+            session_entry(caller, own, &mut entry, &sid, &s, t);
             shared.push(entry);
         }
         shared.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
@@ -2596,7 +2610,7 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
         Value::Null
     };
     Ok(
-        json!({ "fleets": fleets, "shared": shared, "canAdmin": can_admin && person(caller), "health": health, "now": time::iso(t) }),
+        json!({ "fleets": fleets, "shared": shared, "canAdmin": can_admin && own.person, "health": health, "now": time::iso(t) }),
     )
 }
 
