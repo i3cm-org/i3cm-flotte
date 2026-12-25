@@ -66,8 +66,15 @@ DRONE_IMAGE=localhost/i3cm-flotte-drone:0.8.0
 
 Set in the same file `KERNEL_URL`, for the relay `KERNEL_HOST`,
 `KERNEL_PORT` and `KERNEL_UPSTREAM` ([panehost.md](panehost.md#install-with-compose)), and
-`FLOTTE_FLEET` when the drone account is bound to several fleets. Put the token into `secrets/drone-token`, mode 0600 and owned by uid
-10001. The drone's container has a read-only root file system, no capabilities and
+`FLOTTE_FLEET` when the drone account is bound to several fleets.
+
+Put the token into `deploy/secrets/drone-token`, mode 0600 and owned by uid 10001:
+
+```sh
+sudo install -D -o 10001 -m 600 /path/to/token deploy/secrets/drone-token
+```
+
+The drone's container has a read-only root file system, no capabilities and
 `no-new-privileges`; it mounts only the socket volume and reaches the kernel over the network.
 It is not in the pane host's internal network: the pane host reaches only the relay, and through
 it only the kernel.

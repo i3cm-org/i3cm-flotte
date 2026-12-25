@@ -2,23 +2,30 @@
 # Image of the fleet drone's control part. Build context: the repository root.
 #   docker build -f image/Dockerfile.drone --target test .   builds and runs the tests only
 #   docker build -f image/Dockerfile.drone .                 runs them and builds the image
+#   docker build -f image/Dockerfile.drone --target lint .   format and clippy (the CI's job lint)
 # The test stage runs the drone between the kernel mock (tests/mock-kernel) and a real pane host
 # with tmux; the runtime stage depends on it, so a plain build runs the tests too.
-FROM rust:1-trixie AS build
+# It does not depend on the lint stage: who builds a release does not need it. The version of Rust
+# is fixed, so that a release still builds when a newer one is out.
+FROM rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS source
 WORKDIR /src
 # the logic crate inherits its package settings from the module's workspace
 COPY ops ops
 COPY tests/vectors tests/vectors
 COPY tests/mock-kernel tests/mock-kernel
 COPY drone drone
+
+FROM source AS lint
 RUN rustup component add clippy rustfmt
 RUN cd drone && cargo fmt --check \
  && cargo clippy --locked --all-targets -- -D warnings \
- && cargo test --locked --release \
- && cargo build --locked --release \
  && cd ../tests/mock-kernel && cargo fmt --check \
- && cargo clippy --locked --all-targets -- -D warnings \
- && cargo build --locked --release
+ && cargo clippy --locked --all-targets -- -D warnings
+
+FROM source AS build
+RUN cd drone && cargo test --locked --release \
+ && cargo build --locked --release \
+ && cd ../tests/mock-kernel && cargo build --locked --release
 
 FROM debian:trixie-slim AS test
 RUN apt-get update \

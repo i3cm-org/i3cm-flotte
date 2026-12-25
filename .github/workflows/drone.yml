@@ -14,6 +14,17 @@ permissions:
   contents: read
 
 jobs:
+  lint:
+    # format and clippy of the drone and the kernel mock; not part of the image's build
+    name: lint
+    # public repository: GitHub-hosted runners only, never the self-hosted ones
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Format and clippy
+        run: docker build -f image/Dockerfile.drone --target lint .
+
   ci:
     uses: i3cm-org/.github/.github/workflows/push.yml@main
     with:
