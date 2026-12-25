@@ -426,8 +426,10 @@ own rights.
   administrator deletes it; then run the operation again. The page shows the reason and this way
   out. Some refusals come only at the end of the order, after the module's own check, and arrive as
   the kernel or the other module gives them, for example `integrity.violated` with
-  `cardinality.violated` in `params.violations`. Nothing is changed then either, and the same way
-  out applies; the page adds it to the message. A missing right of the caller (`rights.denied`) is
+  `cardinality.violated` in `params.violations`. Nothing is changed then either. The page shows
+  the message, the hint and the error id as they came, and adds this way out only when the refusal is
+  about the account: it names the account, or an object of another module would lose a link it must
+  have. Another module may give its own way out in its hint. A missing right of the caller (`rights.denied`) is
   shown as it is.
 - **When another module holds the account,** go in this order:
   1. Remove the agent, or link another account, and keep the account: it is switched off.

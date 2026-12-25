@@ -463,6 +463,16 @@ function refusalIds(e: ApiError): string[] {
   return [...new Set([e.error_id as string, ...ids])];
 }
 
+/** Whether such a refusal is about `account`, which the call was to delete: it names the account in
+ * its `params`, or an object outside this module fell below the minimum of a reference. The kernel
+ * names that object and the reference then, never the deleted object that the link was lost to. */
+function holdsAccount(e: ApiError, account: string): boolean {
+  if (JSON.stringify(e.params ?? {}).toLowerCase().includes(account.toLowerCase())) return true;
+  const list = (e.params as { violations?: unknown } | null | undefined)?.violations;
+  return e.error_id === "integrity.violated" && Array.isArray(list) && list.some((v) => v?.error_id === "cardinality.violated"
+    && v.count < v.min && typeof v.reference === "string" && !v.reference.startsWith("flotte:"));
+}
+
 /** Runs a call and repeats it as it is after a refusal of a moment. Never after anything else: a
  * lost connection, a timeout or a 5xx leaves open whether the call took effect. */
 export async function repeated<T>(call: () => Promise<T>): Promise<T> {
@@ -531,26 +541,26 @@ abstract class FlottePage extends I3cmElement {
 
   /** Shows an error. When the module could not delete an agent's account
    * (`flotte.account_not_deleted`, from `removeAgent` or `linkAccount`), the page says so in its
-   * own words, with the reason and the way out. `deleting`: the call was to delete such an account.
-   * A refusal the kernel or another module gives only at the end of the order arrives as it is
-   * (`refusedElsewhere`); the way out then stands beside it, as a possibility. For every other
-   * error it is not shown: it would be wrong for a missing right. `pane`: the error came
-   * from the pane route, whose `rights.denied` means no right to type into the pane. */
-  protected fail(e: unknown, pane = false, deleting = false): void {
+   * own words, with the reason and the way out. A refusal the kernel or another module gives only
+   * at the end of the order arrives as it is and is shown so, with its hint and its error id.
+   * `deletes`: the account the call was to delete; the way out stands beside such a refusal only
+   * where it is about that account (`holdsAccount`). `pane`: the error came from the pane route, whose `rights.denied` means no right to type into the pane. */
+  protected fail(e: unknown, pane = false, deletes: string | null = null): void {
     let text: HTMLElement | string = String(e);
     if (e instanceof SealError) {
       text = this.t(`flotte-ui-seal-error-${e.reason.replace("_", "-")}`);
     } else if (e instanceof ApiError) {
       const params = (e.params ?? {}) as Record<string, unknown>;
+      const elsewhere = refusedElsewhere(e);
+      const said = [e.description, e.hint, elsewhere ? `(${refusalIds(e).join(", ")})` : ""].filter((x) => !!x).join(" ");
       const reason = typeof params.reason === "string" ? params.reason
         : typeof params.kernelError === "string" ? params.kernelError : null;
       if (e.error_id === "flotte.account_not_deleted") {
         text = el("span", { class: "flotte-way-out" }, this.t("flotte-ui-delete-account-failed"), reason ? ` (${reason})` : "");
       } else if (heldOnly(e)) {
         text = this.t("flotte-ui-error-lock-held");
-      } else if (deleting && refusedElsewhere(e)) {
-        text = el("span", { class: "flotte-way-out" }, [e.description, e.hint].filter((x) => !!x).join(" "),
-          ` (${refusalIds(e).join(", ")}) `, this.t("flotte-ui-delete-account-refused"));
+      } else if (deletes && elsewhere && holdsAccount(e, deletes)) {
+        text = el("span", { class: "flotte-way-out" }, said, " ", this.t("flotte-ui-delete-account-refused"));
       } else if (e.error_id && MODULE_ERRORS.includes(e.error_id)) {
         text = this.t(`flotte-ui-error-${e.error_id.replace(".", "-")}`);
       } else if (e.error_id === "flotte.bad_parameters") {
@@ -566,7 +576,7 @@ abstract class FlottePage extends I3cmElement {
       } else {
         text = e.error_id && PANE_ERRORS.includes(e.error_id)
           ? this.t(`flotte-ui-error-${e.error_id.replace(".", "-")}`)
-          : [e.description, e.hint].filter((x) => !!x).join(" ");
+          : said;
       }
     }
     this.refused(text);
@@ -586,8 +596,8 @@ abstract class FlottePage extends I3cmElement {
   }
 
   /** Runs an operation and reads the overview again; `after` may put a notice from the answer into
-   * the note. */
-  protected async act<T = unknown>(name: string, params: Record<string, unknown>, after?: (answer: T) => void): Promise<void> {
+   * the note. `deletes`: the account the operation is to delete, for its error. */
+  protected async act<T = unknown>(name: string, params: Record<string, unknown>, after?: (answer: T) => void, deletes: string | null = null): Promise<void> {
     try {
       const answer = await this.op<T>(name, params);
       this.note.replaceChildren();
@@ -597,7 +607,7 @@ abstract class FlottePage extends I3cmElement {
       await this.reload();
       after?.(answer);
     } catch (e) {
-      this.fail(e, false, params.account === "delete" || params.oldAccount === "delete");
+      this.fail(e, false, deletes);
     }
   }
 
@@ -867,7 +877,8 @@ export class FlotteFleets extends FlottePage {
 
   private askRemove(a: AgentView, at: HTMLElement): void {
     const text = this.removeQuestion(a);
-    const run = (more: Record<string, unknown>) => void this.act<RemoveAnswer>("removeAgent", { agent: a.id, ...more }, (r) => this.removed(r));
+    const run = (more: { account?: string }) => void this.act<RemoveAnswer>("removeAgent", { agent: a.id, ...more }, (r) => this.removed(r),
+      more.account === "delete" ? a.account : null);
     if (ownAccount(a) === "no") {
       if (confirm(text)) run({});
     } else this.ask(at, "remove", text, ["delete", "keep"], (account) => run({ account }));
@@ -877,7 +888,8 @@ export class FlotteFleets extends FlottePage {
    * module's own is deleted or kept, and a running agent loses its access at once either way; any other
    * stays active, and a running session goes on as it. */
   private askLink(a: AgentView, account: string, at: HTMLElement): void {
-    const run = (more: Record<string, unknown>) => void this.act<LinkAnswer>("linkAccount", { agent: a.id, account, ...more }, (r) => this.linked(r));
+    const run = (more: { oldAccount?: string }) => void this.act<LinkAnswer>("linkAccount", { agent: a.id, account, ...more }, (r) => this.linked(r),
+      more.oldAccount === "delete" ? a.account : null);
     if (!a.account) {
       run({});
       return;

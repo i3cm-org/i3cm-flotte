@@ -438,9 +438,9 @@ test("manage fleets: a missing right or any other refusal shows no way out", asy
 
 test("manage fleets: a refusal by another module names its reason and the way out, where an account was to be deleted", async () => {
   const NEW = "00000000-0000-4000-8000-00000000acc2";
-  const bound = { error_id: "other.account_bound", description: "still in a team", hint: "" };
-  const minimum = { error_id: "integrity.violated", description: "the end state violates integrity rules", hint: "",
-    params: { violations: [{ error_id: "cardinality.violated" }, { error_id: "cardinality.violated" }] } };
+  const bound = { error_id: "other.account_bound", description: "still in a team", hint: "Release it there.", params: { accounts: [ACC.toUpperCase()] } };
+  const short = { error_id: "cardinality.violated", object: "x", end: "account", reference: "other:Member.account", count: 0, min: 1, max: 1 };
+  const integrity = (...violations) => ({ error_id: "integrity.violated", description: "the end state violates integrity rules", hint: "", params: { violations } });
   const note = async (op, answer, status, body, extra = {}) => {
     const { p, api } = fleetsPage({
       "POST /v1/modules/flotte/ops/overview": { body: fleetWith(agent({ accountOrigin: "module:flotte", ...extra })) },
@@ -461,10 +461,23 @@ test("manage fleets: a refusal by another module names its reason and the way ou
     // given at the end of the order: as it is, with the way out beside it
     for (const status of [400, 409, 422]) {
       n = await note(op, "delete", status, bound);
-      assert.match(n.querySelector(".flotte-way-out").textContent, /still in a team \(other\.account_bound\) flotte-ui-delete-account-refused/);
+      assert.match(n.querySelector(".flotte-way-out").textContent, /still in a team Release it there\. \(other\.account_bound\) flotte-ui-delete-account-refused/);
     }
-    n = await note(op, "delete", 409, minimum);
+    n = await note(op, "delete", 409, integrity(short, short));
     assert.match(n.querySelector(".flotte-way-out").textContent, /integrity rules \(integrity\.violated, cardinality\.violated\) flotte-ui-delete-account-refused/);
+    // about something else: its text, its hint and its reason, and no way out
+    for (const [body, ids] of [
+      [{ ...bound, params: { hook: "other:check", module: "flotte", op, reason: "busy" } }, "other.account_bound"], [{ ...bound, params: undefined }, "other.account_bound"],
+      [{ ...bound, params: { account: NEW } }, "other.account_bound"],
+      ...[{ ...short, reference: "flotte:Agent.fleet" }, { ...short, count: 2 }, { error_id: "type.precondition", object: "x" }]
+        .map((v) => [{ ...integrity(v), hint: "Release it there." }, `integrity.violated, ${v.error_id}`]),
+      [{ ...bound, error_id: "integrity.violated", params: {} }, "integrity.violated"],
+      [{ ...bound, params: { violations: [short] } }, "other.account_bound, cardinality.violated"],
+    ]) {
+      n = await note(op, "delete", 409, body);
+      assert.ok(n.textContent.includes(`${body.description} Release it there. (${ids})`), n.textContent);
+      assert.equal(n.querySelector(".flotte-way-out"), null, JSON.stringify(body));
+    }
     // the account was kept, or the refusal is of another kind
     for (const [answer, status, body] of [
       ["keep", 409, bound], ["delete", 404, { ...bound, error_id: "object.not_found" }], ["delete", 500, bound],
