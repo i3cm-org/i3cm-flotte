@@ -367,8 +367,10 @@ request time (`jobSeq`, `jobRequestedAt`, or `screenSeq`, `screenRequestedAt`, `
   after the claim).
 - **Versions.** Both name the session's version as read (`expectVersions`). The session is also
   written by `reportState`, so a claim or report may get the kernel's `version.changed`; nothing
-  is written then, and the same call may be repeated with the same `Idempotency-Key`, as the
-  kernel keeps no error answer.
+  is written then, and the same call may be repeated with the same `Idempotency-Key`: the
+  kernel keeps no error answer, and the body names no version, so it stays the same. Keep the key:
+  if an earlier call did go through and only its answer was lost, the kernel does not run it twice.
+  The drone repeats it a few times at once and then later, as after `lock.held`.
 - **Retry keys.** The drone's `Idempotency-Key` is built from `["flotte", "claimJob", <session>,
   <seq>, <requestedAt>]` and `["flotte", "reportJob", <session>, <part>, <seq>, <requestedAt>,
   <outcome>]`. Number and request time belong in it: the kernel keeps an answer per key for a

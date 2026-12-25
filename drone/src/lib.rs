@@ -73,7 +73,8 @@ pub const SCAN_EVERY: Duration = Duration::from_secs(5);
 pub const RECONCILE_EVERY: Duration = Duration::from_secs(60);
 /// How often in a row a session is read again after its job was replaced under the drone.
 pub const CONFLICT_ROUNDS: u32 = 5;
-/// How often a claim or report is repeated after the kernel's `version.changed`.
+/// How often a claim or report is repeated at once after the kernel's `version.changed`; then it is
+/// put off like one that met a held object.
 pub const VERSION_RETRIES: u32 = 3;
 /// How long after typing the screen is read for the job's outcome.
 pub const KEYS_SETTLE: Duration = Duration::from_secs(1);
@@ -83,8 +84,8 @@ pub const RETRY_MAX: Duration = Duration::from_secs(30);
 pub const ENROLL_EVERY: Duration = Duration::from_secs(15);
 /// How often deferred enrolment jobs, and calls put off, are looked at again.
 pub const DEFERRED_EVERY: Duration = Duration::from_secs(1);
-/// A claim or report that met an object someone else holds is made again after 1, 2 and 4 s, then
-/// every so many seconds.
+/// A claim or report that met an object someone else holds or keeps writing is made again after
+/// 1, 2 and 4 s, then every so many seconds.
 pub const PUT_OFF_S: [u32; 4] = [1, 2, 4, 5];
 /// An input is claimed again up to this time after the first try. The kernel answers after about
 /// 10 s at the latest when it waits for a row, and the module takes an input within 30 s.
@@ -376,8 +377,8 @@ pub enum AfterVersionChanged {
     Again,
     /// the session carries another job now: as after `job_taken` or `job_closed`
     Superseded,
-    /// tried often enough
-    GiveUp,
+    /// tried often enough at once: later
+    Later,
 }
 
 /// `tries`: the repeats made so far; `read`: the part as read again (`Err` when the session could
@@ -387,13 +388,11 @@ pub fn after_version_changed(
     ours: &JobKey,
     read: Result<Option<&PartView>, ()>,
 ) -> AfterVersionChanged {
-    if tries >= VERSION_RETRIES {
-        return AfterVersionChanged::GiveUp;
-    }
     match read {
-        Err(()) => AfterVersionChanged::Again,
-        Ok(Some(v)) if v.key == *ours => AfterVersionChanged::Again,
-        Ok(_) => AfterVersionChanged::Superseded,
+        Ok(None) => AfterVersionChanged::Superseded,
+        Ok(Some(v)) if v.key != *ours => AfterVersionChanged::Superseded,
+        _ if tries >= VERSION_RETRIES => AfterVersionChanged::Later,
+        _ => AfterVersionChanged::Again,
     }
 }
 
@@ -413,6 +412,13 @@ fn passing(e: &Error) -> bool {
     }
 }
 
+/// Whether the object was written between the operation's reading and its order. Nothing was done
+/// then either, and the call names no version itself: the module reads the present one at every
+/// call. So the same call with the same key is right.
+fn overtaken(e: &Error) -> bool {
+    e.error_id() == "version.changed"
+}
+
 /// The object an answer `lock.held` names.
 fn held_object(e: &Error) -> Option<&str> {
     match e {
@@ -421,7 +427,7 @@ fn held_object(e: &Error) -> Option<&str> {
     }
 }
 
-/// A call that met a held object, to be made again.
+/// A call that met an object held or written by someone else, to be made again.
 #[derive(Debug)]
 struct PutOff {
     requested_at: String,
@@ -447,7 +453,7 @@ impl PutOff {
     }
 }
 
-/// A report that met a held object: its outcome, and whether a thread is making it now.
+/// A report put off: its outcome, and whether a thread is making it now.
 #[derive(Debug)]
 struct Remembered {
     put_off: PutOff,
@@ -1233,8 +1239,8 @@ impl Drone {
     }
 
     /// A claim or report of a job. After `version.changed` the session is read again: while it
-    /// still carries the job, the call is repeated with the same key, at most
-    /// [`VERSION_RETRIES`] times.
+    /// still carries the job, the call is repeated with the same key, [`VERSION_RETRIES`] times at
+    /// once and then later, as after `lock.held`.
     fn job_call(&self, op: &str, key: &JobKey, body: Value, idem: &str) -> Answer {
         let mut tries = 0;
         loop {
@@ -1256,7 +1262,7 @@ impl Drone {
                     log(&format!("{op} {key}: {}; later", e.error_id()));
                     return Answer::Held;
                 }
-                Err(e) if e.error_id() == "version.changed" => {
+                Err(e) if overtaken(&e) => {
                     let read = self
                         .read_session(&key.session)
                         .map(|o| o.and_then(|o| part_view(&o, key.part)))
@@ -1271,9 +1277,9 @@ impl Drone {
                             log(&format!("{op} {key}: version.changed, job replaced"));
                             return Answer::Conflict;
                         }
-                        AfterVersionChanged::GiveUp => {
-                            log(&format!("{op} {key}: {e}"));
-                            return Answer::Failed;
+                        AfterVersionChanged::Later => {
+                            log(&format!("{op} {key}: version.changed; later"));
+                            return Answer::Held;
                         }
                     }
                 }
@@ -1316,7 +1322,7 @@ impl Drone {
         }
     }
 
-    /// Claims again what met a held object, once it is due and while the session still carries the
+    /// Claims again what was put off, once it is due and while the session still carries the
     /// job open, and carries it out; an input only within [`KEYS_PUT_OFF_S`].
     pub fn retry_claims(&self) {
         let now = Instant::now();
@@ -1355,8 +1361,8 @@ impl Drone {
         }
     }
 
-    /// Reports a job's outcome. When the module's objects are held just now, the report is
-    /// remembered and made again ([`Drone::retry_reports`]): what was done must not end as
+    /// Reports a job's outcome. When the module's objects are held or written just now, the report
+    /// is remembered and made again ([`Drone::retry_reports`]): what was done must not end as
     /// "unknown", or somebody types it twice.
     fn report(&self, key: &JobKey, outcome: Value) -> Next {
         let first = Instant::now();
@@ -1936,9 +1942,11 @@ impl Drone {
                 Some(&g.lock),
             )
         };
-        // someone else holds the agent, the fleet or its account: the home is gone, the drone's own
-        // lock stands (refreshed meanwhile), and the report goes through a little later
-        let others = |e: &Error| passing(e) && held_object(e) != Some(session.as_str());
+        // someone else holds the agent, the fleet or its account, or wrote one in between: the home
+        // is gone, the drone's own lock stands (refreshed meanwhile), and the report goes through a
+        // little later
+        let others =
+            |e: &Error| overtaken(e) || passing(e) && held_object(e) != Some(session.as_str());
         let mut r = report();
         for s in WIPE_REPORT_S {
             if !r.as_ref().is_err_and(others) {
@@ -2466,8 +2474,16 @@ mod tests {
             assert_eq!(after_version_changed(tries, &ours, Ok(None)), Superseded);
         }
         assert_eq!(
+            after_version_changed(VERSION_RETRIES, &ours, Ok(Some(&newer))),
+            Superseded
+        );
+        assert_eq!(
+            after_version_changed(VERSION_RETRIES, &ours, Err(())),
+            Later
+        );
+        assert_eq!(
             after_version_changed(VERSION_RETRIES, &ours, Ok(Some(&same))),
-            GiveUp
+            Later
         );
         assert!(is_conflict("flotte.job_taken"));
         assert!(is_conflict("flotte.job_closed"));
@@ -3419,11 +3435,17 @@ mod tests {
         }
     }
 
-    /// While someone else holds the agent the home stays removed, the drone keeps its lock and
-    /// reports again with the same key; nothing counts as a failed attempt.
+    /// While someone else holds or writes the agent the home stays removed, the drone keeps its
+    /// lock and reports again with the same key; nothing counts as a failed attempt.
     #[test]
     fn a_removal_waits_for_an_agent_someone_else_holds() {
-        for held in ["lock.held a1", "lock.held", "order.retry"] {
+        for held in [
+            "lock.held a1",
+            "lock.held",
+            "order.retry",
+            "version.changed",
+            "version.changed s1",
+        ] {
             let (socket, asked) = pane_host(vec![(200, "")], Duration::ZERO);
             // the client repeats `order.retry` itself, several times a call
             let n = if held == "order.retry" { 9 } else { 2 };
@@ -3445,20 +3467,22 @@ mod tests {
             assert_eq!(lock(&asked).len(), 1);
         }
         // held for longer: left alone, its lock given back at the end, and still no attempt counted
-        let (socket, _) = pane_host(vec![(200, "")], Duration::ZERO);
-        let (base, shared) = kernel(Script {
-            reports: vec![(409, "lock.held a1"); 20],
-            ..due(&["s1"])
-        });
-        let d = quick(&base, &socket, &["s1"]);
-        d.run_wipes();
-        assert_eq!(calls(&shared, "/ops/reportWipe").len(), 5);
-        assert!(calls(&shared, "/fail").is_empty());
-        assert_eq!(calls(&shared, "DELETE /v1/locks/lk-s1").len(), 1);
-        assert!(
-            lock(&d.agents).contains_key("s1"),
-            "the agent is still there"
-        );
+        for held in ["lock.held a1", "version.changed"] {
+            let (socket, _) = pane_host(vec![(200, "")], Duration::ZERO);
+            let (base, shared) = kernel(Script {
+                reports: vec![(409, held); 20],
+                ..due(&["s1"])
+            });
+            let d = quick(&base, &socket, &["s1"]);
+            d.run_wipes();
+            assert_eq!(calls(&shared, "/ops/reportWipe").len(), 5, "{held}");
+            assert!(calls(&shared, "/fail").is_empty(), "{held}");
+            assert_eq!(calls(&shared, "DELETE /v1/locks/lk-s1").len(), 1);
+            assert!(
+                lock(&d.agents).contains_key("s1"),
+                "the agent is still there"
+            );
+        }
     }
 
     /// A report that meets a held session is made again with the same key and body, while the
@@ -3591,5 +3615,103 @@ mod tests {
         pace(&d, || lock(&d.claims).is_empty());
         assert_eq!(calls(&shared, "/ops/claimJob").len(), 1);
         assert_eq!(typed(&asked), 0);
+    }
+
+    /// A report overtaken more often than it is repeated at once is made later, with the same key
+    /// and body: the input is typed once, and its outcome reaches the module.
+    #[test]
+    fn a_report_overtaken_again_and_again_is_made_later() {
+        const REPORT_JOB: &str = "/ops/reportJob";
+        let open = session(Some((1, "open", "keys", "t")), None);
+        let (socket, asked) = pane_host(vec![(200, "")], Duration::ZERO);
+        let typed = || {
+            let lines = lock(&asked);
+            lines.iter().filter(|l| l.contains("/text")).count()
+        };
+        let (base, shared) = kernel(Script {
+            jobs: vec![(REPORT_JOB, S, 409, "version.changed"); 9],
+            claim: json!({ "payload": "ls", "enter": false, "paneRef": "%1" }),
+            objects: Some(session(Some((1, "claimed", "keys", "t")), None)),
+            ..Script::default()
+        });
+        let d = quick(&base, &socket, &[S]);
+        d.handle_session(&open, &[Part::Run]);
+        let at_once = VERSION_RETRIES as usize + 1;
+        assert_eq!(calls(&shared, REPORT_JOB).len(), at_once, "it did not wait");
+        assert_eq!(lock(&d.reports).len(), 1);
+        // read as open once more, late: not typed again
+        d.handle_session(&open, &[Part::Run]);
+        pace(&d, || lock(&d.reports).is_empty());
+        let all = calls(&shared, REPORT_JOB);
+        assert_eq!(all.len(), 10);
+        for r in &all {
+            assert_eq!(r.body, all[0].body);
+            assert_eq!(
+                r.headers["idempotency-key"],
+                all[0].headers["idempotency-key"]
+            );
+        }
+        assert_eq!(calls(&shared, "/ops/claimJob").len(), 1);
+        assert_eq!(typed(), 1);
+        // it ends all the same
+        let (base, shared) = kernel(Script {
+            jobs: vec![(REPORT_JOB, S, 409, "version.changed"); 2000],
+            objects: Some(session(Some((1, "claimed", "stop", "t")), None)),
+            ..Script::default()
+        });
+        let d = quick(&base, &socket, &[S]);
+        d.handle_session(&session(Some((1, "open", "stop", "t")), None), &[Part::Run]);
+        pace(&d, || lock(&d.reports).is_empty());
+        assert!(lock(&d.reports).is_empty());
+        let n = calls(&shared, REPORT_JOB).len();
+        assert!((2 * at_once..=60 * at_once).contains(&n), "{n}");
+        // another job took the session meanwhile: nothing is remembered
+        let (base, shared) = kernel(Script {
+            jobs: vec![(REPORT_JOB, S, 409, "version.changed"); 9],
+            objects: Some(session(Some((2, "claimed", "stop", "t2")), None)),
+            ..Script::default()
+        });
+        let d = quick(&base, &socket, &[S]);
+        d.handle_session(&session(Some((1, "open", "stop", "t")), None), &[Part::Run]);
+        assert_eq!(calls(&shared, REPORT_JOB).len(), 1);
+        assert!(lock(&d.reports).is_empty());
+    }
+
+    /// An input whose claim is overtaken again and again is claimed later with the same key and
+    /// typed once; after its time not at all.
+    #[test]
+    fn a_claim_overtaken_again_and_again_is_made_later() {
+        let open = session(Some((1, "open", "keys", "t")), None);
+        let at_once = VERSION_RETRIES as usize + 1;
+        for (times, typed) in [(9, 1), (2000, 0)] {
+            let (socket, asked) = pane_host(vec![(200, "")], Duration::ZERO);
+            let (base, shared) = kernel(Script {
+                jobs: vec![("/ops/claimJob", S, 409, "version.changed"); times],
+                claim: json!({ "payload": "ls", "enter": false, "paneRef": "%1" }),
+                objects: Some(open.clone()),
+                ..Script::default()
+            });
+            let d = quick(&base, &socket, &[S]);
+            d.handle_session(&open, &[Part::Run]);
+            assert_eq!(calls(&shared, "/ops/claimJob").len(), at_once);
+            assert!(lock(&asked).is_empty());
+            pace(&d, || lock(&d.claims).is_empty());
+            let claims = calls(&shared, "/ops/claimJob");
+            if typed == 1 {
+                assert_eq!(claims.len(), 10);
+            } else {
+                assert!(
+                    (2 * at_once..=8 * at_once).contains(&claims.len()),
+                    "{}",
+                    claims.len()
+                );
+            }
+            assert!(claims.iter().all(|c| c.headers["idempotency-key"]
+                == claims[0].headers["idempotency-key"]
+                && c.body == claims[0].body));
+            let lines = lock(&asked);
+            let n = lines.iter().filter(|l| l.contains("/text")).count();
+            assert_eq!(n, typed);
+        }
     }
 }

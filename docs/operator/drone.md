@@ -125,14 +125,15 @@ token comes from a secret file.
      starts anew once a claim or report at that session goes through.
    - **A version conflict.** When the kernel answers `version.changed` (the session was written
      between reading and claiming, by a state report for example), the drone reads the session
-     and tries again, up to three times per call.
+     and tries again with the same key, up to three times at once and then later, as with an object
+     someone holds (below). The module reads the present version at every call.
    - An enrolment waiting for its turn is kept by session, part and number. Before the drone takes
      it up it reads the session, and drops the job without a report when the part carries another
      one by then.
    - **An object someone holds.** When the kernel answers `lock.held` or `order.retry`, someone else
-     holds the session, the agent or the fleet this moment, the module's schedule for example. The
-     drone goes on with other jobs and makes the same call again, with the same key, after 1, 2 and
-     4 s, then every 5 s. A claim: while the job is open, an input for 20 s at most (the kernel may
+     holds the session, the agent or the fleet this moment, the module's schedule for example; an
+     object written again and again (`version.changed`) counts the same. The drone goes on with
+     other jobs and makes the same call again, with the same key, after 1, 2 and 4 s, then every 5 s. A claim: while the job is open, an input for 20 s at most (the kernel may
      take 10 s to answer, and an input lives 30 s). A report: for 150 s; then the log says `given
      up`, and the job ends as `unknown` **although it was carried out: look into the pane before you
      repeat it**. After a report that came late the drone reports the session's state anew. For
