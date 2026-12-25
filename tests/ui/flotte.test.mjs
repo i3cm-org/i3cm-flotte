@@ -436,6 +436,52 @@ test("manage fleets: a missing right or any other refusal shows no way out", asy
   }
 });
 
+test("manage fleets: a refusal by another module names its reason and the way out, where an account was to be deleted", async () => {
+  const NEW = "00000000-0000-4000-8000-00000000acc2";
+  const bound = { error_id: "other.account_bound", description: "still in a team", hint: "" };
+  const minimum = { error_id: "integrity.violated", description: "the end state violates integrity rules", hint: "",
+    params: { violations: [{ error_id: "cardinality.violated" }, { error_id: "cardinality.violated" }] } };
+  const note = async (op, answer, status, body, extra = {}) => {
+    const { p, api } = fleetsPage({
+      "POST /v1/modules/flotte/ops/overview": { body: fleetWith(agent({ accountOrigin: "module:flotte", ...extra })) },
+      [`POST /v1/modules/flotte/ops/${op}`]: { status, body },
+    });
+    await settle(); await settle();
+    if (op === "linkAccount") find(p, "data-agent", A1).querySelector("input").value = NEW;
+    click(find(p, "data-do", op === "linkAccount" ? "link" : "remove"));
+    if (answer) click(find(p, "data-do", `${op === "linkAccount" ? "link" : "remove"}-${answer}`));
+    await settle(); await settle();
+    assert.equal(opCalls(api, op).length, 1);
+    return p.querySelector(".flotte-note");
+  };
+  for (const op of ["removeAgent", "linkAccount"]) {
+    // caught by the module: its own error with the reason
+    let n = await note(op, "delete", 409, { error_id: "flotte.account_not_deleted", description: "x", hint: "", params: { kernelError: "other.account_bound" } });
+    assert.match(n.querySelector(".flotte-way-out").textContent, /flotte-ui-delete-account-failed \(other\.account_bound\)/);
+    // given at the end of the order: as it is, with the way out beside it
+    for (const status of [400, 409, 422]) {
+      n = await note(op, "delete", status, bound);
+      assert.match(n.querySelector(".flotte-way-out").textContent, /still in a team \(other\.account_bound\) flotte-ui-delete-account-refused/);
+    }
+    n = await note(op, "delete", 409, minimum);
+    assert.match(n.querySelector(".flotte-way-out").textContent, /integrity rules \(integrity\.violated, cardinality\.violated\) flotte-ui-delete-account-refused/);
+    // the account was kept, or the refusal is of another kind
+    for (const [answer, status, body] of [
+      ["keep", 409, bound], ["delete", 404, { ...bound, error_id: "object.not_found" }], ["delete", 500, bound],
+      ["delete", 409, { ...bound, error_id: "version.changed" }], ["delete", 409, { ...bound, error_id: "flotte.other" }],
+    ]) {
+      n = await note(op, answer, status, body);
+      assert.match(n.textContent, /still in a team/, `${op} ${answer} ${body.error_id}`);
+      assert.equal(n.querySelector(".flotte-way-out"), null, `${op} ${answer} ${body.error_id}`);
+    }
+  }
+  // no account of the agent goes
+  const n = await note("linkAccount", null, 409, bound, { account: null, accountOrigin: null });
+  assert.equal(n.querySelector(".flotte-way-out"), null);
+  const fs = await import("node:fs");
+  for (const lang of ["en", "de"]) assert.match(fs.readFileSync(`i3cm/i18n/${lang}.ftl`, "utf8"), /^flotte-ui-delete-account-refused = /m);
+});
+
 test("a field for an account takes its id only: a login name calls nothing and says so", async () => {
   const calls = (api, op) => api.calls.filter((c) => c.path === `/v1/modules/flotte/ops/${op}`);
   const manage = () => fleetsPage({

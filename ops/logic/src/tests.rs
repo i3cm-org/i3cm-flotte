@@ -3929,6 +3929,61 @@ fn link_account_can_keep_the_earlier_account_switched_off() {
     assert!(!t.k.w.borrow().deactivated(&other));
 }
 
+/// Another module does not let the account go. A refusal by its hook on the deletion becomes
+/// `flotte.account_not_deleted` with its error id and the way out; one judged only at the end of the
+/// order (the minimum of a reference, say) reaches the caller as it is, since no code of this module
+/// runs any more. Either way nothing is changed, `keep` goes through, and the refusal does not touch
+/// the end of the removal, which deletes no account.
+#[test]
+fn another_module_refuses_the_deletion() {
+    let own = json!({ "error_id": "other.account_bound", "status": 409, "description": "bound", "params": {} });
+    let ends = json!({ "error_id": "integrity.violated", "status": 409, "description": "end state",
+        "params": { "violations": [{ "error_id": "cardinality.violated", "reference": "other:Member.account" }] } });
+    for (at_end, refusal) in [(false, &own), (true, &own), (true, &ends)] {
+        let t = T::new();
+        let (agent, session, acc, token) = made_agent(&t);
+        let room = t.k.w.borrow().objs[&session].rooms[0].clone();
+        let other = t.k.agent_account("replacement");
+        {
+            let mut w = t.k.w.borrow_mut();
+            let at = if at_end {
+                &mut w.refused_at_end
+            } else {
+                &mut w.refused_before
+            };
+            at.insert(acc.clone(), refusal.to_string());
+        }
+        for (op, p) in [
+            ("removeAgent", json!({ "agent": agent })),
+            ("linkAccount", json!({ "agent": agent, "account": other })),
+        ] {
+            let e = t.k.call(&t.admin, op, p, Via::Request).unwrap_err();
+            let v: Value = serde_json::from_str(&e).unwrap();
+            if at_end {
+                assert_eq!(&v, refusal, "{op}");
+            } else {
+                assert_eq!(v["error_id"], json!("flotte.account_not_deleted"));
+                assert_eq!(v["params"]["kernelError"], json!("other.account_bound"));
+                assert!(s(&v, "hint").contains("another module may refuse"));
+                assert!(s(&v, "hint").contains("`account: \"keep\"` for removeAgent"));
+            }
+            let w = t.k.w.borrow();
+            assert_eq!(w.targets(&agent, "account"), vec![acc.clone()], "{op}");
+            assert_eq!(w.attr(&agent, "state"), json!("active"));
+            assert!(!w.is(&session, WIPE) && !w.holds_at(&other, "flotte:agent", &room));
+            drop(w);
+            assert_eq!(powers(&t, &acc, &token, &room), (true, true, true), "{op}");
+        }
+        let p = json!({ "agent": agent, "account": "keep" });
+        let r = ok(t.k.call(&t.admin, "removeAgent", p, Via::Request));
+        assert_eq!(r["accountKept"], json!(acc));
+        let (lock, _) = lock_wipe(&t.k, &t.drone).unwrap();
+        ok(report_wipe(&t.k, &t.drone, &lock, &session));
+        let w = t.k.w.borrow();
+        assert!(!w.objs.contains_key(&agent) && w.deactivated(&acc));
+    }
+}
+
 /// A kept account counts against its sponsor's 20 until somebody deletes it.
 #[test]
 fn a_kept_account_counts_against_the_limit() {

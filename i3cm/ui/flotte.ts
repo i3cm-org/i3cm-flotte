@@ -446,6 +446,23 @@ function heldOnly(e: unknown): boolean {
   return e instanceof ApiError && e.status === 409 && !!e.error_id && HELD_ERRORS.includes(e.error_id);
 }
 
+/** Refusals that pass by themselves, beside `HELD_ERRORS`. */
+const PASSING_ERRORS = ["version.changed", "tenant.busy", "server.busy", "tx.too_many"];
+
+/** Whether the kernel or another module refused what an operation of this module wrote: no error of
+ * this module, no missing right or object (404), nothing that passes by itself. */
+function refusedElsewhere(e: ApiError): boolean {
+  return [400, 409, 422].includes(e.status) && !!e.error_id && !e.error_id.startsWith("flotte.")
+    && ![...HELD_ERRORS, ...PASSING_ERRORS, "rights.denied"].includes(e.error_id);
+}
+
+/** The error id of a refusal, with those of the violations it lists. */
+function refusalIds(e: ApiError): string[] {
+  const list = (e.params as { violations?: unknown } | null | undefined)?.violations;
+  const ids = (Array.isArray(list) ? list : []).map((v) => v?.error_id).filter((x) => typeof x === "string");
+  return [...new Set([e.error_id as string, ...ids])];
+}
+
 /** Runs a call and repeats it as it is after a refusal of a moment. Never after anything else: a
  * lost connection, a timeout or a 5xx leaves open whether the call took effect. */
 export async function repeated<T>(call: () => Promise<T>): Promise<T> {
@@ -514,10 +531,12 @@ abstract class FlottePage extends I3cmElement {
 
   /** Shows an error. When the module could not delete an agent's account
    * (`flotte.account_not_deleted`, from `removeAgent` or `linkAccount`), the page says so in its
-   * own words, with the way out; for every other error the way out is not shown: it would be wrong
-   * for a missing right or any other refusal. `pane`: the error came
+   * own words, with the reason and the way out. `deleting`: the call was to delete such an account.
+   * A refusal the kernel or another module gives only at the end of the order arrives as it is
+   * (`refusedElsewhere`); the way out then stands beside it, as a possibility. For every other
+   * error it is not shown: it would be wrong for a missing right. `pane`: the error came
    * from the pane route, whose `rights.denied` means no right to type into the pane. */
-  protected fail(e: unknown, pane = false): void {
+  protected fail(e: unknown, pane = false, deleting = false): void {
     let text: HTMLElement | string = String(e);
     if (e instanceof SealError) {
       text = this.t(`flotte-ui-seal-error-${e.reason.replace("_", "-")}`);
@@ -526,9 +545,12 @@ abstract class FlottePage extends I3cmElement {
       const reason = typeof params.reason === "string" ? params.reason
         : typeof params.kernelError === "string" ? params.kernelError : null;
       if (e.error_id === "flotte.account_not_deleted") {
-        text = el("span", { class: "flotte-way-out" }, this.t("flotte-ui-delete-account-failed"));
+        text = el("span", { class: "flotte-way-out" }, this.t("flotte-ui-delete-account-failed"), reason ? ` (${reason})` : "");
       } else if (heldOnly(e)) {
         text = this.t("flotte-ui-error-lock-held");
+      } else if (deleting && refusedElsewhere(e)) {
+        text = el("span", { class: "flotte-way-out" }, [e.description, e.hint].filter((x) => !!x).join(" "),
+          ` (${refusalIds(e).join(", ")}) `, this.t("flotte-ui-delete-account-refused"));
       } else if (e.error_id && MODULE_ERRORS.includes(e.error_id)) {
         text = this.t(`flotte-ui-error-${e.error_id.replace(".", "-")}`);
       } else if (e.error_id === "flotte.bad_parameters") {
@@ -575,7 +597,7 @@ abstract class FlottePage extends I3cmElement {
       await this.reload();
       after?.(answer);
     } catch (e) {
-      this.fail(e);
+      this.fail(e, false, params.account === "delete" || params.oldAccount === "delete");
     }
   }
 

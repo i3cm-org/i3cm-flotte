@@ -1096,9 +1096,12 @@ fn module_account(sys: &dyn Host, account: &str) -> Result<bool, String> {
 ///
 /// The operation is one order: when ending the tokens or deleting fails, the kernel aborts the
 /// whole operation, and nothing of it stays. A refused deletion (the account holds assignments or
-/// memberships outside the module's rooms, or another object points to it) is answered with
+/// memberships outside the module's rooms, another object points to it, or a hook of another module
+/// refuses) is answered with
 /// `flotte.account_not_deleted`, the kernel's own error id in `params.kernelError`, so that the
-/// caller can tell it from a missing right of its own; it is still an error, and still aborts.
+/// caller can tell it from a missing right of its own; it is still an error, and still aborts. What the
+/// kernel judges only at the end of the order (the minimum of a reference, a hook of another module
+/// there) comes after this code: the caller gets that error as the kernel gives it.
 fn delete_module_account(sys: &dyn Host, account: &str) -> Result<(), String> {
     if module_account(sys, account)? {
         sys.revoke_tokens(account)?;
@@ -1177,7 +1180,7 @@ fn account_not_deleted(account: &str, e: String) -> String {
         "flotte.account_not_deleted",
         409,
         "the agent's account could not be deleted, so nothing was changed",
-        "The account may hold assignments or memberships outside this module's rooms, or another object may still point to it: its sponsor or a tenant administrator ends that, or a tenant administrator deletes the account; then try again. Or keep the account, switched off: `account: \"keep\"` for removeAgent, `oldAccount: \"keep\"` for linkAccount.",
+        "The account may hold assignments or memberships outside this module's rooms, another object may still point to it, or another module may refuse, for the reason in `params.kernelError`: its sponsor or a tenant administrator ends that, or a tenant administrator deletes the account; then try again. Or keep the account, switched off: `account: \"keep\"` for removeAgent, `oldAccount: \"keep\"` for linkAccount.",
         json!({ "account": account, "kernelError": if id.is_empty() { e } else { id } }),
     )
 }

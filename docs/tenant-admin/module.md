@@ -417,13 +417,27 @@ own rights.
   or to whoever linked it, if one of them is active. If not, and for a task at a fleet, whose assignee
   stays, give the task away in the module `tasks` yourself, or remove the agent.
 - **When the account cannot be deleted:** the kernel may refuse to delete an account of the module, for
-  one of two reasons: it holds assignments or memberships outside the module's rooms (its sponsor
-  can give it some), or an object outside the module still points to it. The module answers `flotte.account_not_deleted` (with the kernel's
-  error id in `params.kernelError`) and `removeAgent` (or `linkAccount`) is
+  one of these reasons: it holds assignments or memberships outside the module's rooms (its sponsor
+  can give it some), an object outside the module still points to it, or another module refuses,
+  for example because the account is still a member there. The module answers
+  `flotte.account_not_deleted` (with the error id of the refusal in `params.kernelError`) and `removeAgent` (or `linkAccount`) is
   aborted as a whole: the agent stays, with its account and token. Way out: do it again and keep the
   account (above). Or the sponsor or a tenant administrator ends what holds the account, or a tenant
-  administrator deletes it; then run the operation again. The page shows this way out for that error only; a missing right
-  of the caller (`rights.denied`) or any other refusal is shown as it is.
+  administrator deletes it; then run the operation again. The page shows the reason and this way
+  out. Some refusals come only at the end of the order, after the module's own check, and arrive as
+  the kernel or the other module gives them, for example `integrity.violated` with
+  `cardinality.violated` in `params.violations`. Nothing is changed then either, and the same way
+  out applies; the page adds it to the message. A missing right of the caller (`rights.denied`) is
+  shown as it is.
+- **When another module holds the account,** go in this order:
+  1. Remove the agent, or link another account, and keep the account: it is switched off.
+  2. An administrator releases the account in the other module, for example ends its membership of
+     a team in the messaging module `a2a`. A module may let only an administrator do that, and only
+     for an account that is switched off; this module cannot do it for you.
+  3. A tenant administrator deletes the account. This module no longer can: it has let go of it.
+
+  The removal of the agent itself does not wait for steps 2 and 3. It deletes no account, so such a
+  refusal does not bring it into the failure list.
 - **An account deleted outside the module** (by a tenant administrator) leaves the agent without
   an account: `issueCode` answers `flotte.no_account`, the pane is not found, and
   `createAccount` makes a new one. Within a minute the module forgets the account's id, and the

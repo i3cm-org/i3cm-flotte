@@ -575,6 +575,11 @@ pub struct World {
     /// assumption: no such kernel has been measured. Off, the references to a deleted object end
     /// with it, as in kernel 0.12
     pub protect: bool,
+    /// tests: agent accounts another module does not let go, with its error: refused by a `before`
+    /// hook on the deletion
+    pub refused_before: BTreeMap<String, String>,
+    /// tests: the same, refused only at the end of the order, after the module's code ran
+    pub refused_at_end: BTreeMap<String, String>,
     /// the references a deletion of the open order (or of the transaction this state is of) ended:
     /// with [`World::protect`] none of them may come from an object that is still there
     dangling: Vec<Link>,
@@ -1816,6 +1821,11 @@ impl World {
     /// (`integrity.violated`).
     pub fn end_state(&self) -> Result<(), String> {
         self.check_referenced()?;
+        for (id, e) in &self.refused_at_end {
+            if !self.objs.contains_key(id) {
+                return Err(e.clone());
+            }
+        }
         let mut violations = Vec::new();
         for (id, o) in &self.objs {
             for (t, end) in REQUIRED {
@@ -2016,6 +2026,9 @@ impl World {
     }
 
     fn delete_account_checked(&mut self, account: &str, id: &str) -> Result<(), String> {
+        if let Some(e) = self.refused_before.get(id) {
+            return Err(e.clone());
+        }
         if account != self.carrier {
             return Err(err("rights.denied", 404));
         }
