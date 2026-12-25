@@ -454,7 +454,8 @@ test("manage fleets: a refusal by another module names its reason and the way ou
     click(find(p, "data-do", op === "linkAccount" ? "link" : "remove"));
     if (answer) click(find(p, "data-do", `${op === "linkAccount" ? "link" : "remove"}-${answer}`));
     await settle(); await settle();
-    assert.equal(opCalls(api, op).length, 1);
+    // the page calls a removal once more after `object.not_found`, and nothing else
+    assert.equal(opCalls(api, op).length, op === "removeAgent" && body.error_id === "object.not_found" ? 2 : 1);
     return p.querySelector(".flotte-note");
   };
   for (const op of ["removeAgent", "linkAccount"]) {
