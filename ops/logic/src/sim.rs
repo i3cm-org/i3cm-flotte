@@ -622,6 +622,8 @@ pub struct World {
     pub paused: BTreeSet<String>,
     /// every reported attempt as it came in, with its object
     pub reported: Vec<Value>,
+    /// tests: the objects of every lock a transaction asked for, refused ones too
+    pub tx_locks: Vec<Vec<String>>,
     /// explicit transactions by id, ended ones too
     pub txs: BTreeMap<String, Tx>,
     /// while an operation is open: the state outside its order, which side requests work on and a

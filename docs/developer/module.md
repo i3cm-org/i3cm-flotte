@@ -571,7 +571,8 @@ only on a change:
 - An assignment of `flotte:agent` that ended outside the module: the agent forgets its id
   (`overview` then says `assigned: false`).
 - An account switched off or on again: `accountActive`, also of an agent being removed whose account
-  is left; emptied there when the account was deleted. This writes the agent alone, never the session.
+  is left; emptied there when the account was deleted. This locks and writes the agent
+  alone, never the session, which the drone may hold.
 - For an account of another module with `linkedBy` set: `sponsorChanged`, when the account's
   sponsor is not `linkedBy` any more. Only while the module can read the account's sponsor;
   otherwise it writes nothing, without an error.

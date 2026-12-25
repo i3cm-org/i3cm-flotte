@@ -3346,6 +3346,67 @@ fn an_agent_being_removed_names_no_account_that_is_gone() {
     }
 }
 
+/// While the drone holds the session for the removal, the schedule still says at the agent what
+/// became of its account: it neither locks the session nor writes it, and the drone goes on.
+#[test]
+fn the_schedule_and_the_drones_lock_on_a_removal_never_meet() {
+    let t = T::new();
+    let (agent, session, acc, _) = made_agent(&t);
+    let p = json!({ "agent": agent, "account": "keep" });
+    ok(t.k.call(&t.admin, "removeAgent", p, Via::Request));
+    let active = || t.k.w.borrow().attr(&agent, "accountActive");
+    let (lock, held) = lock_wipe(&t.k, &t.drone).unwrap();
+    assert_eq!(held, session);
+    let version = t.version(&session);
+    let before = t.k.w.borrow().tx_locks.len();
+    let run = |what: &str| {
+        let r = ok(t.k.schedule());
+        (r["deferred"].clone(), r["failed"].clone(), r[what].clone())
+    };
+    t.k.switch_on(&acc);
+    assert_eq!(run("agentsShown"), (json!(0), json!(0), json!(1)));
+    assert_eq!(active(), json!(true));
+    // the session as it is when the transaction runs, not as the run found it: here its id of
+    // the account went in between, and nothing is written of an account nobody names
+    t.k.switch_off(&acc);
+    t.k.w.borrow_mut().meanwhile = Some((
+        session.clone(),
+        "flotte:Session",
+        json!({ "accountId": null }),
+    ));
+    assert_eq!(run("agentsShown"), (json!(0), json!(0), json!(0)));
+    assert_eq!(active(), json!(true));
+    t.k.w
+        .borrow_mut()
+        .objs
+        .get_mut(&session)
+        .unwrap()
+        .attrs
+        .insert("accountId".into(), json!(acc));
+    t.k.delete_as_admin(&acc).unwrap();
+    assert_eq!(run("accountsGone"), (json!(0), json!(0), json!(1)));
+    assert!(active().is_null());
+    assert_eq!(
+        t.k.w.borrow().tx_locks[before..],
+        [[agent.clone()], [agent.clone()], [agent.clone()]],
+        "the session stays free for the drone"
+    );
+    // one write came from the test itself
+    assert_eq!(t.version(&session), version + 1);
+    ok(report_wipe(&t.k, &t.drone, &lock, &session));
+    // a removal whose session lacks its part is still written there
+    let t = T::new();
+    let p = json!({ "agent": t.agent });
+    ok(t.k.call(&t.admin, "removeAgent", p, Via::Request));
+    {
+        let mut w = t.k.w.borrow_mut();
+        let o = w.objs.get_mut(&t.session).unwrap();
+        o.parts.remove("flotte:WipeJob");
+        o.types.retain(|x| x != "flotte:WipeJob");
+    }
+    assert_eq!(ok(t.k.schedule())["wipesAdded"], json!(1));
+}
+
 /// An agent account below `flotte` that the module did not make is never deleted by the module,
 /// even where the carrier's right would reach it: here one a tenant administrator placed in the
 /// room `_accounts` of a fleet made in this run. The carrier's `account-info` answers

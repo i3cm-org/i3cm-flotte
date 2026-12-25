@@ -879,6 +879,7 @@ impl World {
                 })
                 .ok_or_else(|| bad_request(F, "objects are ids"))?,
         };
+        self.tx_locks.push(objects.clone());
         self.refuse_written(&objects)?;
         self.side(who)?;
         let mut t = self.owned_open(who, id)?;

@@ -3132,7 +3132,8 @@ pub fn guard(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, Stri
 /// switched off or on (`accountActive`), a sponsor who is no longer `linkedBy`
 /// (`sponsorChanged`, for accounts of another module, only while it reads the sponsor), and it
 /// drops a sealed code older than its code. It ends or removes nothing because of these.
-/// Each session is written with its agent, in a transaction of its own ([`crate::units`]).
+/// Each session is written with its agent, in a transaction of its own ([`crate::units`]); an agent
+/// whose session has a removal waiting alone, so that the drone's lock and the schedule's never meet.
 pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
     let mut run = Run::new(h, "tick", 60_000, p)?;
     let sessions = query_all(h, SESSION, json!({ "references": true, "limit": 500 }))?;
@@ -3171,6 +3172,10 @@ pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
                 .and_then(|a| first_ref(a, "fleet"))
                 .unwrap_or_default(),
             silent: false,
+            wiped: a
+                .as_ref()
+                .is_some_and(|a| attr_str(a, AGENT, "state") == "removing")
+                && s.as_ref().is_some_and(|s| job::wipe(s).is_some()),
         };
         members.insert(u.id().to_string(), u.fleet.clone());
         // jobs age without a single read; only what changed at the account takes some
@@ -3210,6 +3215,9 @@ struct TickUnit {
     fleet: String,
     /// a job the drone never took ends: the fleet's drone is silent since now
     silent: bool,
+    /// the agent is being removed and its session carries the removal: the session is the drone's,
+    /// and only the agent is locked and written
+    wiped: bool,
 }
 
 impl Unit for TickUnit {
@@ -3246,7 +3254,12 @@ impl Work for TickWork {
 
     /// With the fleet when its mark is due: the job ends and the mark is set together, or neither.
     /// A later run would not set the mark, since it finds no open job any more.
+    /// A session the drone may hold for the removal is not locked: its lock would refuse the
+    /// unit, and the unit's lock would stand in the drone's way.
     fn objects(&self, u: &TickUnit) -> Vec<String> {
+        if u.wiped {
+            return u.agent.iter().cloned().collect();
+        }
         let mut ids: Vec<String> = u.session.iter().chain(&u.agent).cloned().collect();
         if u.silent && !u.fleet.is_empty() && !self.silent.contains(&u.fleet) {
             ids.push(u.fleet.clone());
@@ -3263,7 +3276,11 @@ impl Work for TickWork {
         let t = h.now_ms()?;
         let get = |id: &Option<String>| id.as_ref().and_then(|id| now.get(id));
         let (s, a) = (get(&u.session), get(&u.agent));
-        let mut plan = plan_unit(h, s, a, a, t)?;
+        let mut plan = if u.wiped {
+            plan_wiped(h, u, a)?
+        } else {
+            plan_unit(h, s, a, a, t)?
+        };
         if plan.silent && !u.fleet.is_empty() && !self.silent.contains(&u.fleet) {
             match now.get(&u.fleet) {
                 Some(f) if attr(f, FLEET, "droneSilentSince").is_none() => plan.ops.push(update(
@@ -3454,6 +3471,21 @@ fn plan_unit(
     }
     if let Some(a) = a {
         plan_agent(h, a, s, t, &mut out)?;
+    }
+    Ok(out)
+}
+
+/// Plans an agent whose session is the drone's: the agent alone. The session is not locked, so it is
+/// read anew for the id of the account, and nothing is written there; that id never changes again
+/// once the removal began, it only goes.
+fn plan_wiped(h: &dyn Host, u: &TickUnit, a: Option<&Value>) -> Result<TickPlan, String> {
+    let mut out = TickPlan::default();
+    let s = match &u.session {
+        Some(id) => look(h, id)?,
+        None => None,
+    };
+    if let Some(a) = a {
+        plan_removing(h, a, s.as_ref(), &mut out)?;
     }
     Ok(out)
 }
