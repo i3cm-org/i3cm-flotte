@@ -514,8 +514,9 @@ pub struct Event {
 }
 
 /// A whole operation of someone else, run and committed just before the first order of the one
-/// under way. The kernel has one writer per tenant at a time: once an operation has written, no
-/// other one comes in between, so this is every way two of them interleave.
+/// under way. The kernel locks what an order writes or holds until the operation ends, and an
+/// expected version is compared when the object is locked: one that comes in later still meets
+/// that lock or that comparison.
 #[derive(Clone)]
 pub struct Between(pub std::sync::Arc<dyn Fn(&Kernel) + Send + Sync>);
 
@@ -1314,6 +1315,12 @@ impl World {
                         }
                         self.local.insert(r.into(), id.clone());
                         created.insert(r.into(), json!(id));
+                    }
+                }
+                // locks the object until the order ends and writes nothing
+                "hold" => {
+                    if !self.objs.contains_key(&id) {
+                        return Err(err("object.not_found", 404));
                     }
                 }
                 "attach" => {

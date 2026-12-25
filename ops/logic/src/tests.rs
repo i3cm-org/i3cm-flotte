@@ -10122,6 +10122,18 @@ fn two_bindings_at_once_leave_one_assignment() {
     let make = ask("createAccount", json!({ "agent": agent }));
     assert_eq!(eid(overtaken(&t, &make, &make)), "version.changed");
     assert_eq!(rights_at(&t, &room, "flotte:agent").len(), 1);
+    // an account made and one linked
+    let (agent, room) = {
+        let (who, op, p) = add("three");
+        let r = ok(t.k.call(&who, op, p, Via::Request));
+        (s(&r, "agent"), s(&r, "room"))
+    };
+    let a3 = t.k.agent_account("a3");
+    let make = ask("createAccount", json!({ "agent": agent }));
+    let link = ask("linkAccount", json!({ "agent": agent, "account": a3 }));
+    assert_eq!(eid(overtaken(&t, &make, &link)), "version.changed");
+    let left = rights_at(&t, &room, "flotte:agent");
+    assert_eq!((left.len(), &left[0].1), (1, &a3));
     // a fleet retired while a drone is bound
     let p = json!({ "name": "empty" });
     let r = ok(t.k.call(&t.admin, "createFleet", p, Via::Request));
@@ -10132,4 +10144,80 @@ fn two_bindings_at_once_leave_one_assignment() {
     let (who, op, p) = retire;
     ok(t.k.call(&who, op, p, Via::Request));
     assert_eq!(rights_at(&t, &room, "flotte:drone").len(), 0);
+}
+
+/// A drone serves one fleet and an account one agent, also when two ask at once: no object of the
+/// module carries that rule, so the operations go one after the other.
+#[test]
+fn nothing_is_bound_twice_at_once() {
+    let t = T::new();
+    let ask = |op: &'static str, p: Value| -> Asked { (t.admin.clone(), op, p) };
+    let fleet = |n: &str| {
+        let p = json!({ "name": n });
+        let r = ok(t.k.call(&t.admin, "createFleet", p, Via::Request));
+        (s(&r, "fleet"), s(&r, "room"))
+    };
+    let ((f1, r1), (f2, r2)) = (fleet("one"), fleet("two"));
+    let d = t.k.drone_account("d");
+    let bind = |f: &str| ask("bindDrone", json!({ "fleet": f, "drone": d }));
+    let r = overtaken(&t, &bind(&f1), &bind(&f2));
+    assert_eq!(eid(r), "flotte.bad_drone");
+    assert!(rights_at(&t, &r1, "flotte:drone").is_empty());
+    assert_eq!(rights_at(&t, &r2, "flotte:drone").len(), 1);
+    let (other, _, _) = second_agent(&t);
+    let a = t.k.agent_account("a");
+    let link = |x: &str| ask("linkAccount", json!({ "agent": x, "account": a }));
+    let r = overtaken(&t, &link(&other), &link(&t.agent));
+    assert_eq!(eid(r), "flotte.bad_account");
+    assert!(!t.k.w.borrow().targets(&other, "account").contains(&a));
+    let held: Vec<Value> =
+        t.k.w
+            .borrow()
+            .orders
+            .iter()
+            .map(|(_, o)| o.clone())
+            .collect();
+    let oldest = json!([{ "op": "hold", "id": t.fleet }]);
+    assert!(held.contains(&oldest), "the oldest fleet is held");
+}
+
+/// Other operations that rest on what they read of the fleet or the agent.
+#[test]
+fn an_operation_overtaken_at_its_fleet_or_agent_changes_nothing() {
+    let t = T::new();
+    let ask = |op: &'static str, p: Value| -> Asked { (t.admin.clone(), op, p) };
+    // the drone registers while the fleet gets another one
+    let d = t.k.drone_account("d");
+    let p = json!({ "fleet": t.fleet, "profiles": ["shell"], "droneVersion": crate::VERSION, "sealKey": "b2xk" });
+    let register: Asked = (t.drone.clone(), "registerDrone", p);
+    let bind = ask("bindDrone", json!({ "fleet": t.fleet, "drone": d }));
+    assert_eq!(eid(overtaken(&t, &register, &bind)), "version.changed");
+    assert_ne!(t.k.w.borrow().attr(&t.fleet, "sealKey"), json!("b2xk"));
+    // a code asked for while the agent gets another account
+    let p = json!({ "fleet": t.fleet, "name": "coded", "profile": "shell" });
+    let r = ok(t.k.call(&t.admin, "addAgent", p, Via::Request));
+    let agent = json!({ "agent": s(&r, "agent") });
+    ok(t.k.call(&t.admin, "createAccount", agent.clone(), Via::Request));
+    let a = t.k.agent_account("a");
+    let link = ask(
+        "linkAccount",
+        json!({ "agent": s(&r, "agent"), "account": a }),
+    );
+    let r = overtaken(&t, &ask("issueCode", agent), &link);
+    assert_eq!(eid(r), "version.changed");
+    // an agent removed while its account is linked anew
+    let f = F::new();
+    let t = &f.t;
+    let link = |waker: &str| {
+        let p = json!({ "agent": f.agent, "account": f.acc, "waker": waker });
+        (t.admin.clone(), "linkAccount", p)
+    };
+    let (who, op, p) = link(&t.drone);
+    ok(t.k.call(&who, op, p, Via::Request));
+    let remove: Asked = (t.admin.clone(), "removeAgent", json!({ "agent": f.agent }));
+    let r = overtaken(t, &remove, &link(&d));
+    assert_eq!(eid(r), "version.changed");
+    ok(t.k.call(&t.admin, "removeAgent", remove.2, Via::Request));
+    let room = t.k.w.borrow().objs[&f.session].rooms[0].clone();
+    assert!(rights_at(t, &room, "flotte:agent").is_empty());
 }

@@ -192,7 +192,10 @@ at the session.
   version.changed`: call it again. Only `showPane` writes its snapshot job without the version: a
   snapshot asked for twice does no harm. The same holds for every order that writes `holders` of a
   session or `accountAssignment` and `droneAssignment`, the ids of assignments, at the agent or the
-  fleet it was read from.
+  fleet it was read from, and for `registerDrone` and `issueCode`. That a drone serves one fleet and an
+  account one agent is a rule no single object of the module carries: `bindDrone` and
+  `linkAccount` hold the module's oldest fleet (`hold`) before they look again, so they go one after
+  the other. A call that waited may get `409 order.retry` instead of `version.changed`; call it again too.
 - **An input over a running stop:** whoever types through a pane profile gets `rights.denied`
   there, not `flotte.job_pending`, because the stop ends the pane profiles of the run.
 - **The input of a `keys` job** is on the part only from `sendKeys` until the drone takes it:

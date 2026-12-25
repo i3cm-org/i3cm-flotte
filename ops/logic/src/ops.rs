@@ -393,6 +393,22 @@ fn order_at(sys: &dyn Host, read: &Value, ops: &[Value]) -> Result<Value, String
     }))
 }
 
+/// Lets only one operation at a time go on from here to its end: for a rule no single object of the
+/// module carries (a drone serves one fleet, an account one agent; the carrier does not write
+/// accounts, so it cannot hold them). It holds the module's oldest fleet, whatever its state: none
+/// is ever deleted, and a new one is never the oldest. What the rule rests on is read after this.
+fn one_at_a_time(sys: &dyn Host) -> Result<(), String> {
+    let fleets = query_all(sys, FLEET, json!({ "limit": 500 }))?;
+    let oldest = fleets
+        .iter()
+        .map(|f| (attr_time(f, FLEET, "requestedAt"), id_of(f)))
+        .min();
+    match oldest {
+        Some((_, id)) => sys.order(&json!([{ "op": "hold", "id": id }])).map(|_| ()),
+        None => Ok(()),
+    }
+}
+
 /// The update that empties `droneSilentSince` of the fleet, when it is set: the drone answered.
 fn drone_heard(ctx: &Ctx) -> Option<Value> {
     attr(&ctx.fleet, FLEET, "droneSilentSince")
@@ -711,6 +727,12 @@ pub fn bind_drone(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
             json!({ "fleet": fleet_id, "drone": drone, "unchanged": true, "staleWakers": stale }),
         );
     }
+    // the same drone may be bound to another fleet at this moment
+    one_at_a_time(sys)?;
+    let d = sys.get(drone).map_err(|_| bad())?;
+    if refs(&d, "flotteFleet").iter().any(|f| f != fleet_id) {
+        return Err(bad());
+    }
     // the fleet first, in the version read: another binding in between would leave its assignment
     let mut ops = vec![update(fleet_id, FLEET, json!({ "boundBy": me }))];
     ops.extend(marks);
@@ -901,7 +923,8 @@ pub fn register_drone(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Va
             "state": state, "paneRef": attr_str(&ctx.session, SESSION, "paneRef"),
         }));
     }
-    sys.order(&json!(ops))?;
+    // in the version of the fleet read: it was not retired or given another drone in between
+    order_at(sys, &fleet, &ops)?;
     Ok(json!({ "fleet": fleet_id, "state": "running", "sessions": sessions }))
 }
 
@@ -1210,11 +1233,9 @@ pub fn issue_code(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
     let revoked = sys.revoke_tokens(&account)?;
     let code = sys.issue_redeem_code(&account, CODE_MINUTES)?;
     // until this code's time is over, no token is what is expected of the account
-    sys.order(&json!([update(
-        agent_id,
-        AGENT,
-        json!({ "codeAt": time::iso(now(sys)?) })
-    )]))?;
+    let at = json!({ "codeAt": time::iso(now(sys)?) });
+    // the agent still has this account
+    order_at(sys, &ctx.agent, &[update(agent_id, AGENT, at)])?;
     Ok(json!({
         "agent": agent_id, "agentName": attr_str(&ctx.agent, AGENT, "name"), "account": account,
         "code": code.get("secret").cloned().unwrap_or(Value::Null),
@@ -1316,7 +1337,8 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     {
         return Err(bad());
     }
-    if refs(&a, "flotteAgent").iter().any(|x| x != agent_id) {
+    let used = |a: &Value| refs(a, "flotteAgent").iter().any(|x| x != agent_id);
+    if used(&a) {
         return Err(bad());
     }
     // a member of the messaging module wakes one agent of a fleet
@@ -1437,6 +1459,13 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     };
     if let Some(j) = enrolment.as_ref().filter(|j| j.state != JobState::Open) {
         return Err(enroll_pending(agent_id, &ctx.session_id, j));
+    }
+    // the same account may be linked to another agent at this moment
+    if !same {
+        one_at_a_time(sys)?;
+        if sys.get(account).map_or(true, |a| used(&a)) {
+            return Err(bad());
+        }
     }
     // a new assignment: first the assignment, then the binding, last an old account the module
     // made is deleted
@@ -1699,7 +1728,10 @@ pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
         &time::iso(t),
         Some(&caller.me()),
     ));
-    order_at_session(sys, &ctx, &ops)?;
+    // both as read: a job at the session, or a new link at the agent, may have come in between
+    sys.order(&json!({ "ops": ops, "expectVersions": {
+        ctx.session_id.as_str(): version_of(&ctx.session), agent_id: version_of(&ctx.agent),
+    } }))?;
     // an account the module made ends its tokens and is deleted: it no longer counts against
     // its sponsor's limit
     if let Some(a) = account {
