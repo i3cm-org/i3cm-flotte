@@ -895,7 +895,9 @@ export class FlotteFleets extends FlottePage {
   private async stillThere(e: unknown, agent: string): Promise<boolean> {
     if (!(e instanceof ApiError) || e.status !== 404 || e.error_id !== "object.not_found") return false;
     try {
-      const now = await this.op<Overview>("overview", {});
+      // its fleet alone, if known: the shorter the look, the less can happen before the second call
+      const fleet = this.data?.fleets.find((f) => f.agents.some((x) => x.id === agent))?.id;
+      const now = await this.op<Overview>("overview", fleet ? { fleet } : {});
       return now.fleets.some((f) => f.agents.some((x) => x.id === agent && x.state === "active"));
     } catch {
       return false;

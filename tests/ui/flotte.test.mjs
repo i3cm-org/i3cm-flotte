@@ -1324,6 +1324,8 @@ test("a removal that misses something ended meanwhile is called once more, but o
     for (let i = 0; i < 6; i++) await settle();
     const made = opCalls(api, "removeAgent");
     assert.equal(made.length, calls, name);
+    const reads = opCalls(api, "overview").map((c) => c.body);
+    assert.deepEqual(reads[1], { fleet: overview(agent()).fleets[0].id }, "it looks at the agent's fleet alone");
     assert.ok(made.every((c) => c.body.account === "keep"), "the same choice");
     assert.equal(new Set(made.map((c) => c.headers["Idempotency-Key"])).size, calls, "a call of its own");
     const note = p.querySelector(".flotte-note").textContent;
