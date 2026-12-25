@@ -603,10 +603,14 @@ abstract class FlottePage extends I3cmElement {
   }
 
   /** Runs an operation and reads the overview again; `after` may put a notice from the answer into
-   * the note. `deletes`: the account the operation is to delete, for its error. */
-  protected async act<T = unknown>(name: string, params: Record<string, unknown>, after?: (answer: T) => void, deletes: string | null = null): Promise<void> {
+   * the note. `deletes`: the account the operation is to delete, for its error. `again`: whether the
+   * operation is called once more after this error. */
+  protected async act<T = unknown>(name: string, params: Record<string, unknown>, after?: (answer: T) => void, deletes: string | null = null, again?: (e: unknown) => Promise<boolean>): Promise<void> {
     try {
-      const answer = await this.op<T>(name, params);
+      const answer = await this.op<T>(name, params).catch(async (e) => {
+        if (!again || !(await again(e))) throw e;
+        return this.op<T>(name, params);
+      });
       this.note.replaceChildren();
       this.changed();
       // the notice comes last: rendering puts the note into the page anew, and a reader of the page
@@ -843,7 +847,9 @@ export class FlotteMain extends FlottePage {
     for (const h of a.session?.holders ?? []) {
       // the right of whoever started the session ends with the session, and with nothing else
       const left = h.recorded === false;
-      const mode = left && h.mode === "owner" ? "flotte-ui-mode-owner-left" : `flotte-ui-mode-${h.mode}`;
+      // someone who got this right otherwise need not have started any session
+      const given = !!(h.byHand || h.origin);
+      const mode = left && h.mode === "owner" ? (given ? "flotte-ui-mode-owner-given" : "flotte-ui-mode-owner-left") : `flotte-ui-mode-${h.mode}`;
       list.append(el("li", { "data-holder": h.account }, link(h.account, h.account), ` (${this.t(mode)}) `,
         h.byHand ? this.t("flotte-ui-holder-by-hand") : h.origin ? this.t("flotte-ui-holder-origin", { origin: h.origin }) : h.mode === "owner" && !left ? "" : el("button", { type: "button", "data-do": "unshare", onclick: () => void this.act("unsharePane", { agent: a.id, to: h.account }) }, this.t("flotte-ui-unshare"))));
     }
@@ -882,10 +888,24 @@ export class FlotteFleets extends FlottePage {
     cancel.focus?.();
   }
 
+  /** Whether `removeAgent` failed only because something it was to end went at the same moment, such as
+   * a right the module's schedule ended: `object.not_found`, while the agent is there and nobody
+   * removes it. The operation did nothing then. Of an agent that is gone or being removed the page
+   * shows the error: a second call would answer for the removal of someone else. */
+  private async stillThere(e: unknown, agent: string): Promise<boolean> {
+    if (!(e instanceof ApiError) || e.status !== 404 || e.error_id !== "object.not_found") return false;
+    try {
+      const now = await this.op<Overview>("overview", {});
+      return now.fleets.some((f) => f.agents.some((x) => x.id === agent && x.state === "active"));
+    } catch {
+      return false;
+    }
+  }
+
   private askRemove(a: AgentView, at: HTMLElement): void {
     const text = this.removeQuestion(a);
     const run = (more: { account?: string }) => void this.act<RemoveAnswer>("removeAgent", { agent: a.id, ...more }, (r) => this.removed(r),
-      more.account === "delete" ? a.account : null);
+      more.account === "delete" ? a.account : null, (e) => this.stillThere(e, a.id));
     if (ownAccount(a) === "no") {
       if (confirm(text)) run({});
     } else this.ask(at, "remove", text, ["delete", "keep"], (account) => run({ account }));

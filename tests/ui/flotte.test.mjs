@@ -584,13 +584,14 @@ test("whoever started the session keeps the right as long as it runs: no button 
 });
 
 test("a right the session does not name is listed: the module's own with a button, one given by hand without", async () => {
-  const [OWNER, LOST, OLD, HAND, COPY] = ["b1", "b2", "b3", "b4", "b5"].map((x) => `00000000-0000-4000-8000-0000000000${x}`);
+  const [OWNER, LOST, OLD, HAND, COPY, GIVEN] = ["b1", "b2", "b3", "b4", "b5", "b6"].map((x) => `00000000-0000-4000-8000-0000000000${x}`);
   const holders = [
     { mode: "owner", account: OWNER },
     { mode: "write", account: LOST, recorded: false, byHand: false },
     { mode: "owner", account: OLD, recorded: false, byHand: false },
     { mode: "write", account: HAND, recorded: false, byHand: true },
     { mode: "read", account: COPY, recorded: false, byHand: false, origin: "agentCopy" },
+    { mode: "owner", account: GIVEN, recorded: false, byHand: true },
   ];
   const { p, api } = page({
     "POST /v1/modules/flotte/ops/overview": { body: overview(agent({ canScreen: true, canShare: true, session: { ...agent({}).session, holders } })) },
@@ -601,17 +602,19 @@ test("a right the session does not name is listed: the module's own with a butto
   click(find(p, "data-agent", A1));
   await settle(); await settle();
   const row = (a) => find(p, "data-holder", a);
-  for (const [a, button] of [[OWNER, false], [LOST, true], [OLD, true], [HAND, false], [COPY, false]]) {
+  for (const [a, button] of [[OWNER, false], [LOST, true], [OLD, true], [HAND, false], [COPY, false], [GIVEN, false]]) {
     assert.equal(!!find(row(a), "data-do", "unshare"), button, a);
-    assert.equal(/flotte-ui-holder-by-hand/.test(row(a).textContent), a === HAND, a);
+    assert.equal(/flotte-ui-holder-by-hand/.test(row(a).textContent), a === HAND || a === GIVEN, a);
     assert.equal(/flotte-ui-holder-origin/.test(row(a).textContent), a === COPY, a);
   }
   assert.match(row(OLD).textContent, /flotte-ui-mode-owner-left/);
+  assert.match(row(GIVEN).textContent, /flotte-ui-mode-owner-given/, "it is not said to have started a session");
+  assert.doesNotMatch(row(GIVEN).textContent, /flotte-ui-mode-owner-left/);
   click(find(row(LOST), "data-do", "unshare"));
   await settle(); await settle();
   assert.equal(api.calls.find((c) => c.path === "/v1/modules/flotte/ops/unsharePane").body.to, LOST);
   const fs = await import("node:fs");
-  for (const lang of ["en", "de"]) for (const k of ["mode-owner-left", "holder-by-hand", "holder-origin"]) assert.match(fs.readFileSync(`i3cm/i18n/${lang}.ftl`, "utf8"), new RegExp(`^flotte-ui-${k} = `, "m"));
+  for (const lang of ["en", "de"]) for (const k of ["mode-owner-left", "mode-owner-given", "holder-by-hand", "holder-origin"]) assert.match(fs.readFileSync(`i3cm/i18n/${lang}.ftl`, "utf8"), new RegExp(`^flotte-ui-${k} = `, "m"));
 });
 
 test("who may pass the pane on without seeing the screen gets the form; the hint shows only where it helps", async () => {
@@ -1295,6 +1298,47 @@ test("a removal that meets a change in between is repeated, and shows no way out
   assert.equal(opCalls(api, "removeAgent").length, 4);
   assert.match(p.querySelector(".flotte-note").textContent, /flotte-ui-error-lock-held/);
   assert.equal(p.querySelector(".flotte-way-out"), null);
+});
+
+test("a removal that misses something ended meanwhile is called once more, but only while the agent is there", async () => {
+  const missing = { status: 404, body: { error_id: "object.not_found", description: "object not found" } };
+  const there = (a) => ({ body: { ...overview(a), canAdmin: true } });
+  const none = { body: { ...overview(agent()), fleets: [], canAdmin: true } };
+  for (const [name, then, second, calls, error] of [
+    ["there", there(agent()), { body: { agent: A1, foreignAccount: null, accountKept: null } }, 2, null],
+    ["missing again", there(agent()), missing, 2, /object not found/],
+    ["refused then", there(agent()), { status: 404, body: { error_id: "rights.denied" } }, 2, /flotte-ui-error-no-right/],
+    ["gone", none, { body: {} }, 1, /object not found/],
+    ["being removed by someone else", there(agent({ state: "removing" })), { body: {} }, 1, /object not found/],
+    ["unknown", { status: 400, body: { error_id: "module.timeout" } }, { body: {} }, 1, /object not found/],
+  ]) {
+    let removals = 0;
+    const { p, api } = fleetsPage({
+      "POST /v1/modules/flotte/ops/overview": () => (removals === 0 ? there(agent()) : then),
+      "POST /v1/modules/flotte/ops/removeAgent": () => (removals++ === 0 ? missing : second),
+    });
+    await settle(); await settle();
+    click(find(p, "data-do", "remove"));
+    click(find(p, "data-do", "remove-keep"));
+    for (let i = 0; i < 6; i++) await settle();
+    const made = opCalls(api, "removeAgent");
+    assert.equal(made.length, calls, name);
+    assert.ok(made.every((c) => c.body.account === "keep"), "the same choice");
+    assert.equal(new Set(made.map((c) => c.headers["Idempotency-Key"])).size, calls, "a call of its own");
+    const note = p.querySelector(".flotte-note").textContent;
+    if (error) assert.match(note, error, name);
+    else assert.equal(note, "", name);
+  }
+  // no other operation is called again, and no other error of the removal
+  const { p, api } = fleetsPage({
+    "POST /v1/modules/flotte/ops/overview": there(agent()),
+    "POST /v1/modules/flotte/ops/removeAgent": { status: 404, body: { error_id: "rights.denied" } },
+  });
+  await settle(); await settle();
+  click(find(p, "data-do", "remove"));
+  click(find(p, "data-do", "remove-delete"));
+  for (let i = 0; i < 4; i++) await settle();
+  assert.equal(opCalls(api, "removeAgent").length, 1);
 });
 
 test("nothing is repeated when it is open whether the call took effect, nor after any other refusal", async () => {

@@ -256,5 +256,6 @@ flotte-ui-screen-no-right = You have no right to see this agent's screen.
 flotte-ui-screen-ask = Whoever started the session can share it with you.
 flotte-ui-mode-owner = Started the session; ends with it
 flotte-ui-mode-owner-left = Started an earlier session; the right should have ended
+flotte-ui-mode-owner-given = May read, write, stop and share
 flotte-ui-holder-by-hand = Assigned by hand, not here: only a tenant administrator ends it.
 flotte-ui-holder-origin = Made by the kernel or another module (origin: { $origin }): it does not end here.
