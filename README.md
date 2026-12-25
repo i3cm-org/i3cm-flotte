@@ -83,8 +83,8 @@ The module needs kernel 0.13.0-alpha.2 or later with the features
 [docs/operator/module-install.md](docs/operator/module-install.md). For the tag v0.13.0-alpha.2 no
 image was published, so install v0.13.0-alpha.3 or later. It also needs the module
 `tasks` 0.7.0-alpha.11 or newer. Its tests
-run against a kernel mock; the checks of 0.5.0 have also run against a real kernel 0.12.8, and 0.8.2 was
-tested with the published kernel v0.13.0-alpha.3: what exactly, and what not, is in its
+run against a kernel mock; the checks of 0.5.0 have also run against a real kernel 0.12.8, and 0.8.3 was
+tested on a real kernel v0.13.0-alpha.4: what exactly, and what not, is in its
 release notes ([list of all release notes](docs/README.md)). This tree is version 0.8.3; see
 [docs/release-notes/0.8.3.md](docs/release-notes/0.8.3.md).
 

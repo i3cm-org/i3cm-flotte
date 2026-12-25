@@ -62,7 +62,8 @@ both operations answer `flotte.bad_drone` or `flotte.bad_account`, which never s
 - **Seeing the pane** (the snapshot) needs a pane profile at the agent's room. A fleet
   administrator or an operator without one reads in the detail that the right is missing.
 - **Finding it.** The search in the frame's header finds fleets and agents by name, a search over all types also sessions,
-  by the name of their agent; each only for whoever may read it. The text of a snapshot is not in the search index. The
+  by the name of their agent; each only for whoever may read it. The word for a fleet finds them all in the language of the tenant's search configuration
+  ("Flotte" with the kernel's default, not "fleet"). The text of a snapshot is not in the search index. The
   kernel's `grep` finds it for whoever may see the pane.
 - **Typing** needs `paneOwner` or `paneWriter`, and a token of the caller's own: typing goes only
   through the command line, `i3cm sendkeys <account-id> [--enter] [--] <input>|-` (with `-` the
@@ -297,20 +298,32 @@ tenant administrator resumes it; the module cannot. While `tick` rests, jobs do 
 
 ### Size of an installation
 
-**Up to about 175 agents on one installation no run failed in the test. Be careful above that; about 300 are too
-many.** The schedules read all agents, and the kernel gives a call ten seconds. The schedules set the limit, no longer
-the pages: with 302 agents the overview took a tenant administrator about three seconds. The times depend on the
-computer and how busy it is: measured again with 314 agents, it took about five. Sizes between 174 and
-302 agents were not measured ([figures](../release-notes/0.8.2.md#known-limits)). You notice it so:
+**No number of agents is known to be safe.** The schedules read all agents, and the kernel gives a call ten seconds. With
+170 agents on one installation about every third run of `tick` that was looked at failed (13 of 37, 0.8.2 and
+0.8.3 together), and once it came to rest; in an earlier test with 174 agents none had failed. With 302 about half
+failed. Smaller installations were not measured. It depends on the computer and how busy it is. The schedules set the
+limit, not the pages: with 302 agents the overview took a tenant administrator about three seconds, measured
+again with 314 agents about five ([figures](../release-notes/0.8.2.md#known-limits)).
+
+What it means: a single failed run costs a minute, as the next one does the work. Only three failures in a row
+stop a schedule. What you notice:
 
 - `tick` leaves objects for later runs (`deferred`), in the test already with 174 agents.
-- With more agents `tick` fails with `flotte.schedule_slow`, and rests after three failed runs in a row: with 302
-  agents 9 of 19 runs failed. Jobs do not age then until a tenant administrator resumes `tick` (above), and it rests
-  again if reading still takes too long.
-- `syncTasks` and `syncAccountTasks` fail in the same way. With 302 agents `syncTasks` still ran while no task was
+- `tick` fails with `flotte.schedule_slow`, and rests after three failed runs in a row. Jobs do not age then: one the drone
+  never took or never reported stays open, and an agent being removed whose order is missing does not get it.
+  Sessions go on, and so does what the drone claims and reports.
+- `syncTasks` and `syncAccountTasks` fail in the same way. With 170 and with 302 agents `syncTasks` ran while no task was
   due; with 313 agents and two tasks due most of its runs failed.
 - `endRights` ends nothing and answers `rightsError: "too_slow"` (above). The kernel does not count that as a failure:
   the schedule does not rest and no page warns. Look at the answers of its last runs.
+
+What to do:
+
+1. Look at "Manage fleets" regularly, or at `GET /v1/generators/notices`: a resting schedule stands there.
+2. Resume it: `POST /v1/generators/<id>/resume`, as a tenant administrator (above). Nothing is lost; the next run that
+   works catches up.
+3. If it rests again, reading takes too long: take load off the computer or give it a faster one, remove agents nobody
+   needs, or spread the fleets over several installations.
 
 ### An older `tasks`
 
