@@ -39,7 +39,7 @@ const overview = (agent) => ({
 const agent = (extra) => ({
   id: "00000000-0000-4000-8000-0000000000a1", name: "alpha", slot: 0, profile: "shell", state: "active", account: "00000000-0000-4000-8000-00000000acc1",
   session: { id: "00000000-0000-4000-8000-0000000000e1", state: "running", stateSince: "2026-12-07T09:58:00.000Z", mailSince: null, startedBy: "00000000-0000-4000-8000-0000000000b1", droneSilent: false, holders: null },
-  canStart: true, canShare: false, canWrite: false, canScreen: false, ...extra,
+  canStart: true, canStop: true, canShare: false, canWrite: false, canScreen: false, ...extra,
 });
 
 function page(routes) {
@@ -63,6 +63,18 @@ const find = (root, attr, value) => {
   };
   return walk(root);
 };
+
+test("Start and Stop each show by their own field", async () => {
+  for (const [state, can, shown] of [
+    ["stopped", { canStart: true, canStop: false }, "start"], ["stopped", { canStart: false, canStop: true }, null],
+    ["running", { canStart: false, canStop: true }, "stop"], ["running", { canStart: true, canStop: false }, null],
+  ]) {
+    const { p } = page({ "POST /v1/modules/flotte/ops/overview": { body: overview(withSession(state, can)) } });
+    await settle();
+    click(find(p, "data-agent", A1));
+    for (const b of ["start", "stop"]) assert.equal(!!find(p, "data-do", b), b === shown, `${b} while ${state}, ${JSON.stringify(can)}`);
+  }
+});
 
 test("without a pane profile the detail says so and offers only start and stop", async () => {
   const { p, api } = page({ "POST /v1/modules/flotte/ops/overview": { body: overview(agent({})) }, "POST /v1/modules/flotte/ops/stopSession": { body: {} } });
@@ -250,7 +262,7 @@ test("who may not type gets no command lines, and no part of the session is blam
 
 test("sessions shared outside the visible fleets come in a list of their own", async () => {
   const { p } = page({
-    "POST /v1/modules/flotte/ops/overview": { body: { fleets: [], shared: [agent({ canStart: false, canScreen: true })], canAdmin: false, now: "2026-12-07T10:00:00.000Z" } },
+    "POST /v1/modules/flotte/ops/overview": { body: { fleets: [], shared: [agent({ canStart: false, canStop: false, canScreen: true })], canAdmin: false, now: "2026-12-07T10:00:00.000Z" } },
     [`GET /v1/agents/${ACC}/pane`]: { body: { text: "shared screen", ageSeconds: 1 } },
     "POST /v1/modules/flotte/ops/jobs": { body: { jobs: [] } },
   });

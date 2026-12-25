@@ -79,6 +79,8 @@ export interface AgentView {
   wipe?: WipeView | null;
   session?: SessionView;
   canStart?: boolean;
+  /** also whoever may pass the pane on stops the session */
+  canStop?: boolean;
   canShare?: boolean;
   canWrite?: boolean;
   canScreen?: boolean;
@@ -672,8 +674,8 @@ export class FlotteMain extends FlottePage {
       ...this.taskMark(a.task));
     if (!s) return box;
     const st = s.state;
-    if (a.canStart) {
-      const startable = st === "stopped" || st === "exited";
+    const startable = st === "stopped" || st === "exited";
+    if (startable ? a.canStart : a.canStop) {
       box.append(el("div", { class: "flotte-actions" },
         startable
           ? el("button", { type: "button", "data-do": "start", onclick: () => void this.act("startSession", { agent: a.id }) }, this.t("flotte-ui-start"))

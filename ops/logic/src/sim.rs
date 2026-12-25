@@ -22,7 +22,8 @@
 //! status the module set only if it is 400, 404, 409 or 422; any other becomes 400.
 //!
 //! Objects carry parts: a type attached to an object (`attach`, `detach`) has attributes and ends
-//! of its own. A reader sees the parts whose types it reads; `may(id, "write")` without a type
+//! of its own. A reader sees the parts whose types it reads, and of the rooms an object lies in only
+//! those it reads or holds an assignment at; `may(id, "write")` without a type
 //! asks `write` on every type the object carries, `write@ns:Type` only on that one. Filters name
 //! part attributes by their bare name: the object's own attribute wins, a name two attachable
 //! types declare is `path.ambiguous`. The tasks module is modelled as far as the module meets it
@@ -994,7 +995,9 @@ impl World {
             if account == self.carrier {
                 return t.starts_with("flotte:") || t == "base:Room" || t == "tasks:Task";
             }
-            return self.right(account, "create", t, &places);
+            // asked on a room, the caller need not read it; asked on another object it must
+            return (o.types[0] == "base:Room" || self.reads(account, id))
+                && self.right(account, "create", t, &places);
         }
         if account == self.carrier {
             return true;
@@ -1073,8 +1076,16 @@ impl World {
             "types": seen.iter().map(|t| json!({ "type": t })).collect::<Vec<_>>(),
             "parts": seen.iter().map(|t| json!({ "type": t, "attributes": o.of(t) })).collect::<Vec<_>>(),
             "references": references,
-            "rooms": o.rooms,
+            "rooms": o.rooms.iter().filter(|r| self.sees_room(account, r)).collect::<Vec<_>>(),
         }))
+    }
+
+    /// Whether an answer to `account` names the room: the kernel leaves out every room the account
+    /// neither reads nor holds an assignment at (one at a room above does not count).
+    fn sees_room(&self, account: &str, room: &str) -> bool {
+        account == self.carrier
+            || self.assignments(account).iter().any(|(_, _, r)| r == room)
+            || self.right(account, "read", "base:Room", &[room.to_string()])
     }
 
     fn membership(&self, id: &str) -> Vec<String> {

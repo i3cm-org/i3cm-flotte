@@ -109,6 +109,30 @@ fn holds(caller: &dyn Host, room: &str, marker: &str) -> Result<bool, String> {
     caller.may(room, &format!("create@{marker}"))
 }
 
+/// Whether the caller may start an agent's session, stop it, or pass its pane on. `at` is the
+/// agent's room, as the operations know it through the carrier, or the session itself: asked on an
+/// object, the kernel decides for the room the object lies in, without telling it. The rooms in an
+/// answer to the caller are no base for this: the kernel leaves out those the caller does not read.
+fn may_start(caller: &dyn Host, at: &str) -> Result<bool, String> {
+    holds(caller, at, START_RIGHT)
+}
+
+fn may_share(caller: &dyn Host, at: &str) -> Result<bool, String> {
+    holds(caller, at, SHARE_RIGHT)
+}
+
+fn may_stop(caller: &dyn Host, at: &str) -> Result<bool, String> {
+    Ok(may_start(caller, at)? || may_share(caller, at)?)
+}
+
+/// Whether the caller can call an operation for people only (`humanOnly`): not when its account
+/// shows as one of an agent or a drone.
+fn person(caller: &dyn Host) -> bool {
+    !caller
+        .get(&caller.me())
+        .is_ok_and(|a| matches!(account_kind(&a), AccountKind::Agent | AccountKind::Drone))
+}
+
 fn require(caller: &dyn Host, room: &str, marker: &str) -> Result<(), String> {
     if holds(caller, room, marker)? {
         Ok(())
@@ -1625,7 +1649,9 @@ pub fn start_session(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Val
     let agent_id = param(p, "agent")?;
     readable(caller, agent_id, AGENT)?;
     let ctx = ctx_of_agent(sys, agent_id)?;
-    require(caller, &ctx.agent_room, START_RIGHT)?;
+    if !may_start(caller, &ctx.agent_room)? {
+        return Err(denied(START_RIGHT));
+    }
     // an agent account another module made never starts a session: the kernel would refuse it
     // the pane profile anyway (only its sponsor's own request assigns it one)
     let me = caller.me();
@@ -1688,9 +1714,7 @@ pub fn stop_session(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     let agent_id = param(p, "agent")?;
     readable(caller, agent_id, AGENT)?;
     let ctx = ctx_of_agent(sys, agent_id)?;
-    if !holds(caller, &ctx.agent_room, START_RIGHT)?
-        && !holds(caller, &ctx.agent_room, SHARE_RIGHT)?
-    {
+    if !may_stop(caller, &ctx.agent_room)? {
         return Err(denied(START_RIGHT));
     }
     not_removed(&ctx)?;
@@ -1735,7 +1759,9 @@ fn invited_stops_nothing(agent: &str, e: String) -> String {
 fn share_check(caller: &dyn Host, sys: &dyn Host, agent_id: &str) -> Result<Ctx, String> {
     readable(caller, agent_id, AGENT)?;
     let ctx = ctx_of_agent(sys, agent_id)?;
-    require(caller, &ctx.agent_room, SHARE_RIGHT)?;
+    if !may_share(caller, &ctx.agent_room)? {
+        return Err(denied(SHARE_RIGHT));
+    }
     Ok(ctx)
 }
 
@@ -2367,12 +2393,14 @@ pub fn report_state(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
 // ---------------------------------------------------------------------------------------------
 // Data sources for the pages (as the caller)
 
-/// The session part of an overview entry, with the actions the caller may take.
+/// The session part of an overview entry, with the actions the caller may take, each asked as its
+/// operation asks.
 fn session_entry(caller: &dyn Host, entry: &mut Value, sid: &str, s: &Value, t: i64) {
     let state = attr_str(s, SESSION, "state");
     let since = attr_time(s, SESSION, "stateSince");
-    let room = rooms_of(s).into_iter().next().unwrap_or_default();
-    let can_share = holds(caller, &room, SHARE_RIGHT).unwrap_or(false);
+    let shares = may_share(caller, sid).unwrap_or(false);
+    // the operations on an agent refuse a caller who does not read it
+    let agent = first_ref(s, "agent").is_some_and(|a| caller.get(&a).is_ok());
     let screen_ok = first_ref(s, "screen").is_some_and(|sc| caller.get(&sc).is_ok());
     entry["session"] = json!({
         "id": sid, "state": state, "stateSince": since.map(time::iso),
@@ -2380,7 +2408,7 @@ fn session_entry(caller: &dyn Host, entry: &mut Value, sid: &str, s: &Value, t: 
         "startedAt": attr(s, SESSION, "startedAt"),
         // a start still pending after 30 s: the drone does not answer
         "droneSilent": state == "starting" && since.is_some_and(|x| t - x > rules::KEYS_TTL_MS),
-        "holders": if can_share { json!(holders(s).iter().map(|h| json!({ "mode": h.mode, "account": h.account })).collect::<Vec<_>>()) } else { Value::Null },
+        "holders": if shares { json!(holders(s).iter().map(|h| json!({ "mode": h.mode, "account": h.account })).collect::<Vec<_>>()) } else { Value::Null },
     });
     let id = attr_str(s, SESSION, "accountId");
     if entry.get("account").is_none_or(Value::is_null) {
@@ -2401,8 +2429,9 @@ fn session_entry(caller: &dyn Host, entry: &mut Value, sid: &str, s: &Value, t: 
     } else {
         Value::Null
     };
-    entry["canStart"] = json!(holds(caller, &room, START_RIGHT).unwrap_or(false));
-    entry["canShare"] = json!(can_share);
+    entry["canStart"] = json!(agent && may_start(caller, sid).unwrap_or(false));
+    entry["canStop"] = json!(agent && may_stop(caller, sid).unwrap_or(false));
+    entry["canShare"] = json!(agent && shares && person(caller));
     // asked as `sendKeys` asks: `write` on the session's own type, and never the agent's account
     // at its own pane (it holds that right only to register the pane)
     let own_pane = caller.me() == attr_str(s, SESSION, "accountId");
@@ -2567,7 +2596,7 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
         Value::Null
     };
     Ok(
-        json!({ "fleets": fleets, "shared": shared, "canAdmin": can_admin, "health": health, "now": time::iso(t) }),
+        json!({ "fleets": fleets, "shared": shared, "canAdmin": can_admin && person(caller), "health": health, "now": time::iso(t) }),
     )
 }
 

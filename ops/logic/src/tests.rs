@@ -727,6 +727,152 @@ fn who_reads_what() {
     assert_eq!(ov["fleets"][0]["agents"][0]["canScreen"], json!(false));
 }
 
+/// What `overview` offers is what the operations allow, for every profile, before the first start,
+/// in a run and after a stop: a field is `true` exactly when its operation does not fail for the
+/// caller's rights.
+#[test]
+fn the_overview_offers_what_the_operations_allow() {
+    // the profiles of the caller, each with the room it is assigned at
+    let cases: &[&[(&str, &str)]] = &[
+        &[],
+        &[("flotte:viewer", "fleet")],
+        &[("flotte:operator", "fleet")],
+        &[("flotte:operator", "flotte")],
+        &[("flotte:fleetOperator", "fleet")],
+        &[("flotte:fleetAdmin", "flotte")],
+        &[("flotte:paneViewer", "agent")],
+        &[("flotte:paneWriter", "agent")],
+        &[("flotte:paneOwner", "agent")],
+        &[("flotte:viewer", "fleet"), ("flotte:paneViewer", "agent")],
+        &[("flotte:viewer", "fleet"), ("flotte:paneWriter", "agent")],
+        &[("flotte:viewer", "fleet"), ("flotte:paneOwner", "agent")],
+        &[("flotte:operator", "fleet"), ("flotte:paneOwner", "agent")],
+    ];
+    let mut offered = std::collections::BTreeSet::new();
+    for phase in ["new", "running", "stopped"] {
+        for case in cases.iter().map(Some).chain([None]) {
+            for robot in [false, true] {
+                // a world of its own for each question, as the operations change it
+                let world = || {
+                    let t = T::new();
+                    if phase != "new" {
+                        t.start(&t.op, REF1);
+                    }
+                    if phase == "stopped" {
+                        t.stop(&t.op);
+                    }
+                    let who = match case {
+                        // the agent's own account, with `flotte:agent` from the module
+                        None => t.account.clone(),
+                        Some(_) if robot => t.k.agent_account("caller"),
+                        Some(_) => t.k.person("caller"),
+                    };
+                    for (profile, at) in case.into_iter().copied().flatten() {
+                        let room = match *at {
+                            "fleet" => t.fleet_room.clone(),
+                            "agent" => t.agent_room(),
+                            r => r.to_string(),
+                        };
+                        t.k.assign(profile, &who, &room);
+                    }
+                    (t, who)
+                };
+                let (t, who) = world();
+                let ov = ok(t.k.call(&who, "overview", json!({}), Via::Request));
+                let mut entries = ov["fleets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|f| f["agents"].as_array().unwrap())
+                    .chain(ov["shared"].as_array().unwrap());
+                let entry = entries
+                    .find(|e| e["session"]["id"] == json!(t.session))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let allowed = |r: &Result<Value, String>| match r {
+                    Ok(v) => v["reason"] != "no_screen_right",
+                    Err(e) => ![
+                        "rights.denied",
+                        "operation.human_only",
+                        "flotte.own_pane",
+                        // the route: the caller reads no session of the account
+                        "pane.no_provider",
+                    ]
+                    .contains(&error_id(e).as_str()),
+                };
+                let call = |op: &str, p: Value| {
+                    let (t, who) = world();
+                    let mut p = p;
+                    if op != "createFleet" {
+                        p["agent"] = json!(t.agent);
+                    }
+                    if op == "sharePane" {
+                        p["to"] = json!(t.k.person("other"));
+                    }
+                    t.k.call(&who, op, p, Via::Request)
+                };
+                let pane = |keys: bool| {
+                    let (t, who) = world();
+                    if keys {
+                        t.keys(&who, "x")
+                    } else {
+                        t.k.pane_show(&who, &t.account)
+                    }
+                };
+                for (field, seen, r) in [
+                    (
+                        "canStart",
+                        &entry["canStart"],
+                        call("startSession", json!({})),
+                    ),
+                    ("canStop", &entry["canStop"], call("stopSession", json!({}))),
+                    (
+                        "canShare",
+                        &entry["canShare"],
+                        call("sharePane", json!({ "mode": "read" })),
+                    ),
+                    ("canWrite", &entry["canWrite"], pane(true)),
+                    ("canScreen", &entry["canScreen"], pane(false)),
+                    (
+                        "canAdmin",
+                        &ov["canAdmin"],
+                        call("createFleet", json!({ "name": "beta" })),
+                    ),
+                ] {
+                    assert_eq!(
+                        *seen == json!(true),
+                        allowed(&r),
+                        "{field} is {seen}, {phase}, {case:?}, agent account {robot}: {r:?}"
+                    );
+                    if allowed(&r) {
+                        offered.insert(field);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(offered.len(), 6, "every field was true once: {offered:?}");
+}
+
+/// The page offers "Start" by this field; an operator never reads the agent's room.
+#[test]
+fn an_operator_is_offered_the_first_start() {
+    let t = T::new();
+    let ov = ok(t.k.call(&t.op, "overview", json!({}), Via::Request));
+    let e = &ov["fleets"][0]["agents"][0];
+    assert_eq!(e["canStart"], json!(true), "{e}");
+    let seen = t.k.w.borrow().view(&t.op, &t.session).unwrap();
+    assert_eq!(
+        seen["rooms"],
+        json!([]),
+        "the kernel does not name the room"
+    );
+    assert!(
+        !ov.to_string().contains(&t.agent_room()),
+        "nor does the overview"
+    );
+}
+
 #[test]
 fn start_by_operator() {
     let t = T::new();
