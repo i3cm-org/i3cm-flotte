@@ -3,6 +3,10 @@
 //! for the tests. The simulated kernel compares both answers at every call of `overview`
 //! ([`crate::sim`]), and `tests/overview.rs` for every kind of caller. Not part of the module; when an
 //! answer is to change on purpose, change it here too.
+//!
+//! The simulated kernel does not know one rule of the real one: an object can be read alone by whoever
+//! reads any part of it, while a list has it only for whoever reads the part of the listed type. In the
+//! simulation both are the same, so `tests/overview.rs` leaves objects out of the lists instead.
 
 use super::*;
 

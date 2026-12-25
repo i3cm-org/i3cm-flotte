@@ -266,12 +266,11 @@ fn tenant() -> (T, Vec<(&'static str, String)>) {
     (t, who)
 }
 
-/// Both answers, the earlier one first.
+/// Both answers, the earlier one first, to a handle set the same way.
 fn both(t: &T, who: &str, p: &Value, set: impl Fn(&mut Watched)) -> [Value; 2] {
     let mut h = Watched::new(&t.k, who);
-    let before = ok(overview_before::overview(&h, p));
     set(&mut h);
-    [before, ok(overview(&h, p))]
+    [ok(overview_before::overview(&h, p)), ok(overview(&h, p))]
 }
 
 fn entries(ov: &Value) -> Vec<Value> {
@@ -288,24 +287,38 @@ fn entries(ov: &Value) -> Vec<Value> {
 #[test]
 fn every_caller_gets_the_answer_as_before() {
     let (t, callers) = tenant();
-    let fleets = t.k.w.borrow().of_type("flotte:Fleet");
+    let of_type = |x: &str| t.k.w.borrow().of_type(x);
+    let fleets = of_type("flotte:Fleet");
+    // what the caller reads only by another part than the one of its type is in no list of that type
+    let (agents, sessions) = (of_type("flotte:Agent"), of_type("flotte:Session"));
+    let unlisted = [
+        ("agents", agents.clone()),
+        ("sessions", sessions.clone()),
+        ("agents and sessions", [agents, sessions].concat()),
+    ];
     let mut shown = BTreeMap::new();
     let mut fields: BTreeMap<&str, std::collections::BTreeSet<String>> = BTreeMap::new();
     for (name, who) in &callers {
         let [before, now] = both(&t, who, &json!({}), |_| ());
         assert_eq!(now, before, "{name}");
         for page in [1, 2, 3] {
-            let [_, now] = both(&t, who, &json!({}), |h| h.page = Some(page));
-            assert_eq!(now, before, "{name}, {page} a page");
+            let [paged, now] = both(&t, who, &json!({}), |h| h.page = Some(page));
+            assert_eq!([&paged, &now], [&before; 2], "{name}, {page} a page");
         }
         for fleet in &fleets {
             let [before, now] = both(&t, who, &json!({ "fleet": fleet }), |_| ());
             assert_eq!(now, before, "{name}, one fleet");
         }
-        // an agent the caller reads by another part than its own is in no list of agents
-        let agents = t.k.w.borrow().of_type("flotte:Agent");
-        let [_, now] = both(&t, who, &json!({}), |h| h.left_out = agents.clone());
-        assert_eq!(now, before, "{name}, without the list of agents");
+        for (what, ids) in &unlisted {
+            let [earlier, now] = both(&t, who, &json!({}), |h| h.left_out = ids.clone());
+            assert_eq!(now, earlier, "{name}, {what} in no list");
+            // sessions shown without their fleet come from the list alone, all others do not need it
+            if *what == "agents" || before["shared"] == json!([]) {
+                assert_eq!(now, before, "{name}, {what} in no list");
+            } else {
+                assert_eq!(now["shared"], json!([]), "{name}, {what} in no list");
+            }
+        }
         let list = entries(&before);
         for e in &list {
             for f in [
