@@ -103,10 +103,14 @@ export const profiles: (ProfileDef & { assign?: Assign })[] = [
    * accounts the module made (removeAgent, linkAccount), after asking the kernel with
    * `account-info` that an account is one of them: the right reaches every agent account below
    * the room `flotte`. `delete` on `flotte:WipeJobFailure` lets it delete a session at which a
-   * failed removal hangs; it does not act at the root room, so the carrier resolves no failure. */
+   * failed removal hangs; it does not act at the root room, so the carrier resolves no failure.
+   * `read` and `delete` on `tasks:Deadline`: a person may put a deadline at the module's task. The
+   * kernel deletes no object, and lets no task go, while a deadline the carrier may not take off
+   * hangs there; `read` shows the carrier that there is one. It neither attaches nor writes any. */
   { name: "system", assign: "account", selfService: "Only the module's own account holds it: it writes sessions, jobs and assignments inside the module's operations, which check who asks.", rights: [
     { sign: "+", art: ["read", "write", "create", "delete"], types: ["flotte:Fleet", "flotte:Agent", "flotte:Session", "flotte:Screen", "flotte:Job", "flotte:ScreenJob", "flotte:WipeJob", "tasks:Task"], room: "flotte" },
     { sign: "+", art: ["read", "delete"], types: ["flotte:WipeJobFailure"], room: "flotte" },
+    { sign: "+", art: ["read", "delete"], types: ["tasks:Deadline"], room: "flotte" },
     { sign: "+", art: ["read", "create", "delete"], types: ["base:Room"], room: "flotte" },
     { sign: "+", art: ["read", "grant", "delete"], types: ["base:Assignment"], room: "flotte" },
     { sign: "+", art: ["delete"], types: ["base:AgentAccount"], room: "flotte" },

@@ -4,7 +4,7 @@
 //! asks `delete` on every type of an object it deletes.
 
 use super::*;
-use crate::sim::{Between, ESCALATION, OPEN};
+use crate::sim::{Between, DEADLINE, ESCALATION, OPEN};
 
 const TASK: &str = "tasks:Task";
 const VERSIONS: [bool; 2] = [false, true];
@@ -157,6 +157,95 @@ fn a_task_that_comes_or_goes_meanwhile_stops_no_report() {
             assert!(all_gone(&t, &ids), "marks {marks}, comes {comes}");
         }
     }
+}
+
+/// A person puts a deadline at the module's task.
+fn put_deadline(t: &T, id: &str) {
+    let worker = t.k.person("worker");
+    t.k.assign("tasks:worker", &worker, "root");
+    // whoever puts it there reads the object
+    t.k.assign("flotte:viewer", &worker, "flotte");
+    let op = json!([{ "op": "attach", "id": id, "type": DEADLINE,
+        "values": { "direction": "against_us" } }]);
+    ok(t.k.order(&worker, &op));
+    assert!(t.k.w.borrow().is(id, DEADLINE));
+}
+
+/// The deadline goes with the task when the reason of the task is gone, at an agent and a fleet.
+/// As long as the reason holds, both stay.
+#[test]
+fn a_deadline_goes_with_the_modules_task() {
+    for marks in VERSIONS {
+        let t = tenant(marks);
+        t.set(&t.agent, json!({ "wakerStale": true }));
+        let since = crate::time::iso(t.k.now());
+        t.set(&t.fleet, json!({ "droneSilentSince": since }));
+        assert_eq!(t.sync()["attached"], json!(2));
+        for id in [&t.agent, &t.fleet] {
+            put_deadline(&t, id);
+        }
+        t.set(&t.agent, json!({ "sponsorChanged": true }));
+        assert_eq!(t.sync()["updated"], json!(1));
+        assert!(t.k.w.borrow().is(&t.agent, DEADLINE));
+        t.set(
+            &t.agent,
+            json!({ "wakerStale": false, "sponsorChanged": false }),
+        );
+        t.set(&t.fleet, json!({ "droneSilentSince": null }));
+        let r = t.sync();
+        assert_eq!(
+            (&r["detached"], &r["failed"]),
+            (&json!(2), &json!(0)),
+            "{r}"
+        );
+        let w = t.k.w.borrow();
+        for id in [&t.agent, &t.fleet] {
+            assert!([TASK, DEADLINE, OPEN].iter().all(|x| !w.is(id, x)));
+        }
+    }
+}
+
+/// `reportWipe` and the upgrade delete an agent with a deadline at its task.
+#[test]
+fn an_agent_goes_with_a_deadline() {
+    for marks in VERSIONS {
+        for upgrade in [false, true] {
+            let t = tenant(marks);
+            t.set(&t.agent, json!({ "wakerStale": true }));
+            t.sync();
+            put_deadline(&t, &t.agent);
+            let ids = parts_of_agent(&t);
+            if upgrade {
+                old_wipe(&t, &t.agent, &t.session, "wipe", "done", false);
+                let r = ok(t.k.upgrade_from("0.6.0"));
+                assert_eq!(r["agentsRemoved"], json!(1), "{r}");
+            } else {
+                t.remove();
+                ok(wiped(&t));
+            }
+            assert!(all_gone(&t, &ids), "marks {marks}, upgrade {upgrade}");
+        }
+    }
+}
+
+/// The kernel looks at the end of the order: the task may go before its deadline, not without it.
+#[test]
+fn a_task_does_not_leave_its_deadline_behind() {
+    let t = T::new();
+    t.set(&t.agent, json!({ "wakerStale": true }));
+    t.sync();
+    put_deadline(&t, &t.agent);
+    let carrier = t.k.w.borrow().carrier.clone();
+    let off = |x: &str| json!({ "op": "detach", "id": t.agent, "type": x });
+    // without links, so that only the types count
+    for e in crate::tasks::ENDS {
+        let ops = json!([{ "op": "unlink", "id": t.agent, "end": e }]);
+        ok(t.k.w.borrow_mut().apply(&carrier, &ops));
+    }
+    let run = |ops: Value| t.k.w.borrow().clone().apply(&carrier, &ops);
+    assert_eq!(eid(run(json!([off(TASK)]))), "integrity.violated");
+    ok(run(json!([off(DEADLINE), off(TASK)])));
+    ok(run(json!([off(TASK), off(DEADLINE)])));
 }
 
 /// Only the module a role belongs to takes its task off in 0.8. The removal fails as a whole then,

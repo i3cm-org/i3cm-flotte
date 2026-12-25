@@ -138,6 +138,7 @@ pub fn profile_rights(name: &str) -> Vec<(&'static [&'static str], &'static [&'s
                 ],
             ),
             (&["read", "delete"], &["flotte:WipeJobFailure"]),
+            (&["read", "delete"], &["tasks:Deadline"]),
             (&["read", "create", "delete"], &["base:Room"]),
             (&["read", "grant", "delete"], &["base:Assignment"]),
             (&["delete"], &["base:AgentAccount"]),
@@ -203,9 +204,9 @@ pub fn profile_rights(name: &str) -> Vec<(&'static [&'static str], &'static [&'s
         // not of the module either: lets a test account read assignments
         "test:assignmentReader" => vec![(R, &["base:Assignment"])],
         // the tasks module's own profiles, as far as tasks are concerned
-        "tasks:reader" => vec![(R, &["tasks:Task", OPEN, ESCALATION])],
+        "tasks:reader" => vec![(R, &["tasks:Task", DEADLINE, OPEN, ESCALATION])],
         "tasks:worker" => vec![
-            (ALL, &["tasks:Task"]),
+            (ALL, &["tasks:Task", DEADLINE]),
             (&["read", "write", "delete"], &[OPEN, ESCALATION]),
         ],
         _ => vec![],
@@ -216,6 +217,8 @@ pub fn profile_rights(name: &str) -> Vec<(&'static [&'static str], &'static [&'s
 /// open or has a role, and the record of an escalation.
 pub const OPEN: &str = "tasks:Open";
 pub const ESCALATION: &str = "tasks:Escalation";
+/// The facet a person may put at a task, in 0.7 and 0.8.
+pub const DEADLINE: &str = "tasks:Deadline";
 
 pub const PROFILES: &[&str] = &[
     "flotte:viewer",
@@ -1097,9 +1100,10 @@ impl World {
         let Some(o) = self.objs.get(id) else {
             return false;
         };
-        // the carrier reads the module's own parts by its profile, like anyone, and so the types
-        // tasks 0.8 puts at a task: none of them
-        if account == self.carrier && (t.starts_with("flotte:") || [OPEN, ESCALATION].contains(&t))
+        // the carrier reads the module's own parts by its profile, like anyone, and so the types at
+        // a task: the deadline, and none of those tasks 0.8 puts there
+        if account == self.carrier
+            && (t.starts_with("flotte:") || [OPEN, ESCALATION, DEADLINE].contains(&t))
         {
             return self.carrier_may("read", t, o.rooms.first().map_or("", String::as_str));
         }
@@ -1398,7 +1402,8 @@ impl World {
                     {
                         return Err(err("requires.unmet", 409));
                     }
-                    if failure_of(&t).is_some_and(|p| !o.carries(p)) {
+                    let host = failure_of(&t).or((t == DEADLINE).then_some("tasks:Task"));
+                    if host.is_some_and(|p| !o.carries(p)) {
                         return Err(err("requires.unmet", 409));
                     }
                     self.touch(&id);
@@ -1557,6 +1562,15 @@ impl World {
         }
         // a part leaves no link behind; the kernel looks at the end, at the objects still there
         for (id, t) in detached {
+            if t == "tasks:Task" && self.is(&id, DEADLINE) && !self.is(&id, &t) {
+                return Err(error(
+                    "integrity.violated",
+                    409,
+                    "a type is left without the one it requires",
+                    "",
+                    json!({ "error_id": "type.precondition", "object": id, "type": DEADLINE }),
+                ));
+            }
             let linked = self
                 .links
                 .iter()

@@ -57,6 +57,12 @@ pub const ENDS: [&str; 10] = [
     "escalateTo",
 ];
 
+/// Types a person may put at a task, the module's own too; each requires `tasks:Task`
+/// (`@requires`). The kernel refuses an order that leaves one at an object without the task, and one
+/// that deletes an object whose types the carrier has no `delete` on. The CI job `catalog` compares
+/// the list with the pinned catalog.
+pub const FACETS: [&str; 1] = ["tasks:Deadline"];
+
 /// Those of them that are data of the object the task hangs at alone. A link at one of the others
 /// (`parent`, `subtasks`, `occurrences`, `currentOf`) is data of the other task too, which may lie
 /// where the module has no right: ending it could be refused.
@@ -305,6 +311,23 @@ fn own_task(obj: &Value) -> Option<(bool, bool)> {
     Some((own, blocked))
 }
 
+/// The order operations that take the task off `obj`: the ends named are unlinked, then what hangs at
+/// the task goes ([`FACETS`]), then the task.
+fn take_off(obj: &Value, ends: &[&str]) -> Vec<Value> {
+    let id = id_of(obj);
+    let unlink = |e: &&str| json!({ "op": "unlink", "id": id, "end": e });
+    let detach = |t: &str| json!({ "op": "detach", "id": id, "type": t });
+    let mut ops: Vec<Value> = ends.iter().map(unlink).collect();
+    ops.extend(
+        FACETS
+            .iter()
+            .filter(|t| has_type(obj, t))
+            .map(|t| detach(t)),
+    );
+    ops.push(detach(TASK));
+    ops
+}
+
 /// Whether `obj` carries a task with the role of another module: from 0.8 on the tasks module lets
 /// only that module take it off (`tasks.part_reserved`), so the object cannot be deleted.
 pub fn task_of_another_module(obj: &Value) -> bool {
@@ -321,13 +344,11 @@ pub fn task_of_another_module(obj: &Value) -> bool {
 /// other tasks are left end with the object.
 pub fn delete_with_task(obj: &Value) -> Vec<Value> {
     let id = id_of(obj);
-    let mut ops = Vec::new();
-    if has_type(obj, TASK) {
-        for e in OWN_ENDS {
-            ops.push(json!({ "op": "unlink", "id": id, "end": e }));
-        }
-        ops.push(json!({ "op": "detach", "id": id, "type": TASK }));
-    }
+    let mut ops = if has_type(obj, TASK) {
+        take_off(obj, &OWN_ENDS)
+    } else {
+        Vec::new()
+    };
     ops.push(json!({ "op": "delete", "id": id }));
     ops
 }
@@ -359,11 +380,7 @@ pub fn plan(obj: &Value, wish: Option<&str>, assignee: Option<&str>, ours: &[Str
         (Some((false, _)), _) => p.foreign = true,
         (Some((true, true)), _) => p.blocked = true,
         (Some((true, false)), None) => {
-            for e in ENDS {
-                p.ops.push(json!({ "op": "unlink", "id": id, "end": e }));
-            }
-            p.ops
-                .push(json!({ "op": "detach", "id": id, "type": TASK }));
+            p.ops = take_off(obj, &ENDS);
             p.what = "detached";
             p.art = "delete@tasks:Task";
         }

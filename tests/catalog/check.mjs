@@ -4,7 +4,9 @@
 // attach of the module's task names every attribute of `tasks:Task` but `subject`, `status`,
 // `role` and `description` empty (EMPTY_ATTRS in ops/logic/src/tasks.rs), and the detach unlinks
 // every end of the task first (ENDS). Both lists must be the type as the catalog has it; the unit
-// tests check the names of the job parts against the same lists.
+// tests check the names of the job parts against the same lists. FACETS must be the types that
+// require `tasks:Task`, but for those the tasks module attaches and takes off itself: a new one would
+// keep the module from taking its task off, or from deleting the object.
 //
 // And what the search finds: the text of a snapshot is in no index, a session is found by the name
 // of its agent, and the search in the frame's header knows fleets and agents, nothing else.
@@ -34,7 +36,10 @@ for (const r of catalog.references ?? []) {
   if (r.holder?.type === "tasks:Task" && r.holder.end) ends.add(r.holder.end);
   if (r.target?.type === "tasks:Task" && r.target.end) ends.add(r.target.end);
 }
-for (const [name, want] of [["EMPTY_ATTRS", attributes], ["ENDS", ends]]) {
+const own = ["tasks:Open", "tasks:Escalation"];
+const facets = new Set((catalog.types ?? [])
+  .filter((t) => (t.requires?.types ?? []).includes("tasks:Task") && !own.includes(t.name)).map((t) => t.name));
+for (const [name, want] of [["EMPTY_ATTRS", attributes], ["ENDS", ends], ["FACETS", facets]]) {
   const have = listed(name);
   const missing = [...want].filter((x) => !have.has(x)).sort();
   const unknown = [...have].filter((x) => !want.has(x)).sort();

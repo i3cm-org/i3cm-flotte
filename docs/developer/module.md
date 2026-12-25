@@ -35,8 +35,13 @@ The module's own account (its carrier, profile `system`) holds `delete` on `base
 the room `flotte`, which reaches every `_accounts`. The right reaches every agent account below
 `flotte`, also one a tenant administrator put there, so the module deletes an account at exactly
 one place in its code, and only after the kernel's `account-info` has confirmed that the module
-made it (`origin` `module:flotte`); a unit test checks that there is no other. No other profile of
-the module carries `delete`.
+made it (`origin` `module:flotte`); a unit test checks that there is no other.
+
+It also holds `read` and `delete` on `tasks:Deadline` in the room `flotte`, and nothing else there: a
+person may put a deadline at the module's task, and without these rights neither the task nor its
+object could go ([Tasks](#tasks)). `delete` does not include `read`, and the carrier must see
+the deadline to name it. A new version of the module brings such a right to its account with the
+kernel's module sync; nobody is asked to approve it.
 
 The carrier assigns `operator` (to whoever creates a fleet), `drone`, `agent`, `paneViewer`,
 `paneWriter` and `paneOwner`. An assignment names its profile in its attribute `profile`
@@ -631,6 +636,14 @@ because `syncTasks` may write its task at the same moment. A task with the role 
 is one tasks 0.8 lets only that module take off (`422 tasks.part_reserved`): `reportWipe` is refused
 as a whole, and the upgrade hook passes the agent over (`removingInconsistent`).
 
+**A deadline at the task.** A person may attach `tasks:Deadline` to any task, the module's too. The type
+requires `tasks:Task`: it does not go with the task by itself, and the kernel refuses an order that
+leaves it behind (`409 integrity.violated` with `type.precondition`). So the module takes it off in
+the same order just before `tasks:Task`, in `syncTasks`, `syncAccountTasks` and every deletion,
+with tasks 0.7 and 0.8 alike. While the task stays, the module leaves the deadline as it is. No
+other type of the tasks module needs this; the CI job `catalog` fails when the pinned catalog has another
+type that requires `tasks:Task`.
+
 **Whose task it is.** A task part with the role `flotte:fleetOperator` is the module's. A part
 with another role or none is foreign: never written, detached only when its object is deleted, and no second one beside it
 (`foreign` in the run's answer). The module's own task with a parent, subtasks or a recurrence is
@@ -824,7 +837,7 @@ kernel's, the job `features` that it names the features the module asks for (`ke
 `i3cm/module.ts`). A newer kernel is one change there, with its WIT copied
 alongside. The job `catalog` builds the catalog with `tasks`
 and checks that the module's writes of `tasks:Task` name exactly the attributes and ends of that
-pinned catalog (`tests/catalog/check.mjs`). The job `package` packs the module as the release
+pinned catalog, and that the module knows every type that requires `tasks:Task` (`tests/catalog/check.mjs`). The job `package` packs the module as the release
 does and fails if the package carries any file of `tests/modules/` or names the test module, if it
 carries browser code no page loads or uses an element of the module that no loaded code defines, if
 `minKernel` or `kernelFeatures` in its `module.json` are not the ones the check lists, and if the profile `flotte:agent` holds anything but `read` and `write` on `flotte:Session` at the room
