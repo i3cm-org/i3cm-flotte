@@ -1,6 +1,6 @@
 # The fleet drone (manual start)
 
-> **Version 0.8.1, before 1.0.** The drone needs kernel 0.13.0 or later and the module `flotte`
+> **Version 0.8.1, before 1.0.** The drone needs kernel 0.13.0-alpha.2 or later and the module `flotte`
 > 0.7.0 or later; the module takes drones from 0.7.0 on. Upgrade the kernel, then the module, then
 > the drone ([from 0.8.0](../release-notes/0.8.1.md#upgrade-from-080), [from 0.7](../release-notes/0.8.0.md#upgrade-from-07)).
 > The drone is tested in CI between the kernel mock

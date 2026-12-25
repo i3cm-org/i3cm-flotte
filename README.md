@@ -85,7 +85,7 @@ image was published, so install v0.13.0-alpha.3 or later. It also needs the modu
 `tasks` 0.7.0-alpha.11 or newer. Its tests
 run against a kernel mock; the checks of 0.5.0 have also run against a real kernel 0.12.8, and 0.8.0 was
 tested with the published kernel v0.13.0-alpha.3: what exactly, and what not, is in its
-release notes. This tree is version 0.8.1; see
+release notes ([list of all release notes](docs/README.md)). This tree is version 0.8.1; see
 [docs/release-notes/0.8.1.md](docs/release-notes/0.8.1.md).
 
 - **Pane host:** `i3cm-flotte-panehost` in `panehost/` runs one tmux server

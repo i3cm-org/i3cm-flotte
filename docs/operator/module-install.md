@@ -47,8 +47,8 @@ A refused installation changes nothing: the version installed before goes on run
    - The files must be readable for everybody.
    - The check looks neither at the signature nor at the database.
 
-3. **Have the package of the version that runs now at hand**, with its signature:
-   `flotte-0.8.0.tar.gz` and `flotte-0.8.0.tar.gz.sig`. It is the way back.
+3. **Have the package of the version that runs now at hand**, with its signature,
+   for example `flotte-0.8.0.tar.gz` and `flotte-0.8.0.tar.gz.sig`. It is the way back.
 
 4. **Install, and restart the kernel at once**, not at some later time:
 
