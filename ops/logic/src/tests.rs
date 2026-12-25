@@ -3475,6 +3475,127 @@ fn a_delete_lock_puts_the_removal_off() {
     assert!(!t.k.w.borrow().objs.contains_key(&by_hand));
 }
 
+/// The error of an order that leaves references into what it deleted, as (reference, from, to).
+fn held_by(e: &str) -> Vec<(String, String, String)> {
+    assert_eq!(error_id(e), "object.referenced");
+    let of = |r: &Value| (s(r, "reference"), s(r, "from"), s(r, "to"));
+    let list = params(e)["references"].clone();
+    list.as_array().unwrap().iter().map(of).collect()
+}
+
+/// Where references protect their target, the kernel asks at the end of the order, after the
+/// module's code: what the code ends, before or after the deletion, and what goes with the target
+/// does not count, and the code cannot catch the refusal.
+#[test]
+fn references_are_checked_at_the_end_of_an_order() {
+    let t = T::new();
+    let (agent, session, acc, _) = made_agent(&t);
+    t.k.w.borrow_mut().protect = true;
+    let by = |id: &str, r: &str| (format!("flotte:{r}.account"), id.to_string(), acc.clone());
+    let delete = json!([{ "op": "delete", "id": acc }]);
+    let e = t.k.module_code(&t.admin, |_, s| {
+        s.order(&delete).expect("the order itself is taken");
+        Ok(Value::Null)
+    });
+    let held = held_by(&e.unwrap_err());
+    assert_eq!(held.len(), 2, "{held:?}");
+    assert!(held.contains(&by(&agent, "Agent")) && held.contains(&by(&session, "Session")));
+    assert!(t.k.w.borrow().objs.contains_key(&acc), "nothing changed");
+    ok(t.k.module_code(&t.admin, |_, s| {
+        s.order(&delete)?;
+        s.order(&json!([
+            { "op": "unlink", "id": agent, "end": "account" },
+            { "op": "unlink", "id": session, "end": "account" },
+        ]))
+    }));
+    assert!(!t.k.w.borrow().objs.contains_key(&acc));
+    // outside the module: the account of a bound drone and of a bound agent
+    let held = held_by(&t.k.delete_as_admin(&t.drone).unwrap_err());
+    let fleet = (
+        "flotte:Fleet.drone".into(),
+        t.fleet.clone(),
+        t.drone.clone(),
+    );
+    assert_eq!(held, [fleet]);
+    assert_eq!(
+        held_by(&t.k.delete_as_admin(&t.account).unwrap_err()).len(),
+        2
+    );
+}
+
+/// Where references protect their target: `removeAgent` and `reportWipe` hold themselves up
+/// nowhere; an object of someone else that points to the account, or to the agent, makes them fail
+/// as a whole, with the kernel's own error.
+#[test]
+fn someone_elses_reference_stops_the_removal() {
+    let t = T::new();
+    let (agent, session, acc, token) = made_agent(&t);
+    t.k.w.borrow_mut().protect = true;
+    // a task someone attached elsewhere, assigned to the agent's account
+    let elsewhere = {
+        let mut w = t.k.w.borrow_mut();
+        let root = w.root.clone();
+        let id = w.add("tasks:Task", json!({ "subject": "theirs" }), &[&root]);
+        w.link("tasks:Task.assignees", &id, &acc);
+        id
+    };
+    let remove = || {
+        let agent = json!({ "agent": agent });
+        t.k.call(&t.admin, "removeAgent", agent, Via::Request)
+    };
+    let held = held_by(&remove().unwrap_err());
+    assert_eq!(
+        held,
+        [(
+            "tasks:Task.assignees".into(),
+            elsewhere.clone(),
+            acc.clone()
+        )]
+    );
+    assert_eq!(t.k.token_account(&token), Some(acc.clone()));
+    assert!(!t.k.w.borrow().is(&session, WIPE));
+    t.k.w.borrow_mut().links.retain(|l| l.from != elsewhere);
+    ok(remove());
+    assert!(!t.k.w.borrow().objs.contains_key(&acc));
+    // the same at the end of the removal
+    t.k.w
+        .borrow_mut()
+        .link("tasks:Task.concerns", &elsewhere, &agent);
+    let (lock, due) = lock_wipe(&t.k, &t.drone).unwrap();
+    assert_eq!(due, session);
+    let report = || report_wipe(&t.k, &t.drone, &lock, &session);
+    assert_eq!(held_by(&report().unwrap_err()).len(), 1);
+    assert!(t.k.w.borrow().objs.contains_key(&agent));
+    t.k.w.borrow_mut().links.retain(|l| l.from != elsewhere);
+    ok(report());
+    assert!(!t.k.w.borrow().objs.contains_key(&agent));
+}
+
+/// `deactivate-account` as the kernel has it: for the carrier, for accounts of the module only; the
+/// tokens stop working but do not end, and an account that is off already keeps who did it.
+#[test]
+fn the_carrier_switches_only_the_modules_accounts_off() {
+    let t = T::new();
+    let (_, _, acc, token) = made_agent(&t);
+    let off = |as_caller: bool, account: &str| {
+        t.k.module_code(&t.admin, |c, s| {
+            let h = if as_caller { c } else { s };
+            h.deactivate_account(account).map(|()| Value::Null)
+        })
+    };
+    assert_eq!(eid(off(true, &acc)), "module.not_carrier");
+    assert_eq!(eid(off(false, &t.account)), "agent.not_found");
+    assert!(!t.k.w.borrow().deactivated(&t.account));
+    ok(off(false, &acc));
+    assert_eq!(t.k.token_account(&token), None);
+    assert_eq!(t.k.w.borrow().attr(&acc, "deactivatedBy"), json!("module"));
+    t.k.switch_on(&acc);
+    assert_eq!(t.k.token_account(&token), Some(acc.clone()), "not ended");
+    t.k.switch_off(&acc);
+    ok(off(false, &acc));
+    assert_eq!(t.k.w.borrow().attr(&acc, "deactivatedBy"), json!("admin"));
+}
+
 /// `linkAccount` deletes an earlier account of the module once the new one is bound; when that
 /// deletion fails, the whole operation is aborted: the old account active, bound and registered,
 /// the new one without the profile. As above, the abort is the simulation's rollback here.

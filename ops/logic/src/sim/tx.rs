@@ -109,6 +109,8 @@ pub struct Tx {
     made: BTreeSet<String>,
     links_made: Vec<Link>,
     links_ended: Vec<Link>,
+    /// the references its deletions ended, for the check at its end
+    dangling: Vec<Link>,
     /// its locks by object: `write`, `read` or `delete`
     held: BTreeMap<String, &'static str>,
 }
@@ -143,6 +145,7 @@ impl Tx {
         self.made.clear();
         self.links_made.clear();
         self.links_ended.clear();
+        self.dangling.clear();
         self.held.clear();
     }
 
@@ -484,6 +487,7 @@ impl World {
         }
         w.links.retain(|l| !t.links_ended.contains(l));
         w.links.extend(t.links_made.iter().cloned());
+        w.dangling = t.dangling.clone();
         w
     }
 
@@ -560,6 +564,7 @@ impl World {
             made: BTreeSet::new(),
             links_made: Vec::new(),
             links_ended: Vec::new(),
+            dangling: Vec::new(),
             held: BTreeMap::new(),
         };
         self.put(&t);
@@ -676,6 +681,7 @@ impl World {
             (base.links.iter().collect(), w.links.iter().collect());
         t.links_made = after.difference(&before).map(|l| (*l).clone()).collect();
         t.links_ended = before.difference(&after).map(|l| (*l).clone()).collect();
+        t.dangling = w.dangling.clone();
         for l in t.links_made.clone() {
             if !t.made.contains(&l.to) {
                 t.hold(&l.to, "delete");
@@ -808,6 +814,7 @@ impl World {
         let touched = std::mem::take(&mut self.touched);
         let before = std::mem::take(&mut self.before);
         let local = std::mem::take(&mut self.local);
+        let dangling = std::mem::take(&mut self.dangling);
         for id in t.writes.keys() {
             self.touch(id);
         }
@@ -842,6 +849,7 @@ impl World {
         self.touched = touched;
         self.before = before;
         self.local = local;
+        self.dangling = dangling;
     }
 
     pub(super) fn tx_rollback(&mut self, who: &Owner, id: &str) -> Result<Value, String> {

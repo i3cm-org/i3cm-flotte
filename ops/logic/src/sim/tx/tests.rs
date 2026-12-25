@@ -294,6 +294,46 @@ fn a_dry_run_of_the_end_changes_nothing() {
     assert_eq!((f.state(&tx).0, f.max(&f.a)), ("open", Value::Null));
 }
 
+/// Where references protect their target, a transaction that deletes one is checked at its end, not
+/// in its orders; a dry run of the end tells, and the transaction can still be thrown away.
+#[test]
+fn a_dry_run_of_the_end_finds_references_to_what_it_deletes() {
+    let f = f();
+    let (task_at, on) = (f.b.clone(), f.a.clone());
+    f.code(|s| s.order(&task(&task_at))).unwrap();
+    {
+        let mut w = f.k.w.borrow_mut();
+        w.protect = true;
+        w.link("tasks:Task.concerns", &task_at, &on);
+    }
+    let delete = json!([{ "op": "delete", "id": on }]);
+    let end = |tx: &str, dry: bool| f.code(|s| s.end_transaction(tx, &json!({ "dry_run": dry })));
+    let tx = f.begin(json!({}));
+    f.code(|s| s.order_in(&tx, &delete)).unwrap();
+    let r = end(&tx, true);
+    let by = json!([{ "reference": "tasks:Task.concerns", "from": task_at, "to": on }]);
+    assert_eq!(param(&r, "references"), by);
+    assert_eq!(eid(r), "object.referenced");
+    assert_eq!(f.state(&tx).0, "open");
+    f.code(|s| s.rollback_transaction(&tx)).unwrap();
+    assert!(f.k.w.borrow().objs.contains_key(&on));
+    assert!(f.k.w.borrow().holds(&on).is_empty(), "no lock is left");
+    // the end itself throws the transaction away
+    let tx = f.begin(json!({}));
+    f.code(|s| s.order_in(&tx, &delete)).unwrap();
+    assert_eq!(eid(end(&tx, false)), "object.referenced");
+    assert_eq!(f.state(&tx).0, "aborted");
+    assert!(f.k.w.borrow().objs.contains_key(&on));
+    // the reference ended in the same transaction, even after the deletion
+    let tx = f.begin(json!({}));
+    f.code(|s| s.order_in(&tx, &delete)).unwrap();
+    let unlink = json!([{ "op": "unlink", "id": task_at, "end": "concerns" }]);
+    f.code(|s| s.order_in(&tx, &unlink)).unwrap();
+    end(&tx, true).unwrap();
+    end(&tx, false).unwrap();
+    assert!(!f.k.w.borrow().objs.contains_key(&on));
+}
+
 #[test]
 fn an_account_has_sixteen_open_transactions_whoever_opened_them() {
     let f = f();

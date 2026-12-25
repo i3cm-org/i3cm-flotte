@@ -69,6 +69,9 @@
 //!   - `POST /mock/busy {"objects", "noSlot"}`: another order is writing these objects, so that a
 //!     request of a transaction gets `order.retry`; no slot is free for module code beside its
 //!     order (`server.busy`). Replaces what was set before.
+//!   - `POST /mock/protect {"on"}`: an order or the end of a transaction that deletes an object
+//!     something else still points to is refused at its end (`object.referenced`). No kernel does
+//!     that yet; status and `params` are assumed.
 //!   - `POST /mock/mute-events {"on"}`: long polls answer no events (their cursor stays).
 //!   - `POST /mock/write {"ops"}`: an order as the module's carrier, past the rights.
 //!   - `GET /mock/ops`: every operation called through HTTP, in order, with caller, parameters,
@@ -555,6 +558,11 @@ fn control(s: &mut State, req: &Request, p: &[&str]) -> Response {
             w.busy_rows = strings(b, "objects").into_iter().collect();
             w.no_slot = b.get("noSlot").and_then(Value::as_bool).unwrap_or(false);
             ok(json!({}))
+        }
+        ("POST", "protect") => {
+            let on = b.get("on").and_then(Value::as_bool).unwrap_or(true);
+            s.k.w.borrow_mut().protect = on;
+            ok(json!({ "on": on }))
         }
         ("GET", "ops") => ok(json!({ "ops": s.ops_log.clone() })),
         ("GET", "locks") => ok(json!({ "locks": s.locks_log.clone() })),

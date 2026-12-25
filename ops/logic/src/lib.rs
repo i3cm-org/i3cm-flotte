@@ -51,6 +51,9 @@ pub trait Host {
     /// Ends the valid tokens and the open code of an agent account of the module; the number of
     /// tokens it ended.
     fn revoke_tokens(&self, account: &str) -> Result<u32, String>;
+    /// Switches an agent account of the module off; one that is off already stays as it is. Its
+    /// tokens stop working while it is off but do not end: [`Host::revoke_tokens`] ends them.
+    fn deactivate_account(&self, account: &str) -> Result<(), String>;
     /// The state of an agent account of the module: `{"account", "active", "sponsor",
     /// "redeemedAt", "attemptsAfterUse", "tokens", "tokenExpires", "lastUsed"}`. Never aborts.
     fn account_info(&self, account: &str) -> Result<Value, String>;

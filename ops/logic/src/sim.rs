@@ -556,6 +556,8 @@ pub struct World {
     pub drawn: u64,
     /// tests: `revoke-tokens` fails as a kernel that is not reachable would
     pub fail_revoke: bool,
+    /// tests: the same for `deactivate-account`
+    pub fail_deactivate: bool,
     /// tests: the kernel refuses the next assignment to an account of another module with this
     /// `reason` of `grant.agent_reserved`, whatever the conditions
     pub refuse_grant: Option<String>,
@@ -564,10 +566,15 @@ pub struct World {
     delegated: bool,
     /// tests: the carrier does not see the reference `sponsor` of an agent account
     pub hide_sponsor: bool,
-    /// tests: references protect their target, as announced for kernel 0.13: deleting an account
-    /// some object still points to is refused (`object.referenced`). An assumption: no such kernel
-    /// has been measured. Off, the references to a deleted account end with it, as in kernel 0.12
+    /// tests: references protect their target, as announced for the kernel: an order (or the end of
+    /// a transaction) that deletes an object some other object still points to is refused at its end
+    /// (`object.referenced`), after the module's code ran, so that the code cannot catch it. An
+    /// assumption: no such kernel has been measured. Off, the references to a deleted object end
+    /// with it, as in kernel 0.12
     pub protect: bool,
+    /// the references a deletion of the open order (or of the transaction this state is of) ended:
+    /// with [`World::protect`] none of them may come from an object that is still there
+    dangling: Vec<Link>,
     /// tests: a kernel without the feature `pane-typed`: its input route asks `write` on every
     /// type the session carries
     pub untyped_panes: bool,
@@ -1458,10 +1465,13 @@ impl World {
                         let other = if l.from == id { &l.to } else { &l.from };
                         mine && target.as_ref().is_none_or(|t| t == other)
                     };
+                    // also one whose target the order deleted already
+                    let dangling = self.dangling.iter().any(ended);
+                    self.dangling.retain(|l| !ended(l));
                     if self.links.iter().any(ended) {
                         self.links.retain(|l| !ended(l));
                         self.touch(&id);
-                    } else if target.is_some() {
+                    } else if target.is_some() && !dangling {
                         return Err(err("reference.not_found", 404));
                     }
                     // an empty end: nothing changes, and the object gets no new version
@@ -1495,8 +1505,7 @@ impl World {
                     }
                     self.touch(&id);
                     for x in &ends {
-                        self.objs.remove(x);
-                        self.links.retain(|l| l.from != *x && l.to != *x);
+                        self.drop_object(x);
                     }
                     self.attempts.retain(|(o, _), _| *o != id);
                     for l in self.locks.values_mut() {
@@ -1553,6 +1562,7 @@ impl World {
     /// The end of an order: one new version per written object, filter events, local names end.
     pub fn commit(&mut self) {
         self.local.clear();
+        self.dangling.clear();
         let t = crate::time::iso(self.clock);
         for id in std::mem::take(&mut self.touched) {
             let (was, rooms) = self.before.remove(&id).unwrap_or_default();
@@ -1798,8 +1808,11 @@ impl World {
         Ok(ends)
     }
 
-    /// The end state of an order: every required reference holds (`integrity.violated`).
+    /// The end state of an order: no reference into what it deleted is left
+    /// (`object.referenced`, with [`World::protect`]), and every required reference holds
+    /// (`integrity.violated`).
     pub fn end_state(&self) -> Result<(), String> {
+        self.check_referenced()?;
         let mut violations = Vec::new();
         for (id, o) in &self.objs {
             for (t, end) in REQUIRED {
@@ -2014,7 +2027,6 @@ impl World {
         {
             return Err(err("rights.denied", 404));
         }
-        self.check_referenced(id)?;
         for (a, _, _) in self.assignments(id) {
             self.check_delete_lock(&a)?;
         }
@@ -2022,15 +2034,17 @@ impl World {
         Ok(())
     }
 
-    /// With [`World::protect`]: `object.referenced` while a reference points to an account. The
-    /// assignments it holds do not count, they are deleted with it. The error's status and `params`
-    /// and which references count are assumed, not taken from a kernel; the module reads none of it.
-    pub fn check_referenced(&self, id: &str) -> Result<(), String> {
+    /// With [`World::protect`]: `object.referenced` while an object that is still there points to
+    /// one the order deleted. What the order deletes together does not hold itself, nor does a
+    /// reference the order ended, before or after the deletion. An account's assignments go with it,
+    /// and its sponsor is no reference here. Status and `params` of the error are assumed, not taken
+    /// from a kernel; the module reads none of it.
+    fn check_referenced(&self) -> Result<(), String> {
         let by: Vec<Value> = self
-            .links
+            .dangling
             .iter()
-            .filter(|l| l.to == id && l.reference != "base:Assignment.holder")
-            .map(|l| json!({ "reference": l.reference, "id": l.from }))
+            .filter(|l| self.objs.contains_key(&l.from))
+            .map(|l| json!({ "reference": l.reference, "from": l.from, "to": l.to }))
             .collect();
         if !self.protect || by.is_empty() {
             return Ok(());
@@ -2038,9 +2052,9 @@ impl World {
         Err(error(
             "object.referenced",
             409,
-            "other objects still point to the object",
+            "other objects still point to what the order deletes",
             "end these references first",
-            json!({ "id": id, "references": by }),
+            json!({ "references": by }),
         ))
     }
 
@@ -2049,8 +2063,7 @@ impl World {
     /// A deleted account is no account of the module any more; its tokens are no longer valid.
     pub fn delete_account(&mut self, id: &str) {
         for (asg, _, _) in self.assignments(id) {
-            self.objs.remove(&asg);
-            self.links.retain(|l| l.from != asg && l.to != asg);
+            self.drop_object(&asg);
         }
         let others: Vec<String> = self
             .links
@@ -2068,8 +2081,20 @@ impl World {
         for o in others {
             self.touch(&o);
         }
+        self.drop_object(id);
+    }
+
+    /// Takes an object away with every reference at it, and keeps those that pointed to it for the
+    /// check at the end of the order.
+    fn drop_object(&mut self, id: &str) {
         self.objs.remove(id);
-        self.links.retain(|l| l.from != id && l.to != id);
+        let (ended, stay) = std::mem::take(&mut self.links)
+            .into_iter()
+            .partition(|l| l.from == id || l.to == id);
+        self.links = stay;
+        let ended: Vec<Link> = ended;
+        self.dangling
+            .extend(ended.into_iter().filter(|l| l.to == id));
     }
 
     fn create_agent_account(&mut self, me: &str, name: &str, room: &str) -> Result<String, String> {
@@ -2187,6 +2212,31 @@ impl World {
                 .insert("redeemedAt".into(), json!(crate::time::iso(now)));
         }
         Ok(json!({ "account": code.account, "token": token, "expires": crate::time::iso(expires) }))
+    }
+
+    /// `deactivate-account`: an agent account of the module, by its carrier; for one that is off
+    /// already nothing changes, whoever switched it off. Its tokens stop working while it is off,
+    /// but they do not end.
+    fn deactivate_account(&mut self, me: &str, account: &str) -> Result<(), String> {
+        if me != self.carrier {
+            return Err(err("module.not_carrier", 400));
+        }
+        if self.fail_deactivate {
+            return Err(err("kernel.unavailable", 503));
+        }
+        if !self.module_agent(account) {
+            return Err(err("agent.not_found", 404));
+        }
+        if self.deactivated(account) {
+            return Ok(());
+        }
+        self.touch(account);
+        if let Some(o) = self.objs.get_mut(account) {
+            o.attrs.insert("deactivated".into(), json!(true));
+            o.attrs.insert("deactivatedBy".into(), json!("module"));
+        }
+        self.audit_line("agent.deactivate", account);
+        Ok(())
     }
 
     fn revoke_tokens(&mut self, me: &str, account: &str) -> Result<u32, String> {
@@ -2327,6 +2377,9 @@ impl Host for View<'_> {
         Err(err("module.read_only", 400))
     }
     fn revoke_tokens(&self, _account: &str) -> Result<u32, String> {
+        Err(err("module.read_only", 400))
+    }
+    fn deactivate_account(&self, _account: &str) -> Result<(), String> {
         Err(err("module.read_only", 400))
     }
     fn account_info(&self, account: &str) -> Result<Value, String> {
@@ -2527,6 +2580,10 @@ impl Host for Handle<'_> {
     fn revoke_tokens(&self, account: &str) -> Result<u32, String> {
         self.writable()?;
         self.w.borrow_mut().revoke_tokens(&self.me, account)
+    }
+    fn deactivate_account(&self, account: &str) -> Result<(), String> {
+        self.writable()?;
+        self.w.borrow_mut().deactivate_account(&self.me, account)
     }
     fn account_info(&self, account: &str) -> Result<Value, String> {
         self.read(|v| v.account_info(account))
@@ -2743,7 +2800,6 @@ impl Kernel {
     pub fn delete_as_admin(&self, account: &str) -> Result<(), String> {
         let saved = self.w.borrow().clone();
         let mut w = self.w.borrow_mut();
-        w.check_referenced(account)?;
         w.delete_account(account);
         if let Err(e) = w.end_state() {
             *w = saved;

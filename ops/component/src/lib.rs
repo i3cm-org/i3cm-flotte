@@ -63,6 +63,9 @@ impl Host for Kernel<'_> {
     fn revoke_tokens(&self, account: &str) -> Result<u32, String> {
         self.0.revoke_tokens(account)
     }
+    fn deactivate_account(&self, account: &str) -> Result<(), String> {
+        self.0.deactivate_account(account)
+    }
     fn account_info(&self, account: &str) -> Result<Value, String> {
         parse(self.0.account_info(account))
     }
