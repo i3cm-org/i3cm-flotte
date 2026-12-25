@@ -502,17 +502,21 @@ interface Blocker {
   transaction?: string;
 }
 
-/** What `object.referenced` names: the references the caller may see, at most 100, and whether there
- * are others. Anything that has not the kernel's form counts as one not named. */
-function blockersOf(e: ApiError): { named: Blocker[]; more: boolean; settings: boolean } {
+/** How many references the page lists: the note stays in sight above the page and must leave room for it. */
+const BLOCKERS_SHOWN = 10;
+
+/** What `object.referenced` names: the references the caller may see (the kernel names 100 at most), how
+ * many of them there are (`total`, with `capped` at least so many), and whether there are others (`hidden`).
+ * An answer that has not the kernel's form names nothing and counts as one the caller may not see. */
+function blockersOf(e: ApiError): { named: Blocker[]; total: number; capped: boolean; hidden: boolean; settings: boolean } {
   const p = (e.params ?? {}) as Record<string, unknown>;
   const list: unknown[] = Array.isArray(p.blockers) ? p.blockers : [];
   const named = list.filter((b): b is Blocker => {
     const x = b as Partial<Blocker> | null;
     return typeof x?.object === "string" && typeof x.type === "string" && typeof x.field === "string";
   });
-  const total = typeof p.total === "number" ? p.total : 0;
-  return { named, more: p.more_hidden === true || total > named.length || named.length === 0, settings: p.hidden_settings === true };
+  const total = Math.max(typeof p.total === "number" ? p.total : 0, named.length);
+  return { named, total, capped: p.total_capped === true, hidden: p.more_hidden === true || named.length === 0, settings: p.hidden_settings === true };
 }
 
 /** Runs a call and repeats it as it is after a refusal of a moment. Never after anything else: a
@@ -684,22 +688,29 @@ abstract class FlottePage extends I3cmElement {
     this.refused(text);
   }
 
-  /** The kernel deletes nothing another object still points to: names these objects as far as the
-   * caller reads them, and offers to keep the account, where the references are to it. */
+  /** The kernel deletes nothing another object still points to: offers to keep the account, where the
+   * references are to it, and names the objects as far as the caller reads them. The offer stands above
+   * the list, and the list is short and scrolls by itself: the note stays at the top of the window, and
+   * what does not fit there is out of reach. */
   private referenced(e: ApiError, deletes: Deletes): HTMLElement {
-    const { named, more, settings } = blockersOf(e);
-    const about = more || named.some((b) => !b.target || b.target.toLowerCase() === deletes.account.toLowerCase());
+    const { named, total, capped, hidden, settings } = blockersOf(e);
+    const about = hidden || total > named.length || named.some((b) => !b.target || b.target.toLowerCase() === deletes.account.toLowerCase());
     const box = el("div", { class: "flotte-way-out" }, el("p", {}, this.t("flotte-ui-referenced")));
-    if (named.length) {
-      box.append(el("ul", {}, ...named.map((b) => el("li", { "data-blocker": b.object }, link(b.object, b.object), ` (${b.type}.${b.field})`,
-        b.transaction ? ` ${this.t("flotte-ui-referenced-pending")}` : ""))));
-    }
-    if (more) box.append(el("p", { "data-notice": "more-blockers" }, this.t(named.length ? "flotte-ui-referenced-more" : "flotte-ui-referenced-hidden")));
-    if (settings) box.append(el("p", { "data-notice": "settings" }, this.t("flotte-ui-referenced-settings")));
     if (about) {
       box.append(el("p", {}, this.t("flotte-ui-referenced-keep")),
         el("div", { class: "flotte-actions" }, el("button", { type: "button", "data-do": "keep-instead", onclick: deletes.again }, deletes.keep)));
     }
+    if (named.length) {
+      const shown = named.slice(0, BLOCKERS_SHOWN);
+      box.append(el("ul", { style: "max-height:30vh;overflow:auto" }, ...shown.map((b) => el("li", { "data-blocker": b.object }, link(b.object, b.object), ` (${b.type}.${b.field})`,
+        b.transaction ? ` ${this.t("flotte-ui-referenced-pending")}` : ""))));
+    }
+    const rest = total - Math.min(named.length, BLOCKERS_SHOWN);
+    if (named.length && (rest > 0 || capped)) {
+      box.append(el("p", { "data-notice": "rest" }, this.t("flotte-ui-referenced-rest", { count: `${rest}${capped ? "+" : ""}` })));
+    }
+    if (hidden) box.append(el("p", { "data-notice": "more-blockers" }, this.t(named.length ? "flotte-ui-referenced-more" : "flotte-ui-referenced-hidden")));
+    if (settings) box.append(el("p", { "data-notice": "settings" }, this.t("flotte-ui-referenced-settings")));
     return box;
   }
 

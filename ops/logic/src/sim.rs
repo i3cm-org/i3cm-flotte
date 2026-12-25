@@ -610,8 +610,8 @@ pub struct World {
     /// with it, as in the kernels before
     pub protect: bool,
     /// tests: `delete` on one type an object carries deletes the whole object, instead of `delete` on
-    /// each. Wider than kernel 0.13.0-beta.1, which leaves out types attached later and failures: what
-    /// the module refuses here it refuses there too
+    /// each, as kernel 0.13.0-alpha.4 asks. The widest rule there can be: what the module refuses here it
+    /// refuses under any narrower one too
     pub one_type_deletes: bool,
     /// tests: agent accounts another module does not let go, with its error: refused by a `before`
     /// hook on the deletion
@@ -621,6 +621,8 @@ pub struct World {
     /// the references a deletion of the open order (or of the transaction this state is of) ended:
     /// with [`World::protect`] none of them may come from an object that is still there
     dangling: Vec<Link>,
+    /// what was deleted, as it last was: whether somebody could read it
+    gone: BTreeMap<String, Obj>,
     /// tests: a kernel without the feature `pane-typed`: its input route asks `write` on every
     /// type the session carries
     pub untyped_panes: bool,
@@ -2222,9 +2224,10 @@ impl World {
     ///
     /// `params` as the kernel has them: `blockers` names at most 100 references by the object that holds
     /// each, the type and the end that declare it and the object it points to, only those whose object
-    /// `reader` reads; `total` counts these, and `more_hidden` says whether there are others. Not
-    /// modelled: frozen objects (they hold nothing), `target: null` for a part the reader could not
-    /// read, `transaction` and `hidden_settings`.
+    /// `reader` reads; `total` counts these, and `more_hidden` says whether there are others. `target` is
+    /// null where `reader` could not read that object before it was deleted, also when the module's
+    /// carrier deleted it. Not modelled: frozen objects (they hold nothing), `transaction`,
+    /// `hidden_settings` and `total_capped`.
     fn check_referenced(&self, reader: Option<&str>) -> Result<(), String> {
         let by: Vec<&Link> = self
             .dangling
@@ -2234,12 +2237,20 @@ impl World {
         if !self.protect || by.is_empty() {
             return Ok(());
         }
+        // everything as it was, to ask who could read what is gone
+        let mut before = self.clone();
+        for (id, o) in &self.gone {
+            before.objs.entry(id.clone()).or_insert_with(|| o.clone());
+        }
         let mut named: Vec<Value> = by
             .iter()
             .filter(|l| reader.is_none_or(|r| self.reads(r, &l.from)))
             .map(|l| {
+                let target = reader
+                    .is_none_or(|r| before.reads(r, &l.to))
+                    .then_some(&l.to);
                 json!({ "object": l.from, "type": ref_type(&l.reference),
-                    "field": forward(&l.reference), "target": l.to })
+                    "field": forward(&l.reference), "target": target })
             })
             .collect();
         let total = named.len();
@@ -2297,7 +2308,9 @@ impl World {
     /// Takes an object away with every reference at it, and keeps those that pointed to it for the
     /// check at the end of the order.
     fn drop_object(&mut self, id: &str) {
-        self.objs.remove(id);
+        if let Some(o) = self.objs.remove(id) {
+            self.gone.insert(id.to_string(), o);
+        }
         let (ended, stay) = std::mem::take(&mut self.links)
             .into_iter()
             .partition(|l| l.from == id || l.to == id);

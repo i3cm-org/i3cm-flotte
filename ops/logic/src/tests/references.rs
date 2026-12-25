@@ -89,13 +89,19 @@ fn a_reference_from_outside_holds_a_removal_until_it_is_ended() {
 }
 
 /// The subtasks of a task at the agent are its parts and go with it. Whatever points to one of them
-/// from outside holds the removal like a reference to the agent.
+/// from outside holds the removal like a reference to the agent. So it is too when the module's own
+/// task hangs at the agent and is taken off in the same order.
 #[test]
 fn subtasks_go_with_the_agent() {
     for protect in KERNELS {
-        for pointed_at in [false, true] {
+        for (pointed_at, own_task) in [(false, false), (false, true), (true, false), (true, true)] {
             let t = tenant(protect);
+            if own_task {
+                t.set(&t.agent, json!({ "wakerStale": true }));
+                assert_eq!(t.sync()["attached"], json!(1));
+            }
             t.remove();
+            assert_eq!(t.task(&t.agent).is_some(), own_task);
             let room = t.agent_room();
             let (sub, below) = {
                 let mut w = t.k.w.borrow_mut();
@@ -121,6 +127,26 @@ fn subtasks_go_with_the_agent() {
                 assert!(!there(&t, id));
             }
         }
+    }
+}
+
+/// The refusal names the object pointed to only to whoever could read it before: the drone reads the
+/// agent, not its room.
+#[test]
+fn a_refusal_names_only_what_the_caller_could_read() {
+    for (part, seen) in [(2, true), (3, false)] {
+        let t = tenant(true);
+        t.k.assign("tasks:reader", &t.drone, "root");
+        t.remove();
+        let ids = parts_of_agent(&t);
+        let theirs = their_task(&t, "concerns", &ids[part]);
+        let (lock, session) = lock_wipe(&t.k, &t.drone).unwrap();
+        let e = report_wipe(&t.k, &t.drone, &lock, &session).unwrap_err();
+        let target = seen.then_some(&ids[part]);
+        assert_eq!(
+            params(&e)["blockers"],
+            json!([{ "object": theirs, "type": TASK, "field": "concerns", "target": target }])
+        );
     }
 }
 

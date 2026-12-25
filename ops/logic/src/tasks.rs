@@ -341,7 +341,7 @@ fn take_off(obj: &Value, ends: &[&str]) -> Vec<Value> {
 }
 
 /// The order operations that delete `obj`, with any task it carries, the module's or somebody
-/// else's. The kernel asks `delete` on every type of an object it deletes. From 0.8 on the tasks
+/// else's. Kernel 0.13.0-alpha.4 asks `delete` on every type of an object it deletes. From 0.8 on the tasks
 /// module puts types of its own at a task (`tasks:Open`, `tasks:Escalation`), on which the
 /// module's carrier holds no right; earlier versions do not know them, so its profile cannot name
 /// them. They go with `tasks:Task`, so that is taken off first, in the same order. A task with the

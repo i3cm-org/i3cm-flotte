@@ -1,7 +1,7 @@
 # Running the pane host of the flotte module
 
 > **Under development.** The pane host of the i3cm module `flotte`
-> (`i3cm-flotte-panehost`, version `0.8.3`) is released with the module. Its
+> (`i3cm-flotte-panehost`, version `0.8.4`) is released with the module. Its
 > only client is the fleet drone ([drone.md](drone.md)). In this stage all
 > sessions of a fleet run under one user id, so it serves test sessions only.
 > For `fleetd` 0.3.0 see [README.md](README.md).
@@ -23,7 +23,7 @@ plain build runs the black-box tests of the protocol with real tmux and fails
 if they fail. The build context is the repository root.
 
 ```sh
-docker build -f image/Dockerfile.test -t localhost/i3cm-flotte-panehost:0.8.3 .   # tests, then the image
+docker build -f image/Dockerfile.test -t localhost/i3cm-flotte-panehost:0.8.4 .   # tests, then the image
 docker build -f image/Dockerfile.test --target test .                             # tests only
 ```
 

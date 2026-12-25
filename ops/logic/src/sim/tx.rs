@@ -482,7 +482,7 @@ impl World {
         for (id, o) in &t.writes {
             match o {
                 Some(o) => w.objs.insert(id.clone(), o.clone()),
-                None => w.objs.remove(id),
+                None => w.objs.remove(id).and_then(|o| w.gone.insert(id.clone(), o)),
             };
         }
         w.links.retain(|l| !t.links_ended.contains(l));

@@ -1,6 +1,6 @@
 # The module `flotte`: types, operations, profiles
 
-> **Version 0.8.3, before 1.0.** The module needs kernel 0.13.0-alpha.2 or later (`minKernel`, and `kernelFeatures` for the two features named here: an older kernel [refuses to install it](../operator/module-install.md); processing
+> **Version 0.8.4, before 1.0.** The module needs kernel 0.13.0-alpha.2 or later (`minKernel`, and `kernelFeatures` for the two features named here: an older kernel [refuses to install it](../operator/module-install.md); processing
 > types whose failures the kernel counts, `@noFreeze`; WIT `i3cm:module@0.13.0`: transactions, the kernel's feature `module-transactions`; an input route that asks `write` on the pane type alone, the feature `pane-typed`; pane routes, `directOnly`, `humanOnly`, `secretResult`, agent accounts of
 > a module that its carrier can delete; part types with `@requires`; the frame that opens pages by
 > level; the command line `i3cm op`) and the module `tasks` 0.7.0-alpha.11 or newer (`requires:
@@ -8,6 +8,7 @@
 > part and the pages are tested against `tests/mock-kernel/`, a small stand-in for the kernel's
 > HTTP API. The mock does not answer `module.upgrade_pending` or `module.no_runtime`. Names and
 > formats may still change before 1.0. What changed, and how to upgrade:
+> [../release-notes/0.8.4.md](../release-notes/0.8.4.md) (from 0.8.3),
 > [../release-notes/0.8.3.md](../release-notes/0.8.3.md) (from 0.8.2),
 > [../release-notes/0.8.2.md](../release-notes/0.8.2.md) (from 0.8.1),
 > [../release-notes/0.8.1.md](../release-notes/0.8.1.md) (from 0.8.0),
@@ -57,8 +58,8 @@ types the operation names. So `guard` also runs when someone works on the `tasks
 or a fleet; it lets an `update` there pass whose `types` name exactly `tasks:Task`, and leaves the
 decision to the kernel's rights and the hooks of the tasks module. Every other `update` gets
 `422 flotte.managed`: one that names another type, alone or beside the task (a `tasks:Deadline`
-too), and every one at a session. So does every `delete` of one of these objects, whatever right led to it: from
-kernel 0.13.0-beta.1 on `delete` on one type an object was made with is enough to delete all of it.
+too), and every one at a session. So does every `delete` of one of these objects by anyone but the module, whatever right
+the kernel asked for it.
 
 Whoever only did something is named by a text, the id of the account, never by a reference:
 `Fleet.boundBy`, `Agent.linkedBy`, `Session.starter`, `jobRequester` and `screenRequester`. So a
@@ -628,7 +629,7 @@ Before it detaches its task the module unlinks all ten ends of `tasks:Task` (`as
 `escalateTo`), in the same order. The CI job `catalog` compares both lists with the pinned
 catalog of `tasks`.
 
-**Deleting an object that carries a task.** The kernel asks `delete` on every type of an object it
+**Deleting an object that carries a task.** Kernel 0.13.0-alpha.4 asks `delete` on every type of an object it
 deletes. Tasks 0.8 keeps types of its own at a task: `tasks:Open` while it is open or has a role,
 `tasks:Escalation` once it is escalated. The module's carrier has no right on them, and its profile
 cannot name them, because tasks 0.7 does not know them. Where the module deletes an object
@@ -639,7 +640,8 @@ the ends that are data of this task alone (`assignees`, `editor`, `series`, `cur
 `escalateTo`). The agent is held before it is read,
 because `syncTasks` may write its task at the same moment. A task with the role of another module
 is one tasks 0.8 lets only that module take off (`422 tasks.part_reserved`): `reportWipe` is refused
-as a whole, and the removal ends as a failed one.
+as a whole, and the removal ends as a failed one. This is meant so on every kernel, also on one that would let the
+deletion pass: the task belongs to the other module, and flotte does not delete it with the agent.
 
 **The links with other tasks** are left alone when an object goes. Subtasks are its parts and are deleted with it. Its
 own `parent` stops nothing. An occurrence (`series`) or a series (`current`) elsewhere that points to it
@@ -1112,7 +1114,9 @@ shows an account, so normally none.
    - a job `wipe`: `flotte:WipeJob` takes its place, with `wipeRequestedAt` and `wipeRequester` from
      the job, also when it is `done`. The drone then asks the pane host again, which no longer knows
      the agent, and reports the removal. The hook deletes no agent itself: a refusal the kernel gives at the
-     end of the order would end the whole upgrade, while a refused report stands in the failure list;
+     end of the order would end the whole upgrade, while a refused report stands in the failure list. The agent
+     stays until a drone of 0.7.0 or later reports for its fleet, which step 3 stops when its drone is older. A fleet
+     without one shows it: the agent gets the task "removal waiting since …";
    - any other job, or none: a job under way ends as `expired`, and `flotte:WipeJob` is attached
      with the time of the upgrade and no requester;
    - `flotte:WipeJob` hangs there already: nothing is written, in step 4 neither. The texts of step 4

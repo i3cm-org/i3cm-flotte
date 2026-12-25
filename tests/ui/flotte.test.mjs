@@ -836,14 +836,21 @@ test("manage fleets: what points to the account is named, and it can be kept ins
   const [T1, T2] = ["00000000-0000-4000-8000-0000000000c1", "00000000-0000-4000-8000-0000000000c2"];
   const by = (object, more = {}) => ({ object, type: "tasks:Task", field: "assignees", target: ACC, ...more });
   const refused = (params) => ({ status: 409, body: { error_id: "object.referenced", description: "live references", hint: "raw hint", params } });
+  const many = (n) => Array.from({ length: n }, (_, i) => by(`00000000-0000-4000-8000-${String(i).padStart(12, "0")}`));
+  const ten = many(10).map((b) => b.object);
   for (const op of ["removeAgent", "linkAccount"]) {
     const [name, k, base] = op === "removeAgent" ? ["remove", "account", { agent: A1 }] : ["link", "oldAccount", { agent: A1, account: NEW }];
-    for (const [params, listed, notices, keep] of [
+    for (const [params, listed, notices, keep, rest] of [
       [{ blockers: [by(T1), by(T2, { transaction: "t" })], total: 2, more_hidden: false }, [T1, T2], [], true],
       [{ blockers: [by(T1, { target: null })], total: 1, more_hidden: true }, [T1], ["more-blockers"], true],
       [{ blockers: [], total: 0, more_hidden: true, hidden_settings: true }, [], ["more-blockers", "settings"], true],
-      // more than it names, and nothing it can use
-      [{ blockers: [by(T1)], total: 101, more_hidden: false }, [T1], ["more-blockers"], true],
+      // ten at most are listed, the others counted
+      [{ blockers: many(10), total: 10, more_hidden: false }, ten, [], true],
+      [{ blockers: many(11), total: 11, more_hidden: true }, ten, ["more-blockers"], true, "1"],
+      [{ blockers: many(100), total: 250, more_hidden: false }, ten, [], true, "240"],
+      [{ blockers: many(100), total: 1000, total_capped: true, more_hidden: false }, ten, [], true, "990+"],
+      // more than it names, though none of these is the account, and nothing it can use
+      [{ blockers: [by(T1, { target: T2 })], total: 101, more_hidden: false }, [T1], [], true, "100"],
       [undefined, [], ["more-blockers"], true],
       [{ blockers: ["x", null, { object: 1 }], total: 0 }, [], ["more-blockers"], true],
       // about something else that was to go
@@ -854,6 +861,7 @@ test("manage fleets: what points to the account is named, and it can be kept ins
         "POST /v1/modules/flotte/ops/overview": { body: fleetWith(agent({ accountOrigin: "module:flotte" })) },
         [`POST /v1/modules/flotte/ops/${op}`]: () => (calls++ === 0 ? refused(params) : { body: { agent: A1, accountKept: ACC, foreignAssignments: [], moreForeignAssignments: false } }),
       });
+      p.t = (key, args) => (args?.count ? `${key}=${args.count};` : key);
       await settle(); await settle();
       if (op === "linkAccount") find(p, "data-agent", A1).querySelector("input").value = NEW;
       click(find(p, "data-do", name));
@@ -861,6 +869,7 @@ test("manage fleets: what points to the account is named, and it can be kept ins
       await settle(); await settle();
       const note = p.querySelector(".flotte-note");
       assert.match(note.textContent, /flotte-ui-referenced/);
+      assert.equal(find(note, "data-notice", "rest")?.textContent ?? null, rest ? `flotte-ui-referenced-rest=${rest};` : null);
       assert.doesNotMatch(note.textContent, /raw hint|delete-account/);
       assert.deepEqual([...note.querySelectorAll("li")].map((x) => x.getAttribute("data-blocker")), listed);
       for (const id of listed) assert.match(find(note, "data-blocker", id).textContent, /\(tasks:Task\.assignees\)/);
@@ -870,6 +879,14 @@ test("manage fleets: what points to the account is named, and it can be kept ins
       assert.equal(!!button, keep);
       if (!keep) continue;
       assert.equal(button.textContent, `flotte-ui-${name}-keep`);
+      // the note stays at the top of the window: the button stands above the list, and the list is limited
+      const order = [...find(p, "data-do", "keep-instead").parentNode.parentNode.children];
+      const list = order.findIndex((x) => x.querySelector?.("li"));
+      assert.equal(list === -1, listed.length === 0);
+      if (listed.length) {
+        assert.ok(order.indexOf(button.parentNode) < list, "the button comes first");
+        assert.match(order[list].getAttribute("style"), /max-height:30vh;overflow:auto/);
+      }
       click(button);
       await settle(); await settle(); await settle();
       assert.deepEqual(opCalls(api, op).map((c) => c.body), [{ ...base, [k]: "delete" }, { ...base, [k]: "keep" }]);
@@ -880,7 +897,7 @@ test("manage fleets: what points to the account is named, and it can be kept ins
   const fs = await import("node:fs");
   for (const lang of ["en", "de"]) {
     const ftl = fs.readFileSync(`i3cm/i18n/${lang}.ftl`, "utf8");
-    for (const key of ["", "-pending", "-more", "-hidden", "-settings", "-keep"]) assert.match(ftl, new RegExp(`^flotte-ui-referenced${key} = `, "m"));
+    for (const key of ["", "-pending", "-rest", "-more", "-hidden", "-settings", "-keep"]) assert.match(ftl, new RegExp(`^flotte-ui-referenced${key} = `, "m"));
     assert.match(ftl, /^flotte-ui-removal-referenced = /m);
   }
 });

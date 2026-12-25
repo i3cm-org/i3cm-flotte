@@ -1,9 +1,10 @@
 # The module `flotte`: profiles and rights
 
-> **Version 0.8.3, before 1.0.** The module needs kernel 0.13.0-alpha.2 or later with the
+> **Version 0.8.4, before 1.0.** The module needs kernel 0.13.0-alpha.2 or later with the
 > features `module-transactions` and `pane-typed`
 > ([installing the module](../operator/module-install.md)), and the module `tasks`
 > 0.7.0-alpha.11 or newer. What changed, and how to upgrade:
+> [../release-notes/0.8.4.md](../release-notes/0.8.4.md) (from 0.8.3),
 > [../release-notes/0.8.3.md](../release-notes/0.8.3.md) (from 0.8.2),
 > [../release-notes/0.8.2.md](../release-notes/0.8.2.md) (from 0.8.1),
 > [../release-notes/0.8.1.md](../release-notes/0.8.1.md) (from 0.8.0),
@@ -231,6 +232,12 @@ drone's or the pane host's trouble and then say "Try again".
   have among themselves. For the room the kernel gives no list while they lie in it (`room.not_empty`): if the three show
   nothing, look for a task that concerns the room. Whoever may write the object named there ends the reference, or deletes that object. Then
   "Try again". An agent whose home is gone cannot be brought back.
+  `hidden_settings: true` in the answer means that a person's own settings point there: only that person can change them.
+- **A task of another module can keep it as well.** When a task with the role of another module hangs at the agent, its session,
+  its snapshot or its room, `tasks` from 0.8 on lets only that module take it off. The removal then fails with
+  `module refused the report (tasks.part_reserved)`; the home is gone by then, everything else is still there. The role of the task
+  names the module (`<module>:<role>`). Settle there what the task is about, so that the module takes it off, then "Try again". flotte never
+  deletes such a task with the agent, also on a kernel that would allow it.
 - **An assignment made by hand can keep an agent.** When somebody assigned at the agent's room a
   profile with rights the module does not hold itself, the kernel refuses to delete the room, and
   the removal fails with `module refused the report (grant.beyond_own)`, from a drone before 0.8.1
@@ -454,7 +461,7 @@ own rights.
   deleting it, both when you remove the agent and when you link another account: keep it, switched
   off. Choose it when something outside the module still needs the account, such as a team or tasks:
   deleting it takes it out of there, or is refused. From kernel 0.13.0-beta.1 on it is always refused while something points
-  to the account. The page then lists what that is, as far as you may read it, and offers to keep the account instead. Its tokens end and it is switched off
+  to the account. The page then offers to keep the account instead, and lists what points to it, as far as you may read it (ten references at most). Its tokens end and it is switched off
   at once. It still counts against its sponsor's 20; a tenant administrator deletes it once nothing
   needs it. The page then lists assignments somebody made by hand at the agent's room, as far as you may read
   them: end them, or the removal of the agent can fail after its home is wiped

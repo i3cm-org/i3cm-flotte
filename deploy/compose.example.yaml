@@ -2,8 +2,8 @@
 # Example: one fleet (its pane host, its relay and its drone), started by hand with Compose.
 # No image of the pane host or the drone is published. Build both from the source of this version,
 # in the directory above this one:
-#   docker build -f image/Dockerfile.test -t localhost/i3cm-flotte-panehost:0.8.3 .
-#   docker build -f image/Dockerfile.drone -t localhost/i3cm-flotte-drone:0.8.3 .
+#   docker build -f image/Dockerfile.test -t localhost/i3cm-flotte-panehost:0.8.4 .
+#   docker build -f image/Dockerfile.drone -t localhost/i3cm-flotte-drone:0.8.4 .
 # PANEHOST_IMAGE and DRONE_IMAGE name other images, for example from a registry of your own.
 # Placeholders only; set in .env next to this file:
 #   KERNEL_URL       the kernel's address, https://<host>[:<port>]
@@ -31,7 +31,7 @@
 name: flotte
 services:
   panehost:
-    image: ${PANEHOST_IMAGE:-localhost/i3cm-flotte-panehost:0.8.3}
+    image: ${PANEHOST_IMAGE:-localhost/i3cm-flotte-panehost:0.8.4}
     restart: unless-stopped
     # Reaps ended tmux servers and session programs; without it they stay as zombies.
     init: true
@@ -73,7 +73,7 @@ services:
     mem_limit: 64m
     pids_limit: 128
   drone:
-    image: ${DRONE_IMAGE:-localhost/i3cm-flotte-drone:0.8.3}
+    image: ${DRONE_IMAGE:-localhost/i3cm-flotte-drone:0.8.4}
     # Exit 3 (no fleet) and 4 (no token accepted) need a person; a few attempts are enough.
     restart: on-failure:5
     # The drone ends on SIGTERM itself; an init as PID 1 passes the signal on and reaps.

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The module beside tasks 0.7 and tasks 0.8. The latter keeps types of its own at a task
-//! (`tasks:Open`, `tasks:Escalation`), on which the module's carrier holds no right, and the kernel
-//! asks `delete` on every type of an object it deletes.
+//! (`tasks:Open`, `tasks:Escalation`), on which the module's carrier holds no right, and kernel
+//! 0.13.0-alpha.4 asks `delete` on every type of an object it deletes.
 
 use super::*;
 use crate::sim::{Between, DEADLINE, ESCALATION, OPEN};

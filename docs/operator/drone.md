@@ -1,8 +1,8 @@
 # The fleet drone (manual start)
 
-> **Version 0.8.3, before 1.0.** The drone needs kernel 0.13.0-alpha.2 or later and the module `flotte`
-> 0.7.0 or later; the module takes drones from 0.7.0 on. Upgrade the kernel, then the module, then
-> the drone ([from 0.8.2](../release-notes/0.8.3.md#upgrade-from-082), [from 0.8.1](../release-notes/0.8.2.md#upgrade-from-081), [from 0.8.0](../release-notes/0.8.1.md#upgrade-from-080), [from 0.7](../release-notes/0.8.0.md#upgrade-from-07)).
+> **Version 0.8.4, before 1.0.** The drone needs kernel 0.13.0-alpha.2 or later and the module `flotte`
+> 0.7.0 or later; the module takes drones from 0.7.0 on. Upgrade the drone
+> after the module; when the kernel goes before the module and when after it is in the notes ([from 0.8.3](../release-notes/0.8.4.md#upgrade-from-083), [from 0.8.2](../release-notes/0.8.3.md#upgrade-from-082), [from 0.8.1](../release-notes/0.8.2.md#upgrade-from-081), [from 0.8.0](../release-notes/0.8.1.md#upgrade-from-080), [from 0.7](../release-notes/0.8.0.md#upgrade-from-07)).
 > The drone is tested in CI between the kernel mock
 > (`tests/mock-kernel/`) and a real pane host.
 
@@ -55,10 +55,10 @@ with Docker Compose.
    several minutes:
 
    ```sh
-   git clone --depth 1 --branch v0.8.3 https://github.com/i3cm-org/i3cm-flotte.git
+   git clone --depth 1 --branch v0.8.4 https://github.com/i3cm-org/i3cm-flotte.git
    cd i3cm-flotte
-   docker build -f image/Dockerfile.test -t localhost/i3cm-flotte-panehost:0.8.3 .
-   docker build -f image/Dockerfile.drone -t localhost/i3cm-flotte-drone:0.8.3 .
+   docker build -f image/Dockerfile.test -t localhost/i3cm-flotte-panehost:0.8.4 .
+   docker build -f image/Dockerfile.drone -t localhost/i3cm-flotte-drone:0.8.4 .
    ```
 
    The compose file of the same source names these two images. The name `localhost/` keeps Docker
@@ -246,6 +246,7 @@ does not reach the kernel, or it ends in the middle of each removal. Look at the
 | `pane host refused the removal` | versions of drone and pane host that do not fit together |
 | `module refused the report (grant.beyond_own)` | the home is gone, the kernel or the module refused to delete the session; the error id in brackets is the reason. A drone before 0.8.1 leaves it out, and so does this one when the answer has none; its log says more |
 | `module refused the report (object.referenced)` | the home is gone, but something else still points to the agent, its session, its snapshot or its room. The drone cannot clear that: a tenant administrator [finds the reference](../tenant-admin/module.md#failed-removals), then "Try again" |
+| `module refused the report (tasks.part_reserved)` | the home is gone, but a task of another module hangs at the agent, its session, its snapshot or its room, and the module `tasks` lets only that module take it off ([what to do](../tenant-admin/module.md#failed-removals)) |
 | `module refused the report (version.changed)` | the home is gone, but for minutes something kept writing the agent, its session or its fleet each time the drone reported: look for a program that writes there all the time |
 | `the lock expired before the work was done` | the drone ended or hung during the removal |
 
@@ -278,7 +279,7 @@ ages in the kernel, and the pane host's enrolment tool still runs to its end (at
 (drone, pane host with real tmux, kernel mock) in the build, and only then the runtime stage:
 
 ```sh
-docker build -f image/Dockerfile.drone -t localhost/i3cm-flotte-drone:0.8.3 .   # tests, then the runtime image
+docker build -f image/Dockerfile.drone -t localhost/i3cm-flotte-drone:0.8.4 .   # tests, then the runtime image
 docker build -f image/Dockerfile.drone --target test .                          # tests only
 docker build -f image/Dockerfile.drone --target lint .                          # format and clippy, as in the CI
 ```

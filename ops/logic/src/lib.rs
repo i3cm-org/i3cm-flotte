@@ -471,7 +471,10 @@ pub fn query_all(h: &dyn Host, t: &str, filter: Value) -> Result<Vec<Value>, Str
     }
 }
 
-/// All ids at a reference end, paged through.
+/// All ids at a reference end, paged through until a page is empty. The kernel fills a page with
+/// objects that are not deleted and leaves out of it afterwards those the caller does not read: a page
+/// can be short, but empty before the end only when it held nothing the caller reads. The module's
+/// carrier reads every agent of a fleet, and a fleet has 20 at most.
 pub fn all_ends(h: &dyn Host, id: &str, end: &str) -> Result<Vec<String>, String> {
     const PAGE: u32 = 500;
     let mut out = Vec::new();
