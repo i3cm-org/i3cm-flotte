@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """One version throughout: every number of this version in the files below is the module's, the one
 of the package (i3cm/module.ts). A number left behind when the version is raised fails here. In the
-run of a tag, the tag must be `v` and that version, and its release notes must not say "In preparation".
+run of a tag, the tag must be `v` and that version, and neither its release notes nor the list of them
+in docs/README.md may say "in preparation" of it.
 
     python3 -I -B tests/version/test_version.py
 """
@@ -19,6 +20,8 @@ CARGO, INIT = rf'(?m)^version = "{V}"$', rf'(?m)^__version__ = "{V}"$'
 PLACES = {
     "README.md": {rf"The module `flotte` \({V}, before 1\.0\)": 1, rf"This tree is version {V}(?![0-9A-Za-z-])": 1,
                   rf"docs/release-notes/{V}\.md": 2},
+    "docs/README.md": {rf"are at version {V} \(before 1\.0": 1, rf"see \[release-notes/{V}\.md\]": 1,
+                       rf"the module `flotte` \({V}, needs kernel": 1, rf"how to upgrade \| \[release-notes/{V}\.md\]": 1},
     # the package of the version before, the way back, stands in the same page and is no place
     "docs/operator/module-install.md": {rf"(?m)^flotte {V} needs": 1, rf"does with flotte {V} \|": 1,
                                         rf"module check /check/flotte-{V}\.tar\.gz": 1,
@@ -54,14 +57,14 @@ def problems(name: str, text: str, version: str) -> list:
     return found
 
 
-
 def notes_of(version: str):
     path = ROOT / "docs" / "release-notes" / f"{version}.md"
     return path.read_text(encoding="utf-8") if path.is_file() else None
 
 
-def tag_problems(ref_type: str, ref_name: str, version: str, notes) -> list:
-    """What speaks against this tag; nothing on a branch. `notes`: None when there are none."""
+def tag_problems(ref_type: str, ref_name: str, version: str, notes, listed: str = "") -> list:
+    """What speaks against this tag; nothing on a branch. `notes`: None when there are none;
+    `listed`: the page that lists the release notes."""
     if ref_type != "tag":
         return []
     found = [] if ref_name == f"v{version}" else [f"tag {ref_name}, but the package is version {version}"]
@@ -69,6 +72,8 @@ def tag_problems(ref_type: str, ref_name: str, version: str, notes) -> list:
         found.append(f"no release notes {version}.md")
     elif re.search(r"in\s+preparation", notes, re.IGNORECASE):
         found.append(f"the release notes {version}.md still say: in preparation")
+    if re.search(rf"in\s+preparation:[^|\n]*release-notes/{re.escape(version)}\.md", listed, re.IGNORECASE):
+        found.append(f"docs/README.md still lists {version} as in preparation")
     return found
 
 
@@ -76,7 +81,8 @@ class Version(unittest.TestCase):
     def test_a_tag_is_the_version_of_the_package_and_its_notes_are_ready(self):
         version = package_version()
         env = os.environ
-        self.assertEqual(tag_problems(env.get("GITHUB_REF_TYPE", ""), env.get("GITHUB_REF_NAME", ""), version, notes_of(version)), [])
+        self.assertEqual(tag_problems(env.get("GITHUB_REF_TYPE", ""), env.get("GITHUB_REF_NAME", ""), version, notes_of(version),
+                                      read("docs/README.md")), [])
 
     def test_a_tag_that_does_not_fit_is_found(self):
         draft = "# flotte 1.2.3\n\n> **In preparation,** not released.\n"
@@ -85,7 +91,10 @@ class Version(unittest.TestCase):
                                   ("v1.2.3", None, 1), ("v1.2.4", draft, 2)):
             with self.subTest(ref=ref, notes=notes):
                 self.assertEqual(len(tag_problems("tag", ref, "1.2.3", notes)), least)
-        self.assertEqual(tag_problems("branch", "main", "1.2.3", draft), [])
+        row = "| See | [release-notes/{}.md](release-notes/{}.md) (from 1); in preparation: [release-notes/{}.md](release-notes/{}.md) |"
+        self.assertEqual(len(tag_problems("tag", "v1.2.3", "1.2.3", "", row.format(*["1.2.2"] * 2, *["1.2.3"] * 2))), 1)
+        self.assertEqual(tag_problems("tag", "v1.2.3", "1.2.3", "", row.format(*["1.2.3"] * 2, *["1.2.4"] * 2)), [])
+        self.assertEqual(tag_problems("branch", "main", "1.2.3", draft, row.format(*["1.2.3"] * 4)), [])
 
     def test_every_place_names_the_version_of_the_package(self):
         self.assertEqual([p for name in PLACES for p in problems(name, read(name), package_version())], [])
