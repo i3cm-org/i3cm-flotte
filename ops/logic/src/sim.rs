@@ -778,6 +778,7 @@ fn reverse(reference: &str) -> &'static str {
         r if r.starts_with("aaa:Twin.") => "aaaTwins",
         r if r.starts_with("zzz:Twin.") => "zzzTwins",
         "aaa:One.account" => "aaaOnes",
+        "aaa:Crew.agents" => "aaaCrews",
         other => panic!("unknown reference {other}"),
     }
 }
@@ -812,6 +813,7 @@ const REFERENCES: &[&str] = &[
     "tpl:Template.current",
     // a type of a module that sorts before this one, and one of a module behind it, whose ends have
     // the names of this module's
+    "aaa:Crew.agents",
     "aaa:One.account",
     "aaa:Twin.account",
     "aaa:Twin.agent",

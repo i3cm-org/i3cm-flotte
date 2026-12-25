@@ -24,10 +24,14 @@ struct Watched<'a> {
 
 impl<'a> Watched<'a> {
     fn new(k: &'a Kernel, who: &str) -> Watched<'a> {
+        Watched::new_at(&k.w, who.to_string())
+    }
+
+    fn new_at(w: &'a RefCell<crate::sim::World>, me: String) -> Watched<'a> {
         Watched {
             inner: Handle {
-                w: &k.w,
-                me: who.to_string(),
+                w,
+                me,
                 read_only: true,
             },
             page: None,
@@ -52,12 +56,31 @@ impl<'a> Watched<'a> {
 
 /// The operation, with a handle of the module's carrier beside the caller's.
 fn overview(h: &Watched, p: &Value) -> Result<Value, String> {
-    let sys = Handle {
-        w: h.inner.w,
-        me: h.inner.w.borrow().carrier.clone(),
-        read_only: true,
-    };
-    crate::ops::overview(h, &sys, p)
+    let mut sys = Watched::new_at(h.inner.w, h.inner.w.borrow().carrier.clone());
+    sys.page = h.page;
+    let r = crate::ops::overview(h, &sys, p);
+    // for a fleet administrator alone, and never more than one list of agents and one of sessions beside
+    // a look at each fleet; of one fleet no list at all
+    let room = h.inner.w.borrow().flotte.clone();
+    if !h
+        .inner
+        .may(&room, "create@flotte:AdminRight")
+        .unwrap_or(false)
+    {
+        assert_eq!(sys.all(), 0, "{:?}", sys.calls);
+    } else if h.page.is_none() {
+        let fleets = h.inner.w.borrow().of_type("flotte:Fleet").len();
+        let pages = h.asked("query flotte:Agent") + h.asked("query flotte:Session");
+        let lists = sys.asked("query flotte:Agent") + sys.asked("query flotte:Session");
+        assert!(lists <= pages, "{:?}", sys.calls);
+        assert_eq!(sys.asked("query flotte:Fleet"), 0);
+        if p.get("fleet").is_none() {
+            assert!(sys.asked("get") <= fleets, "{:?}", sys.calls);
+        } else {
+            assert_eq!(lists, 0);
+        }
+    }
+    r
 }
 
 impl Host for Watched<'_> {

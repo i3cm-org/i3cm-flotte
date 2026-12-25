@@ -96,6 +96,21 @@ fn types_of_other_modules_do_not_attach() {
             assert_eq!(eid(r), "flotte.type_refused");
         }
     }
+    // a task from before at the session or the snapshot: the tasks module still puts its own marks there,
+    // and nobody else anything
+    for id in [&t.session, &screen] {
+        let mut w = t.k.w.borrow().clone();
+        let o = w.objs.get_mut(id).unwrap();
+        o.types.push("tasks:Task".into());
+        let task = json!({ "subject": "theirs", "status": "open" });
+        o.parts
+            .insert("tasks:Task".into(), task.as_object().unwrap().clone());
+        for (ty, want) in [("tasks:Deadline", true), ("aaa:Twin", false)] {
+            let ops = json!([{ "op": "attach", "id": id, "type": ty, "values": {} }]);
+            let r = w.clone().apply(&who, &ops);
+            assert_eq!(r.is_ok(), want, "{id} {ty}: {r:?}");
+        }
+    }
     // a module that has its task there needs its type there to take it off; the module's own task is
     // nobody else's way in
     for (role, want) in [("aaa:clerk", true), ("flotte:fleetOperator", false)] {
@@ -247,13 +262,16 @@ fn a_type_nobody_sees_hides_no_account() {
         } else {
             let kept = t.k.w.borrow().attr(&session, "accountId");
             assert_eq!(kept, json!(acc));
-            // the schedule of an earlier version emptied the copy
+            // the schedule of an earlier version emptied the copy, and one still earlier kept no origin
             t.set(&session, json!({ "accountId": null }));
-            for op in ["removeAgent", "createAccount"] {
-                assert_eq!(
-                    eid(call(&t, op, json!({ "agent": agent }))),
-                    "flotte.foreign_type"
-                );
+            for _ in 0..2 {
+                for op in ["removeAgent", "createAccount"] {
+                    assert_eq!(
+                        eid(call(&t, op, json!({ "agent": agent }))),
+                        "flotte.foreign_type"
+                    );
+                }
+                t.set(&agent, json!({ "accountOrigin": null }));
             }
         }
         for (a, token) in [(&acc, &token), (&theirs, &their_token)] {
@@ -340,4 +358,60 @@ fn a_hidden_holder_ends_no_right() {
         assert_eq!(r["rightsEnded"], json!(0));
         assert!(t.k.w.borrow().objs.contains_key(asg.as_str().unwrap()));
     }
+}
+
+/// Who does not administer the fleets learns no name of a type: neither from the overview, which does not even
+/// ask the carrier, nor from the refusal.
+#[test]
+fn only_administrators_learn_the_names() {
+    let t = T::new();
+    let viewer = t.k.person("looks-on");
+    t.k.assign("flotte:viewer", &viewer, "flotte");
+    for id in [&t.agent, &t.session, &t.fleet] {
+        put(&t, id, "zzz:Twin");
+        for who in [&viewer, &t.op, &t.drone] {
+            for p in [json!({}), json!({ "fleet": t.fleet })] {
+                let v = ok(t.k.call(who, "overview", p, Via::Request));
+                assert!(!v["fleets"].as_array().unwrap().is_empty());
+                assert!(!v.to_string().contains("zzz"), "{v}");
+                assert!(!v.to_string().contains("foreignTypes"), "{v}");
+            }
+        }
+        for p in [json!({}), json!({ "fleet": t.fleet })] {
+            assert!(ok(call(&t, "overview", p)).to_string().contains("zzz:Twin"));
+        }
+        let start = |who: &str| {
+            let p = json!({ "agent": t.agent });
+            let e = t.k.call(who, "startSession", p, Via::Request);
+            serde_json::from_str::<Value>(&e.unwrap_err()).unwrap()
+        };
+        let e = start(&t.op);
+        assert_eq!(e["error_id"], json!("flotte.foreign_type"));
+        assert_eq!(e["status"], json!(409));
+        assert_eq!(e["params"], json!({}));
+        assert!(!e.to_string().contains("zzz"), "{e}");
+        assert!(
+            e["hint"]
+                .as_str()
+                .unwrap()
+                .contains("administers the fleet")
+        );
+        take_off(&t, id, "zzz:Twin");
+    }
+}
+
+/// A fleet whose agents a type nobody sees hides is not empty.
+#[test]
+fn a_fleet_with_hidden_agents_does_not_retire() {
+    let t = T::new();
+    let f = json!({ "fleet": t.fleet });
+    assert_eq!(
+        eid(call(&t, "retireFleet", f.clone())),
+        "flotte.fleet_not_empty"
+    );
+    t.k.w.borrow_mut().inactive.insert("aaa".into());
+    put(&t, &t.fleet, "aaa:Crew");
+    let before = t.k.dump();
+    assert_eq!(eid(call(&t, "retireFleet", f)), "flotte.foreign_type");
+    assert_eq!(t.k.dump(), before);
 }

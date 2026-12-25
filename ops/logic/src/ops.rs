@@ -55,7 +55,7 @@ fn now(h: &dyn Host) -> Result<i64, String> {
     h.now_ms()
 }
 
-fn module_room(sys: &dyn Host) -> Result<String, String> {
+pub(crate) fn module_room(sys: &dyn Host) -> Result<String, String> {
     sys.rooms()?
         .get(MODULE_ROOM)
         .and_then(Value::as_str)
@@ -897,7 +897,7 @@ fn marked_stale(agent: &Value) -> bool {
 
 pub fn retire_fleet(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
     let fleet_id = param(p, "fleet")?;
-    let (fleet, _) = admin_fleet(caller, sys, fleet_id)?;
+    let (fleet, room) = admin_fleet(caller, sys, fleet_id)?;
     if !all_ends(sys, fleet_id, "agents")?.is_empty() {
         return Err(error(
             "flotte.fleet_not_empty",
@@ -906,6 +906,14 @@ pub fn retire_fleet(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
             "Remove its agents first.",
             json!({ "fleet": fleet_id }),
         ));
+    }
+    // the fleet names none: a type nobody sees may hide them, so the agents are asked as well
+    let all = json!({ "references": true, "limit": 500 });
+    let here = |a: &Value| {
+        first_ref(a, "fleet").as_deref() == Some(fleet_id) || rooms_of(a).contains(&room)
+    };
+    if query_all(sys, AGENT, all)?.iter().any(here) {
+        return Err(foreign::foreign_type(fleet_id, &[]));
     }
     // the fleet first, in the version read: no drone was bound and no agent added in between
     let mut ops = vec![update(
@@ -2973,10 +2981,10 @@ fn find<'a>(caller: &dyn Host, list: &'a ById, id: &str) -> Option<std::borrow::
 /// The types of other modules at the module's objects, by the id of the object.
 type Marks = std::collections::BTreeMap<String, Vec<String>>;
 
-/// The marks at every fleet, agent and session, as the carrier sees them. What cannot be read leaves no
+/// The marks at every agent and session, as the carrier sees them. What cannot be read leaves no
 /// mark: the page loads all the same, and the operations refuse without it.
 fn foreign_marks(sys: &dyn Host) -> Marks {
-    [FLEET, AGENT, SESSION]
+    [AGENT, SESSION]
         .into_iter()
         .flat_map(|t| query_all(sys, t, json!({ "limit": 500 })).unwrap_or_default())
         .map(|o| (id_of(&o), foreign::types_at(&o)))
@@ -3005,8 +3013,10 @@ fn lost(caller: &dyn Host, list: &ById, t: &str, end: &str, id: &str) -> Vec<Val
 /// the module's profiles always give both together.
 ///
 /// The types of other modules at a fleet, an agent or its session (`foreignTypes`, left out where there
-/// are none) come from the carrier (`sys`), which sees them; the caller mostly does not. Only that is
-/// taken from it, for what the caller reads anyway.
+/// are none) come from the carrier (`sys`), which sees them, and only for a fleet administrator: the kernel
+/// names a type to nobody who may not read it. For anybody else the carrier is not asked. It costs one more
+/// list of agents and one of sessions, both without references, and a look at each fleet; with `fleet` a look
+/// at each object instead of the lists.
 pub fn overview(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
     let only = opt_str(p, "fleet")?;
     let t = now(caller)?;
@@ -3036,14 +3046,16 @@ pub fn overview(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, S
         };
         (agents, list_of(caller, SESSION)?)
     };
-    let marks = if all_fleets.is_empty() && sessions.is_empty() {
-        Marks::new()
-    } else {
+    let marks = if can_admin && only.is_none() && !all_fleets.is_empty() {
         foreign_marks(sys)
+    } else {
+        Marks::new()
     };
-    let marked = |ids: &[&str]| {
-        let types = ids.iter().filter_map(|id| marks.get(*id)).flatten();
-        types.collect::<std::collections::BTreeSet<_>>()
+    let looked = |id: &str| sys.get(id).map_or(Vec::new(), |o| foreign::types_at(&o));
+    let marks_of = |id: &str| match only {
+        _ if !can_admin || id.is_empty() => Vec::new(),
+        Some(_) => looked(id),
+        None => marks.get(id).cloned().unwrap_or_default(),
     };
     for f in all_fleets {
         let fid = id_of(&f);
@@ -3052,7 +3064,7 @@ pub fn overview(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, S
         }
         let mut agents = Vec::new();
         let mut overdue = false;
-        let fleet_marks = marked(&[&fid]);
+        let fleet_marks = if can_admin { looked(&fid) } else { Vec::new() };
         let mut ids = refs(&f, "agents");
         // a type of another module may hide them: each agent names its fleet too
         if !fleet_marks.is_empty() {
@@ -3068,8 +3080,9 @@ pub fn overview(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, S
             let session = first_ref(&a, "session")
                 .and_then(|sid| Some((find(caller, &sessions, &sid)?, sid)))
                 .filter(|(s, _)| has_type(s, SESSION));
+            let mut agent_marks = marks_of(&aid);
             let session = match session {
-                None if marks.contains_key(&aid) => {
+                None if !agent_marks.is_empty() => {
                     let s = lost(caller, &sessions, SESSION, "agent", &aid).pop();
                     s.map(|s| (id_of(&s), s))
                         .map(|(sid, s)| (std::borrow::Cow::Owned(s), sid))
@@ -3077,7 +3090,9 @@ pub fn overview(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, S
                 s => s,
             };
             let sid = session.as_ref().map_or("", |(_, sid)| sid.as_str());
-            let agent_marks = marked(&[&aid, sid]);
+            agent_marks.extend(marks_of(sid));
+            agent_marks.sort();
+            agent_marks.dedup();
             let text = |k: &str| {
                 let v = attr_str(&a, AGENT, k);
                 if v.is_empty() { Value::Null } else { json!(v) }
@@ -3287,12 +3302,13 @@ pub fn guard(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, Stri
     // whoever attaches it, the carrier too; taking a type off is no matter of this module's
     if on == "attach" {
         let name = p.get("typeName").and_then(Value::as_str);
-        let refusal = foreign::refused(t, name.unwrap_or_default(), &p["id"]);
+        let object = || p["id"].as_str().and_then(|id| sys.get(id).ok());
+        let has_task = || object().is_some_and(|o| has_type(&o, TASK));
+        let refusal = foreign::refused(t, name.unwrap_or_default(), &p["id"], has_task);
         // from 0.8 on the tasks module lets another module take its own task off only while a type of
         // that module hangs at the object
         let its_task = || {
-            let o = p["id"].as_str().and_then(|id| sys.get(id).ok())?;
-            let role = attr_str(&o, TASK, "role");
+            let role = attr_str(&object()?, TASK, "role");
             let module = role.split_once(':')?.0.to_string();
             Some(name?.split_once(':')?.0 == module)
         };

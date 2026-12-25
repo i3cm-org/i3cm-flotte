@@ -268,6 +268,10 @@ pub fn dispatch(
     sys: Option<&dyn Host>,
     p: &Value,
 ) -> Result<Value, String> {
+    run(op, caller, sys, p).map_err(|e| foreign::told(caller, sys, e))
+}
+
+fn run(op: &str, caller: &dyn Host, sys: Option<&dyn Host>, p: &Value) -> Result<Value, String> {
     let need = || {
         sys.ok_or_else(|| {
             error(

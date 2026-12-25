@@ -256,11 +256,12 @@ drone's or the pane host's trouble and then say "Try again".
 
 A type of another module attached to a fleet, an agent, a session or a snapshot may hide what that object points to, for
 example the agent's account ([why](../developer/module.md#types-of-other-modules-at-the-modules-objects)). From 0.8.4 on nobody can attach
-one (`flotte.type_refused`), except the types of `tasks` at fleets and agents. One that hangs there from before stays. Until it is off, every
+one (`flotte.type_refused`), except the types of `tasks` at fleets and agents, and beside a task that hangs at a session or a snapshot from before. One that hangs there from before stays. Until it is off, every
 operation at that object refuses with `flotte.foreign_type`, stopping the agent and showing its pane included. At a fleet this
-holds for all its agents. The schedules leave the object alone. An agent that runs goes on running.
+holds for all its agents. The schedules leave the object alone. An agent that runs goes on running. This is the same on kernel 0.13.0-beta.1.
+Whoever does not administer the fleets gets the error without the names of the types.
 
-**Find them.** After the upgrade both pages name the types at the agent or the fleet. Before it, a tenant administrator reads
+**Find them.** After the upgrade both pages name the types at the agent or the fleet, to fleet administrators. Before it, a tenant administrator reads
 the fleets, the agents and their sessions and snapshots (`GET /v1/objects/<id>`): `types` should name only types that begin with
 `flotte:` or `tasks:`. Do this before the upgrade, and remove no agent and make no account for one that carries another type.
 

@@ -14,10 +14,11 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 
+use crate::ops::module_room;
 use crate::units::look;
 use crate::{
-    AGENT, FLEET, Host, SCREEN, SESSION, attr_str, error, first_ref, has_type, id_of, query_all,
-    refs,
+    ADMIN_RIGHT, AGENT, FLEET, Host, SCREEN, SESSION, attr_str, error, error_id, first_ref,
+    has_type, id_of, query_all, refs,
 };
 
 /// The objects this is about.
@@ -64,6 +65,24 @@ pub fn foreign_type(id: &str, types: &[String]) -> String {
     )
 }
 
+/// The error as the caller may see it. The carrier found the type; the kernel names a type only to who may
+/// read it. So only a fleet administrator learns the names, anybody else whom to ask.
+pub fn told(caller: &dyn Host, sys: Option<&dyn Host>, e: String) -> String {
+    let Some(sys) = sys.filter(|_| error_id(&e) == "flotte.foreign_type") else {
+        return e;
+    };
+    if module_room(sys).and_then(|r| caller.may(&r, &format!("create@{ADMIN_RIGHT}"))) == Ok(true) {
+        return e;
+    }
+    error(
+        "flotte.foreign_type",
+        409,
+        "a type of another module hangs at an object of the fleets, so what the object points to cannot be told for sure",
+        "Ask whoever administers the fleet: they see the type and can have it detached.",
+        json!({}),
+    )
+}
+
 /// The object, unless it carries a type of another module.
 pub fn clean(o: Value) -> Result<Value, String> {
     match types_at(&o) {
@@ -96,9 +115,16 @@ pub fn unsure<'a>(
 }
 
 /// What `guard` says to a type being attached to one of the module's objects (`host`). Those of the
-/// module have hooks of their own (`create`), and its failure type only the kernel attaches.
-pub fn refused(host: &str, name: &str, id: &Value) -> Result<(), String> {
-    let task = name.starts_with("tasks:") && [AGENT, FLEET].contains(&host);
+/// module have hooks of their own (`create`), and its failure type only the kernel attaches. Types of the
+/// tasks module pass at agents and fleets; elsewhere only beside a task from before (`has_task`), as that
+/// module puts its own marks there.
+pub fn refused(
+    host: &str,
+    name: &str,
+    id: &Value,
+    has_task: impl FnOnce() -> bool,
+) -> Result<(), String> {
+    let task = name.starts_with("tasks:") && ([AGENT, FLEET].contains(&host) || has_task());
     if task || name.starts_with("flotte:") {
         return Ok(());
     }
@@ -134,13 +160,12 @@ pub fn linked(h: &dyn Host, account: &str, agent: &str) -> Result<Option<bool>, 
 
 /// Before the account of an agent is ended, replaced or made: an error when the accounts say something
 /// else than the agent. The one it names must name it, so that never the account of another agent goes.
-/// Where it names none though it had one once, none may name it: the copy at the session does not tell for
-/// sure, since versions before 0.8.4 emptied it when the account was hidden.
+/// Where it names none, none may name it. What the agent and the session kept of an account does not tell for
+/// sure: versions before 0.8.4 emptied the copy when the account was hidden, and those before 0.4.2 kept no origin.
 pub fn sure_of(h: &dyn Host, account: Option<&str>, agent: &Value) -> Result<(), String> {
     let id = id_of(agent);
     let sure = match account {
         Some(a) => linked(h, a, &id)? != Some(false),
-        None if attr_str(agent, AGENT, "accountOrigin").is_empty() => true,
         None => {
             let all = json!({ "references": true, "limit": 500 });
             let accounts = query_all(h, "base:AgentAccount", all)?;
