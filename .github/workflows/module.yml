@@ -41,8 +41,18 @@ jobs:
     outputs:
       # for the reusable workflow below, which cannot read `env`
       ref: ${{ env.KERNEL_REF }}
+      rust: ${{ steps.rust.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The version of Rust
+        # its one place is the base image of the drone's build: the module and the drone are built
+        # with the same, and a new release of Rust changes neither
+        id: rust
+        run: |
+          v=$(sed -n 's/^FROM rust:\([0-9]*\.[0-9]*\.[0-9]*\)-.*/\1/p' image/Dockerfile.drone)
+          printf '%s' "$v" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' || { echo "::error::no single version of Rust in image/Dockerfile.drone: '$v'"; exit 1; }
+          echo "Rust $v"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: i3cm-org/i3cm-base
@@ -61,7 +71,7 @@ jobs:
       kind: module
       public: true                       # public repository: never the self-hosted runners
       tag-runner: github
-      rust-toolchain: stable
+      rust-toolchain: ${{ needs.kernel.outputs.rust }}
       typecat: true
       # the kernel whose WIT the component is built with
       kernel-ref: ${{ needs.kernel.outputs.ref }}

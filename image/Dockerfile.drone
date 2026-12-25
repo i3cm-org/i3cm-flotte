@@ -6,7 +6,8 @@
 # The test stage runs the drone between the kernel mock (tests/mock-kernel) and a real pane host
 # with tmux; the runtime stage depends on it, so a plain build runs the tests too.
 # It does not depend on the lint stage: who builds a release does not need it. The version of Rust
-# is fixed, so that a release still builds when a newer one is out.
+# is fixed, so that a release still builds when a newer one is out; the module is built with the same
+# one: .github/workflows/module.yml reads it from the line below.
 FROM rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS source
 WORKDIR /src
 # the logic crate inherits its package settings from the module's workspace
