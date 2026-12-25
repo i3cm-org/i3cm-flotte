@@ -32,8 +32,9 @@ export interface SessionView {
   mailSince: string | null;
   startedBy: string | null;
   droneSilent: boolean;
-  /** `recorded` false: a right the session does not name; `byHand`: not given by this module */
-  holders: { mode: string; account: string; recorded?: boolean; byHand?: boolean }[] | null;
+  /** `recorded` false: a right the session does not name; `byHand`: someone assigned it by hand;
+   * `origin`: the kernel or another module made it */
+  holders: { mode: string; account: string; recorded?: boolean; byHand?: boolean; origin?: string }[] | null;
 }
 
 /** Where the removal of an agent stands. */
@@ -788,7 +789,7 @@ export class FlotteMain extends FlottePage {
       const left = h.recorded === false;
       const mode = left && h.mode === "owner" ? "flotte-ui-mode-owner-left" : `flotte-ui-mode-${h.mode}`;
       list.append(el("li", { "data-holder": h.account }, link(h.account, h.account), ` (${this.t(mode)}) `,
-        h.byHand ? this.t("flotte-ui-holder-by-hand") : h.mode === "owner" && !left ? "" : el("button", { type: "button", "data-do": "unshare", onclick: () => void this.act("unsharePane", { agent: a.id, to: h.account }) }, this.t("flotte-ui-unshare"))));
+        h.byHand ? this.t("flotte-ui-holder-by-hand") : h.origin ? this.t("flotte-ui-holder-origin", { origin: h.origin }) : h.mode === "owner" && !left ? "" : el("button", { type: "button", "data-do": "unshare", onclick: () => void this.act("unsharePane", { agent: a.id, to: h.account }) }, this.t("flotte-ui-unshare"))));
     }
     return el("div", { class: "flotte-share" }, el("h4", {}, this.t("flotte-ui-share")), list,
       el("label", {}, this.t("flotte-ui-share-account"), " ", to), mode,

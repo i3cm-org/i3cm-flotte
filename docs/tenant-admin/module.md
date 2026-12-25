@@ -75,7 +75,10 @@ both operations answer `flotte.bad_drone` or `flotte.bad_account`, which never s
 - **A pane right given by hand.** The pane profiles are meant for the module alone. When a tenant
   administrator assigns one by hand at an agent's room, it acts until a tenant administrator ends it:
   no stop and no end of a share does. The page lists it for tenant administrators at the session,
-  marked as assigned by hand.
+  marked as assigned by hand. One assigned at the fleet's room or at a room above it, up to the root
+  room, acts at every agent below, and the page does not list it: look for it in `GET /v1/assignments`.
+- **An agent profile given by hand.** `linkAccount` and `removeAgent` end every assignment of
+  `flotte:agent` at the agent's room, also one assigned by hand; `tick` ends only those the module made.
 - **The pane needs a registered agent account:** the kernel's pane routes find a session by its
   agent account, and only when the agent made that link itself. Without an account the detail
   says so; without a registration it says "not registered" and shows no pane.

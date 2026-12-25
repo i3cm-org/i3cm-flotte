@@ -10019,7 +10019,24 @@ fn the_end_of_a_share_names_a_right_given_by_hand() {
     };
     let from = t.order_count();
     assert_eq!(unshare(&t.op)["unchanged"], json!(true));
-    t.k.assign("flotte:paneWriter", &friend, &t.agent_room());
+    let hand = t.k.assign("flotte:paneWriter", &friend, &t.agent_room());
+    // told only to a caller who reads assignments
+    let r = unshare(&friend);
+    assert_eq!((&r["unchanged"], r.get("byHand")), (&json!(true), None));
+    t.k.assign("test:tenantAdmin", &t.op, "root");
+    // one that the kernel or another module made is not called made by hand
+    let origin = |o: &str| {
+        let mut w = t.k.w.borrow_mut();
+        let a = w.objs.get_mut(&hand).unwrap();
+        a.attrs.insert("origin".into(), json!(o));
+    };
+    origin("agentCopy");
+    let r = unshare(&friend);
+    assert_eq!(
+        (r.get("byHand"), &r["otherOrigin"]),
+        (None, &json!("agentCopy"))
+    );
+    origin("");
     let r = unshare(&friend);
     assert_eq!(
         (&r["unchanged"], &r["byHand"]),
@@ -10061,6 +10078,12 @@ fn overview_shows_rights_the_session_does_not_name() {
     let (lost, chosen) = (t.k.person("lost"), t.k.person("chosen"));
     stray(&t, "flotte:paneWriter", &lost);
     t.k.assign("flotte:paneViewer", &chosen, &t.agent_room());
+    let other = t.k.person("other");
+    let id = t.k.assign("flotte:paneViewer", &other, &t.agent_room());
+    let mut w = t.k.w.borrow_mut();
+    let o = w.objs.get_mut(&id).unwrap();
+    o.attrs.insert("origin".into(), json!("module:x"));
+    drop(w);
     let holders = |who: &str| {
         let o = ok(t.k.call(who, "overview", json!({}), Via::Request));
         o["fleets"][0]["agents"][0]["session"]["holders"].clone()
@@ -10075,8 +10098,10 @@ fn overview_shows_rights_the_session_does_not_name() {
     t.k.assign("test:tenantAdmin", &tenant, "root");
     let seen = holders(&tenant);
     let seen = seen.as_array().unwrap();
-    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert_eq!(seen.len(), 4, "{seen:?}");
     assert_eq!(seen[0], owner);
+    let x = json!({ "mode": "read", "account": other, "recorded": false, "byHand": false, "origin": "module:x" });
+    assert!(seen.contains(&x), "{seen:?}");
     for (mode, account, by_hand) in [("write", &lost, false), ("read", &chosen, true)] {
         let x = json!({ "mode": mode, "account": account, "recorded": false, "byHand": by_hand });
         assert!(seen.contains(&x), "{seen:?}");

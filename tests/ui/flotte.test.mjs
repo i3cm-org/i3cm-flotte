@@ -517,12 +517,13 @@ test("whoever started the session keeps the right as long as it runs: no button 
 });
 
 test("a right the session does not name is listed: the module's own with a button, one given by hand without", async () => {
-  const [OWNER, LOST, OLD, HAND] = ["b1", "b2", "b3", "b4"].map((x) => `00000000-0000-4000-8000-0000000000${x}`);
+  const [OWNER, LOST, OLD, HAND, COPY] = ["b1", "b2", "b3", "b4", "b5"].map((x) => `00000000-0000-4000-8000-0000000000${x}`);
   const holders = [
     { mode: "owner", account: OWNER },
     { mode: "write", account: LOST, recorded: false, byHand: false },
     { mode: "owner", account: OLD, recorded: false, byHand: false },
     { mode: "write", account: HAND, recorded: false, byHand: true },
+    { mode: "read", account: COPY, recorded: false, byHand: false, origin: "agentCopy" },
   ];
   const { p, api } = page({
     "POST /v1/modules/flotte/ops/overview": { body: overview(agent({ canScreen: true, canShare: true, session: { ...agent({}).session, holders } })) },
@@ -533,16 +534,17 @@ test("a right the session does not name is listed: the module's own with a butto
   click(find(p, "data-agent", A1));
   await settle(); await settle();
   const row = (a) => find(p, "data-holder", a);
-  for (const [a, button] of [[OWNER, false], [LOST, true], [OLD, true], [HAND, false]]) {
+  for (const [a, button] of [[OWNER, false], [LOST, true], [OLD, true], [HAND, false], [COPY, false]]) {
     assert.equal(!!find(row(a), "data-do", "unshare"), button, a);
     assert.equal(/flotte-ui-holder-by-hand/.test(row(a).textContent), a === HAND, a);
+    assert.equal(/flotte-ui-holder-origin/.test(row(a).textContent), a === COPY, a);
   }
   assert.match(row(OLD).textContent, /flotte-ui-mode-owner-left/);
   click(find(row(LOST), "data-do", "unshare"));
   await settle(); await settle();
   assert.equal(api.calls.find((c) => c.path === "/v1/modules/flotte/ops/unsharePane").body.to, LOST);
   const fs = await import("node:fs");
-  for (const lang of ["en", "de"]) for (const k of ["mode-owner-left", "holder-by-hand"]) assert.match(fs.readFileSync(`i3cm/i18n/${lang}.ftl`, "utf8"), new RegExp(`^flotte-ui-${k} = `, "m"));
+  for (const lang of ["en", "de"]) for (const k of ["mode-owner-left", "holder-by-hand", "holder-origin"]) assert.match(fs.readFileSync(`i3cm/i18n/${lang}.ftl`, "utf8"), new RegExp(`^flotte-ui-${k} = `, "m"));
 });
 
 test("who may pass the pane on without seeing the screen gets the form; the hint shows only where it helps", async () => {

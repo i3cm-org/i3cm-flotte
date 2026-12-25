@@ -464,9 +464,19 @@ struct PaneRight {
     profile: String,
     rooms: Vec<String>,
     holder: Holder,
-    /// made by this module. The kernel alone writes `origin` of an assignment: an assignment
-    /// someone made by hand never names the module
-    ours: bool,
+    /// The kernel alone writes it: `module:<name>` for one a module made, `agentCopy`,
+    /// `rule:<module>:<rule>`, or empty for one someone made by hand
+    origin: String,
+}
+
+impl PaneRight {
+    /// Made by this module.
+    fn ours(&self) -> bool {
+        self.origin == ORIGIN
+    }
+    fn by_hand(&self) -> bool {
+        self.origin.is_empty()
+    }
 }
 
 /// Every assignment of the three pane profiles that `h` reads.
@@ -500,7 +510,7 @@ fn rights_with(h: &dyn Host, profiles: &[&str]) -> Result<Vec<PaneRight>, String
                 account: first_ref(a, "holder").unwrap_or_default(),
                 assignment: id_of(a),
             },
-            ours: of("origin") == ORIGIN,
+            origin: of("origin"),
         }
     })
     .collect())
@@ -522,7 +532,7 @@ fn unrecorded<'a>(rights: &'a [PaneRight], session: &Value) -> Vec<&'a PaneRight
 fn strays(rights: &[PaneRight], session: &Value, account: Option<&str>) -> Vec<Holder> {
     unrecorded(rights, session)
         .into_iter()
-        .filter(|r| r.ours && account.is_none_or(|a| a == r.holder.account))
+        .filter(|r| r.ours() && account.is_none_or(|a| a == r.holder.account))
         .map(|r| r.holder.clone())
         .collect()
 }
@@ -539,7 +549,7 @@ fn displaced(
 ) -> Vec<Holder> {
     rights
         .iter()
-        .filter(|r| r.ours && r.profile == profile)
+        .filter(|r| r.ours() && r.profile == profile)
         .filter(|r| r.rooms.iter().any(|x| rooms.contains(x)))
         .filter(|r| !bound.contains(&r.holder.account) && r.holder.assignment != kept)
         .map(|r| r.holder.clone())
@@ -2003,8 +2013,9 @@ pub fn share_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
 }
 
 /// Ends the rights to the pane the module gave a person, also one that `holders` does not name. The
-/// right of whoever started the run stays. So does one that someone assigned by hand; the answer
-/// then says `byHand`, since the person still has access.
+/// right of whoever started the run stays. So does one this module did not make; to a caller who
+/// reads that assignment the answer then says `byHand`, or `otherOrigin` with its origin, since the
+/// person still has access.
 pub fn unshare_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
     let agent_id = param(p, "agent")?;
     let to = param(p, "to")?;
@@ -2018,11 +2029,16 @@ pub fn unshare_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
         .collect();
     gone.extend(strays(&rights, &ctx.session, Some(to)));
     let mut answer = json!({ "agent": agent_id, "to": to });
-    if unrecorded(&rights, &ctx.session)
-        .iter()
-        .any(|r| !r.ours && r.holder.account == to)
-    {
-        answer["byHand"] = json!(true);
+    for r in unrecorded(&rights, &ctx.session) {
+        // the module reads them all; what the caller cannot read is not told, as in `overview`
+        if r.ours() || r.holder.account != to || caller.get(&r.holder.assignment).is_err() {
+            continue;
+        }
+        if r.by_hand() {
+            answer["byHand"] = json!(true);
+        } else {
+            answer["otherOrigin"] = json!(r.origin);
+        }
     }
     if gone.is_empty() {
         answer["unchanged"] = json!(true);
@@ -2595,7 +2611,8 @@ pub fn report_state(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
 ///
 /// `rights`: the pane assignments the caller reads (tenant administrators do), asked for once and
 /// only when a session's holders are shown. One that acts here without a place in `holders` is
-/// listed too: `recorded` false, and `byHand` when the module did not make it and does not end it.
+/// listed too: `recorded` false, and `byHand`, or `origin` for one the kernel or another module made;
+/// the module ends neither.
 fn session_entry(
     caller: &dyn Host,
     own: Own,
@@ -2621,7 +2638,11 @@ fn session_entry(
         let seen = unrecorded(rights, s);
         let seen = seen.iter().filter(|r| !r.holder.account.is_empty());
         out.extend(seen.map(|r| {
-            json!({ "mode": r.holder.mode, "account": r.holder.account, "recorded": false, "byHand": !r.ours })
+            let mut e = json!({ "mode": r.holder.mode, "account": r.holder.account, "recorded": false, "byHand": r.by_hand() });
+            if !r.ours() && !r.by_hand() {
+                e["origin"] = json!(r.origin);
+            }
+            e
         }));
         out
     });

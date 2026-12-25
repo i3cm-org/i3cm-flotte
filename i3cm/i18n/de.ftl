@@ -240,3 +240,4 @@ flotte-ui-screen-ask = Wer die Sitzung gestartet hat, kann es mit Ihnen teilen.
 flotte-ui-mode-owner = Hat die Sitzung gestartet; endet mit ihr
 flotte-ui-mode-owner-left = Hat eine frühere Sitzung gestartet; das Recht hätte enden sollen
 flotte-ui-holder-by-hand = Von Hand zugewiesen, nicht hier: Nur ein Mandantenadministrator beendet es.
+flotte-ui-holder-origin = Vom Kern oder einem anderen Modul angelegt (Herkunft: { $origin }): Es endet nicht hier.
