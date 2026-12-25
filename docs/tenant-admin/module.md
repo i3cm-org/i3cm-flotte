@@ -390,7 +390,7 @@ own rights.
   cannot be undone, and a new agent gets a new account. An account a tenant administrator made, or
   one another module made, is only unbound: it stays active, with its token. For an account of
   another module the answer names it (`foreignAccount`), and the page says to remove it in the
-  module that made it; otherwise it stays active. While a delivered code is being redeemed the
+  module that made it. An account the module did not make stays active, with its token. While a delivered code is being redeemed the
   removal waits (`flotte.enroll_pending`, at most a few minutes); a code not yet taken is dropped. It
   waits as well while the drone starts the agent's session (`flotte.job_pending`).
   The agent itself goes within about a minute, when the drone has removed its home
@@ -398,7 +398,8 @@ own rights.
   The page asks before it removes.
 - **Keeping the account:** for an account the module made, the page offers a second choice next to
   deleting it, both when you remove the agent and when you link another account: keep it, switched
-  off. Choose it when the account is a member of a team or has tasks. Its tokens end and it is switched off
+  off. Choose it when something outside the module still needs the account, such as a team or tasks:
+  deleting it takes it out of there, or is refused. Its tokens end and it is switched off
   at once. It still counts against its sponsor's 20; a tenant administrator deletes it once nothing
   needs it. The page then lists assignments somebody made by hand at the agent's room, as far as you may read
   them: end them, or the removal of the agent can fail after its home is wiped

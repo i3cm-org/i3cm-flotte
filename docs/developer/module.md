@@ -916,7 +916,7 @@ registers nothing: the agent does that with its own token.
 
 `removeAgent {agent, account: "keep"}` and `linkAccount {agent, account, oldAccount: "keep"}` leave an
 account the module made in place where they otherwise delete it, for example because it is a member of
-a team or has tasks. (`linkAccount` names it `oldAccount` because `account` is the new one there.)
+a team or has tasks. Deleting takes it out of there, or is refused when the other module needs it. (`linkAccount` names it `oldAccount` because `account` is the new one there.)
 
 - In the same operation every token of the account and its open code end, and the account is switched
   off. When either fails, nothing of the operation stays.

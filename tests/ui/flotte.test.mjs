@@ -379,7 +379,10 @@ test("manage fleets: removing asks first, and a refused deletion of the account 
   }
   const en = fs.readFileSync("i3cm/i18n/en.ftl", "utf8");
   assert.match(en, /^flotte-ui-remove-confirm-deleted = .*deleted.*cannot be undone/m);
-  assert.match(en, /^flotte-ui-remove-confirm-unbound = .*only unbound/m);
+  assert.match(en, /^flotte-ui-remove-confirm-unbound = .*only unbound and stays active, with its token\.$/m);
+  assert.match(fs.readFileSync("i3cm/i18n/de.ftl", "utf8"), /^flotte-ui-remove-confirm-unbound = .*nur entbunden und bleibt mit seinem Token aktiv\.$/m);
+  assert.match(en, /^flotte-ui-keep-hint = .* takes it out of there, or is refused\./m);
+  assert.match(fs.readFileSync("i3cm/i18n/de.ftl", "utf8"), /^flotte-ui-keep-hint = .* nimmt es dort heraus oder wird abgelehnt\./m);
   assert.match(en, /^flotte-ui-remove-confirm-maybe-deleted = If this module made .*deleted.*cannot be undone/m);
   assert.match(en, /^flotte-ui-command-code-note = .*answer gets lost, the old token has ended/m);
   assert.doesNotMatch(en, /curl/);
@@ -461,7 +464,7 @@ test("manage fleets: a refusal by another module names its reason and the way ou
     // given at the end of the order: as it is, with the way out beside it
     for (const status of [400, 409, 422]) {
       n = await note(op, "delete", status, bound);
-      assert.match(n.querySelector(".flotte-way-out").textContent, /still in a team Release it there\. \(other\.account_bound\) flotte-ui-delete-account-refused/);
+      assert.match(n.querySelector(".flotte-way-out").textContent, /still in a team\. Release it there\. \(other\.account_bound\) flotte-ui-delete-account-refused/);
     }
     n = await note(op, "delete", 409, integrity(short, short));
     assert.match(n.querySelector(".flotte-way-out").textContent, /integrity rules \(integrity\.violated, cardinality\.violated\) flotte-ui-delete-account-refused/);
@@ -475,7 +478,7 @@ test("manage fleets: a refusal by another module names its reason and the way ou
       [{ ...bound, params: { violations: [short] } }, "other.account_bound, cardinality.violated"],
     ]) {
       n = await note(op, "delete", 409, body);
-      assert.ok(n.textContent.includes(`${body.description} Release it there. (${ids})`), n.textContent);
+      assert.ok(n.textContent.includes(`${body.description}. Release it there. (${ids})`), n.textContent);
       assert.equal(n.querySelector(".flotte-way-out"), null, JSON.stringify(body));
     }
     // the account was kept, or the refusal is of another kind
@@ -664,6 +667,7 @@ test("a message stays in sight, is read out, and names the parameter in the page
   await settle(); await settle();
   const note = p.querySelector(".flotte-note");
   assert.match(note.getAttribute("style"), /position:sticky;top:0/);
+  assert.match(note.getAttribute("style"), /box-shadow:0 -16px 0 0 var\(--colorNeutralBackground1,Canvas\)/, "nothing shows through above it");
   assert.equal(note.getAttribute("role"), "status");
   assert.equal(note.getAttribute("aria-live"), "polite");
   assert.match(note.textContent, /flotte-ui-error-flotte-bad_parameters \(agent\)/);
@@ -993,6 +997,16 @@ test("manage fleets: Deliver again with a kept code after host_down, without a c
   await settle(); await settle();
   const call = api.calls.find((c) => c.path === "/v1/modules/flotte/ops/deliverCode");
   assert.deepEqual(call.body, { agent: A1 }, "without sealed");
+});
+
+test("manage fleets: the field for an account to link has a visible label", async () => {
+  for (const account of [null, ACC]) {
+    const { p } = fleetsPage({ "POST /v1/modules/flotte/ops/overview": { body: fleetWith(agent({ account })) } });
+    await settle(); await settle();
+    const label = find(p, "data-agent", A1).querySelector("label");
+    assert.match(label.textContent, /flotte-ui-agent-account/, String(account));
+    assert.ok(label.querySelector("input"), "the field belongs to it");
+  }
 });
 
 test("manage fleets: an agent being removed names the account that is left, and says when it is off", async () => {

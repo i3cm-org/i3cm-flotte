@@ -456,6 +456,11 @@ function refusedElsewhere(e: ApiError): boolean {
     && ![...HELD_ERRORS, ...PASSING_ERRORS, "rights.denied"].includes(e.error_id);
 }
 
+/** A text of the kernel or a module as a sentence of its own, for another text to follow. */
+function sentence(text: string): string {
+  return /[.!?:]\s*$/.test(text) ? text : `${text}.`;
+}
+
 /** The error id of a refusal, with those of the violations it lists. */
 function refusalIds(e: ApiError): string[] {
   const list = (e.params as { violations?: unknown } | null | undefined)?.violations;
@@ -508,7 +513,8 @@ abstract class FlottePage extends I3cmElement {
    * may be far down a long list. */
   protected note: HTMLElement = el("div", {
     class: "flotte-note", role: "status", "aria-live": "polite", "aria-atomic": "true",
-    style: "position:sticky;top:0;z-index:2;background:var(--colorNeutralBackground1,Canvas);color:var(--colorNeutralForeground1,CanvasText)",
+    // the shadow covers the padding of the frame's page above it, where the text would show through
+    style: "position:sticky;top:0;z-index:2;box-shadow:0 -16px 0 0 var(--colorNeutralBackground1,Canvas);background:var(--colorNeutralBackground1,Canvas);color:var(--colorNeutralForeground1,CanvasText)",
   });
   protected data: Overview | null = null;
   private loaded = false;
@@ -552,7 +558,8 @@ abstract class FlottePage extends I3cmElement {
     } else if (e instanceof ApiError) {
       const params = (e.params ?? {}) as Record<string, unknown>;
       const elsewhere = refusedElsewhere(e);
-      const said = [e.description, e.hint, elsewhere ? `(${refusalIds(e).join(", ")})` : ""].filter((x) => !!x).join(" ");
+      const said = [e.description && e.hint ? sentence(e.description) : e.description, e.hint,
+        elsewhere ? `(${refusalIds(e).join(", ")})` : ""].filter((x) => !!x).join(" ");
       const reason = typeof params.reason === "string" ? params.reason
         : typeof params.kernelError === "string" ? params.kernelError : null;
       if (e.error_id === "flotte.account_not_deleted") {
@@ -967,7 +974,7 @@ export class FlotteFleets extends FlottePage {
     for (const a of f.agents) {
       const acct = this.field(this.t("flotte-ui-agent-account"));
       const question = el("div", {});
-      const linkTo = (key: string) => el("span", {}, acct,
+      const linkTo = (key: string) => el("span", {}, el("label", {}, this.t("flotte-ui-agent-account"), " ", acct), " ",
         el("button", { type: "button", "data-do": "link", onclick: () => this.withAccount(acct, (id) => this.askLink(a, id, question)) }, this.t(key)));
       agents.append(el("li", { "data-agent": a.id }, link(a.id, a.name), ` · ${this.t("flotte-ui-slot")} ${a.slot} · ${a.profile} · ${this.state("Agent", a.state)} `,
         ...this.taskMark(a.task),
