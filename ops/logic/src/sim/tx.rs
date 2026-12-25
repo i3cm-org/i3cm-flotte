@@ -789,7 +789,7 @@ impl World {
         {
             return Err(refused(e, 422, json!({ "id": id })));
         }
-        self.inside(t).end_state()
+        self.inside(t).end_state(Some(&t.owner.account))
     }
 
     /// The result of an end, in the form of an order's result.

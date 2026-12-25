@@ -245,6 +245,7 @@ does not reach the kernel, or it ends in the middle of each removal. Look at the
 | `pane host could not remove the home` | the pane host's log: the file system of the homes, or tmux |
 | `pane host refused the removal` | versions of drone and pane host that do not fit together |
 | `module refused the report (grant.beyond_own)` | the home is gone, the kernel or the module refused to delete the session; the error id in brackets is the reason. A drone before 0.8.1 leaves it out, and so does this one when the answer has none; its log says more |
+| `module refused the report (object.referenced)` | the home is gone, but something else still points to the agent, its session, its snapshot or its room. The drone cannot clear that: a tenant administrator [finds the reference](../tenant-admin/module.md#failed-removals), then "Try again" |
 | `module refused the report (version.changed)` | the home is gone, but for minutes something kept writing the agent, its session or its fleet each time the drone reported: look for a program that writes there all the time |
 | `the lock expired before the work was done` | the drone ended or hung during the removal |
 

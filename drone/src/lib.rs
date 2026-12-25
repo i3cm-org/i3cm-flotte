@@ -727,6 +727,8 @@ pub const HOST_UNREACHABLE: &str = "pane host unreachable";
 pub const HOST_FAILED: &str = "pane host could not remove the home";
 pub const HOST_REFUSED: &str = "pane host refused the removal";
 pub const MODULE_REFUSED: &str = "module refused the report";
+pub const STILL_REFERENCED: &str =
+    "something else still points to the agent, its session, its snapshot or its room";
 
 /// An error id for the log; anything that is none is left out.
 fn plain_id(id: &str) -> &str {
@@ -750,9 +752,12 @@ fn error_id_form(id: &str) -> bool {
 }
 
 /// What the failure list says of a refused report: the error id as the reason, and nothing else of
-/// the answer. Anything that has not the form of an error id is left out.
+/// the answer. Anything that has not the form of an error id is left out. The one refusal somebody
+/// outside this module has to clear says so: until the reference is ended, no attempt goes through.
 pub fn module_refused(id: &str) -> String {
-    if error_id_form(id) {
+    if id == "object.referenced" {
+        format!("{MODULE_REFUSED} ({id}): {STILL_REFERENCED}")
+    } else if error_id_form(id) {
         format!("{MODULE_REFUSED} ({id})")
     } else {
         MODULE_REFUSED.into()
@@ -2724,6 +2729,11 @@ mod tests {
         ] {
             assert_eq!(module_refused(id), "module refused the report", "{id:?}");
         }
+        assert_eq!(
+            module_refused("object.referenced"),
+            "module refused the report (object.referenced): something else still points to the \
+             agent, its session, its snapshot or its room"
+        );
     }
 
     /// One request as the kernel mock saw it.
@@ -3131,6 +3141,12 @@ mod tests {
                 vec![LOCKS, REPORT, fail, release, LOCKS],
             ),
             (
+                "something else points to the agent",
+                (409, "object.referenced"),
+                false,
+                vec![LOCKS, REPORT, fail, release, LOCKS],
+            ),
+            (
                 "no removal hangs there",
                 (409, "flotte.job_closed"),
                 false,
@@ -3170,10 +3186,7 @@ mod tests {
             let seen = wipes(script, &socket, &["s1"]);
             assert_eq!(lines(&seen), want, "{what}");
             if want.contains(&fail) {
-                assert_eq!(
-                    seen[2].body["message"],
-                    json!(format!("module refused the report ({})", reports.1))
-                );
+                assert_eq!(seen[2].body["message"], json!(module_refused(reports.1)));
                 assert_eq!(seen[2].body["final"], json!(false));
                 assert_eq!(
                     seen[2].body["log"],

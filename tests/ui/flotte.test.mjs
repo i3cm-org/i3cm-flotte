@@ -735,6 +735,9 @@ test("manage fleets: where a removal stands, and who can try a failed one again"
   assert.match(box.textContent, /flotte-ui-removal-failed pane host unreachable/);
   assert.match(box.textContent, /flotte-ui-removal-retry/);
   assert.equal(box.querySelector("button"), null, "resolved in the kernel's failure list only");
+  assert.equal(find(box, "data-notice", "referenced"), null);
+  row = await shown({ wipe: { ...wipe, failed: { failedAt: "2026-12-07T09:59:00.000Z", attempts: 5, message: "module refused the report (object.referenced): more" } } });
+  assert.match(find(row, "data-notice", "referenced").textContent, /flotte-ui-removal-referenced/);
   for (const none of [{ wipe: null }, {}]) {
     row = await shown(none);
     assert.match(find(row, "data-removal", "missing").textContent, /flotte-ui-removal-missing/);
@@ -826,6 +829,60 @@ test("manage fleets: a refusal by another module names its reason and the way ou
   assert.equal(n.querySelector(".flotte-way-out"), null);
   const fs = await import("node:fs");
   for (const lang of ["en", "de"]) assert.match(fs.readFileSync(`i3cm/i18n/${lang}.ftl`, "utf8"), /^flotte-ui-delete-account-refused = /m);
+});
+
+test("manage fleets: what points to the account is named, and it can be kept instead", async () => {
+  const NEW = "00000000-0000-4000-8000-00000000acc2";
+  const [T1, T2] = ["00000000-0000-4000-8000-0000000000c1", "00000000-0000-4000-8000-0000000000c2"];
+  const by = (object, more = {}) => ({ object, type: "tasks:Task", field: "assignees", target: ACC, ...more });
+  const refused = (params) => ({ status: 409, body: { error_id: "object.referenced", description: "live references", hint: "raw hint", params } });
+  for (const op of ["removeAgent", "linkAccount"]) {
+    const [name, k, base] = op === "removeAgent" ? ["remove", "account", { agent: A1 }] : ["link", "oldAccount", { agent: A1, account: NEW }];
+    for (const [params, listed, notices, keep] of [
+      [{ blockers: [by(T1), by(T2, { transaction: "t" })], total: 2, more_hidden: false }, [T1, T2], [], true],
+      [{ blockers: [by(T1, { target: null })], total: 1, more_hidden: true }, [T1], ["more-blockers"], true],
+      [{ blockers: [], total: 0, more_hidden: true, hidden_settings: true }, [], ["more-blockers", "settings"], true],
+      // more than it names, and nothing it can use
+      [{ blockers: [by(T1)], total: 101, more_hidden: false }, [T1], ["more-blockers"], true],
+      [undefined, [], ["more-blockers"], true],
+      [{ blockers: ["x", null, { object: 1 }], total: 0 }, [], ["more-blockers"], true],
+      // about something else that was to go
+      [{ blockers: [by(T1, { target: T2 })], total: 1, more_hidden: false }, [T1], [], false],
+    ]) {
+      let calls = 0;
+      const { p, api } = fleetsPage({
+        "POST /v1/modules/flotte/ops/overview": { body: fleetWith(agent({ accountOrigin: "module:flotte" })) },
+        [`POST /v1/modules/flotte/ops/${op}`]: () => (calls++ === 0 ? refused(params) : { body: { agent: A1, accountKept: ACC, foreignAssignments: [], moreForeignAssignments: false } }),
+      });
+      await settle(); await settle();
+      if (op === "linkAccount") find(p, "data-agent", A1).querySelector("input").value = NEW;
+      click(find(p, "data-do", name));
+      click(find(p, "data-do", `${name}-delete`));
+      await settle(); await settle();
+      const note = p.querySelector(".flotte-note");
+      assert.match(note.textContent, /flotte-ui-referenced/);
+      assert.doesNotMatch(note.textContent, /raw hint|delete-account/);
+      assert.deepEqual([...note.querySelectorAll("li")].map((x) => x.getAttribute("data-blocker")), listed);
+      for (const id of listed) assert.match(find(note, "data-blocker", id).textContent, /\(tasks:Task\.assignees\)/);
+      assert.equal(/flotte-ui-referenced-pending/.test(note.textContent), !!params?.blockers?.[1]?.transaction);
+      for (const n of ["more-blockers", "settings"]) assert.equal(!!find(note, "data-notice", n), notices.includes(n), n);
+      const button = find(note, "data-do", "keep-instead");
+      assert.equal(!!button, keep);
+      if (!keep) continue;
+      assert.equal(button.textContent, `flotte-ui-${name}-keep`);
+      click(button);
+      await settle(); await settle(); await settle();
+      assert.deepEqual(opCalls(api, op).map((c) => c.body), [{ ...base, [k]: "delete" }, { ...base, [k]: "keep" }]);
+      assert.ok(find(p.querySelector(".flotte-note"), "data-notice", "account-kept"));
+      assert.equal(find(p, "data-do", "keep-instead"), null, "the offer is gone");
+    }
+  }
+  const fs = await import("node:fs");
+  for (const lang of ["en", "de"]) {
+    const ftl = fs.readFileSync(`i3cm/i18n/${lang}.ftl`, "utf8");
+    for (const key of ["", "-pending", "-more", "-hidden", "-settings", "-keep"]) assert.match(ftl, new RegExp(`^flotte-ui-referenced${key} = `, "m"));
+    assert.match(ftl, /^flotte-ui-removal-referenced = /m);
+  }
 });
 
 test("a field for an account takes its id only: a login name calls nothing and says so", async () => {

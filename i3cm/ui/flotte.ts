@@ -483,6 +483,38 @@ function holdsAccount(e: ApiError, account: string): boolean {
     && v.count < v.min && typeof v.reference === "string" && !v.reference.startsWith("flotte:"));
 }
 
+/** The account a call is to delete, and how to make the call again so that it is kept instead. */
+interface Deletes {
+  account: string;
+  /** the text of the button */
+  keep: string;
+  again: () => void;
+}
+
+/** A reference in the way of a deletion: `object` holds it in `field`, declared by `type`. */
+interface Blocker {
+  object: string;
+  type: string;
+  field: string;
+  /** the object to be deleted; null where the caller may not read it */
+  target: string | null;
+  /** it is pending in this open transaction */
+  transaction?: string;
+}
+
+/** What `object.referenced` names: the references the caller may see, at most 100, and whether there
+ * are others. Anything that has not the kernel's form counts as one not named. */
+function blockersOf(e: ApiError): { named: Blocker[]; more: boolean; settings: boolean } {
+  const p = (e.params ?? {}) as Record<string, unknown>;
+  const list: unknown[] = Array.isArray(p.blockers) ? p.blockers : [];
+  const named = list.filter((b): b is Blocker => {
+    const x = b as Partial<Blocker> | null;
+    return typeof x?.object === "string" && typeof x.type === "string" && typeof x.field === "string";
+  });
+  const total = typeof p.total === "number" ? p.total : 0;
+  return { named, more: p.more_hidden === true || total > named.length || named.length === 0, settings: p.hidden_settings === true };
+}
+
 /** Runs a call and repeats it as it is after a refusal of a moment. Never after anything else: a
  * lost connection, a timeout or a 5xx leaves open whether the call took effect. */
 export async function repeated<T>(call: () => Promise<T>): Promise<T> {
@@ -610,8 +642,9 @@ abstract class FlottePage extends I3cmElement {
    * own words, with the reason and the way out. A refusal the kernel or another module gives only
    * at the end of the order arrives as it is and is shown so, with its hint and its error id.
    * `deletes`: the account the call was to delete; the way out stands beside such a refusal only
-   * where it is about that account (`holdsAccount`). `pane`: the error came from the pane route, whose `rights.denied` means no right to type into the pane. */
-  protected fail(e: unknown, pane = false, deletes: string | null = null): void {
+   * where it is about that account (`holdsAccount`). `object.referenced` lists what points to it.
+   * `pane`: the error came from the pane route, whose `rights.denied` means no right to type into the pane. */
+  protected fail(e: unknown, pane = false, deletes: Deletes | null = null): void {
     let text: HTMLElement | string = String(e);
     if (e instanceof SealError) {
       text = this.t(`flotte-ui-seal-error-${e.reason.replace("_", "-")}`);
@@ -626,7 +659,9 @@ abstract class FlottePage extends I3cmElement {
         text = el("span", { class: "flotte-way-out" }, this.t("flotte-ui-delete-account-failed"), reason ? ` (${reason}).` : "");
       } else if (heldOnly(e)) {
         text = this.t("flotte-ui-error-lock-held");
-      } else if (deletes && elsewhere && holdsAccount(e, deletes)) {
+      } else if (deletes && e.error_id === "object.referenced") {
+        text = this.referenced(e, deletes);
+      } else if (deletes && elsewhere && holdsAccount(e, deletes.account)) {
         text = el("span", { class: "flotte-way-out" }, said, " ", this.t("flotte-ui-delete-account-refused"));
       } else if (e.error_id && MODULE_ERRORS.includes(e.error_id)) {
         text = this.t(`flotte-ui-error-${e.error_id.replace(".", "-")}`);
@@ -649,6 +684,25 @@ abstract class FlottePage extends I3cmElement {
     this.refused(text);
   }
 
+  /** The kernel deletes nothing another object still points to: names these objects as far as the
+   * caller reads them, and offers to keep the account, where the references are to it. */
+  private referenced(e: ApiError, deletes: Deletes): HTMLElement {
+    const { named, more, settings } = blockersOf(e);
+    const about = more || named.some((b) => !b.target || b.target.toLowerCase() === deletes.account.toLowerCase());
+    const box = el("div", { class: "flotte-way-out" }, el("p", {}, this.t("flotte-ui-referenced")));
+    if (named.length) {
+      box.append(el("ul", {}, ...named.map((b) => el("li", { "data-blocker": b.object }, link(b.object, b.object), ` (${b.type}.${b.field})`,
+        b.transaction ? ` ${this.t("flotte-ui-referenced-pending")}` : ""))));
+    }
+    if (more) box.append(el("p", { "data-notice": "more-blockers" }, this.t(named.length ? "flotte-ui-referenced-more" : "flotte-ui-referenced-hidden")));
+    if (settings) box.append(el("p", { "data-notice": "settings" }, this.t("flotte-ui-referenced-settings")));
+    if (about) {
+      box.append(el("p", {}, this.t("flotte-ui-referenced-keep")),
+        el("div", { class: "flotte-actions" }, el("button", { type: "button", "data-do": "keep-instead", onclick: deletes.again }, deletes.keep)));
+    }
+    return box;
+  }
+
   private refused(text: HTMLElement | string): void {
     this.unread = false;
     this.note.replaceChildren(el("strong", {}, this.t("flotte-ui-error")), ": ", text);
@@ -666,7 +720,7 @@ abstract class FlottePage extends I3cmElement {
   /** Runs an operation and reads the overview again; `after` may put a notice from the answer into
    * the note. `deletes`: the account the operation is to delete, for its error. `again`: whether the
    * operation is called once more after this error. */
-  protected async act<T = unknown>(name: string, params: Record<string, unknown>, after?: (answer: T) => void, deletes: string | null = null, again?: (e: unknown) => Promise<boolean>): Promise<void> {
+  protected async act<T = unknown>(name: string, params: Record<string, unknown>, after?: (answer: T) => void, deletes: Deletes | null = null, again?: (e: unknown) => Promise<boolean>): Promise<void> {
     try {
       const answer = await this.op<T>(name, params).catch(async (e) => {
         if (!again || !(await again(e))) throw e;
@@ -983,8 +1037,10 @@ export class FlotteFleets extends FlottePage {
 
   private askRemove(a: AgentView, at: HTMLElement): void {
     const text = this.removeQuestion(a);
-    const run = (more: { account?: string }) => void this.act<RemoveAnswer>("removeAgent", { agent: a.id, ...more }, (r) => this.removed(r),
-      more.account === "delete" ? a.account : null, (e) => this.stillThere(e, a.id));
+    const run = (more: { account?: string }): void => void this.act<RemoveAnswer>("removeAgent", { agent: a.id, ...more }, (r) => this.removed(r),
+      more.account === "delete" && a.account
+        ? { account: a.account, keep: this.t("flotte-ui-remove-keep"), again: () => run({ account: "keep" }) } : null,
+      (e) => this.stillThere(e, a.id));
     if (ownAccount(a) === "no") {
       if (confirm(text)) run({});
     } else this.ask(at, "remove", text, ["delete", "keep"], (account) => run({ account }));
@@ -994,8 +1050,9 @@ export class FlotteFleets extends FlottePage {
    * module's own is deleted or kept, and a running agent loses its access at once either way; any other
    * stays active, and a running session goes on as it. */
   private askLink(a: AgentView, account: string, at: HTMLElement): void {
-    const run = (more: { oldAccount?: string }) => void this.act<LinkAnswer>("linkAccount", { agent: a.id, account, ...more }, (r) => this.linked(r),
-      more.oldAccount === "delete" ? a.account : null);
+    const run = (more: { oldAccount?: string }): void => void this.act<LinkAnswer>("linkAccount", { agent: a.id, account, ...more }, (r) => this.linked(r),
+      more.oldAccount === "delete" && a.account
+        ? { account: a.account, keep: this.t("flotte-ui-link-keep"), again: () => run({ oldAccount: "keep" }) } : null);
     if (!a.account) {
       run({});
       return;
@@ -1097,6 +1154,8 @@ export class FlotteFleets extends FlottePage {
     if (w.failed) {
       return el("div", { class: "flotte-removal flotte-warning", "data-removal": "failed" },
         el("p", {}, this.t("flotte-ui-removal-failed", { at: w.failed.failedAt, attempts: w.failed.attempts }), " ", w.failed.message),
+        // the drone names the error id; only somebody outside this module can clear this one
+        w.failed.message.includes("(object.referenced)") ? el("p", { "data-notice": "referenced" }, this.t("flotte-ui-removal-referenced")) : "",
         el("p", {}, this.t("flotte-ui-removal-retry")));
     }
     const text = `${this.t("flotte-ui-removal-since")} ${since(w.requestedAt, now)}`;

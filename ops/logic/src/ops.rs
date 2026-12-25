@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 
 use crate::job::{self, Job, Part};
 use crate::rules::{self, Fetch, JobState, Report, Standing};
-use crate::tasks::{delete_with_task, task_of_another_module};
+use crate::tasks::delete_with_task;
 use crate::units::{self, Notes, Objects, Run, Step, Unit, Work, first_look, look};
 use crate::{
     ACCOUNTS_ROOM, ADMIN_RIGHT, AGENT, AGENT_PROFILE, CODE_MINUTES, DRONE, DRONE_RIGHT, FLEET,
@@ -275,11 +275,6 @@ fn foreign_assignments_at(sys: &dyn Host, room: &str) -> Result<Vec<String>, Str
         .filter(|a| !attr_str(a, "base:Assignment", "profile").starts_with("flotte:"))
         .map(id_of)
         .collect())
-}
-
-/// The first of them.
-fn foreign_assignment_at(sys: &dyn Host, room: &str) -> Result<Option<String>, String> {
-    Ok(foreign_assignments_at(sys, room)?.into_iter().next())
 }
 
 /// The ids of every assignment of `flotte:agent` at a room, whoever holds it.
@@ -1106,7 +1101,8 @@ fn module_account(sys: &dyn Host, account: &str) -> Result<bool, String> {
 /// `flotte.account_not_deleted`, the kernel's own error id in `params.kernelError`, so that the
 /// caller can tell it from a missing right of its own; it is still an error, and still aborts. What the
 /// kernel judges only at the end of the order (the minimum of a reference, a hook of another module
-/// there) comes after this code: the caller gets that error as the kernel gives it.
+/// there, and from kernel 0.13.0-beta.1 on a reference from outside to the account,
+/// `object.referenced`) comes after this code: the caller gets that error as the kernel gives it.
 fn delete_module_account(sys: &dyn Host, account: &str) -> Result<(), String> {
     if module_account(sys, account)? {
         sys.revoke_tokens(account)?;
@@ -1194,7 +1190,7 @@ fn account_not_deleted(account: &str, e: String) -> String {
         "flotte.account_not_deleted",
         409,
         "the agent's account could not be deleted, so nothing was changed",
-        "The account may hold assignments or memberships outside this module's rooms, another object may still point to it, or another module may refuse, for the reason in `params.kernelError`: its sponsor or a tenant administrator ends that, or a tenant administrator deletes the account; then try again. Or keep the account, switched off: `account: \"keep\"` for removeAgent, `oldAccount: \"keep\"` for linkAccount.",
+        "The account may hold assignments or memberships outside this module's rooms, or another module may refuse, for the reason in `params.kernelError`: its sponsor or a tenant administrator ends that, or a tenant administrator deletes the account; then try again. Or keep the account, switched off: `account: \"keep\"` for removeAgent, `oldAccount: \"keep\"` for linkAccount.",
         json!({ "account": account, "kernelError": if id.is_empty() { e } else { id } }),
     )
 }
@@ -1916,6 +1912,9 @@ pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
 /// every part (also a failure that hangs there), the agent with its task, and its room. The kernel
 /// ends every assignment at the room with it, each as if the carrier ended it by hand: one with a
 /// right the carrier does not hold refuses the whole order. Its slot is free then.
+///
+/// From kernel 0.13.0-beta.1 on, a reference from outside to any of them refuses the order as a whole
+/// (`object.referenced`), at its end, where this code no longer runs: the caller gets the kernel's error.
 ///
 /// The agent is held before it is read: `syncTasks` attaches and takes off its task while the
 /// removal waits, and an order made for the other state is refused. The others carry a task only
@@ -3780,11 +3779,10 @@ fn plan_agent(
 const MIGRATE_ORDERS: usize = 10;
 
 /// The counts the upgrade hook answers with, over all its sections.
-const MIGRATE_COUNTS: [&str; 8] = [
+const MIGRATE_COUNTS: [&str; 7] = [
     "deletedJobs",
     "sessionsStopped",
     "enrolmentsFailed",
-    "agentsRemoved",
     "wipesMoved",
     "wipesAdded",
     "fleetsStopped",
@@ -3920,7 +3918,7 @@ pub fn migrate(h: &dyn Host, p: &Value) -> Result<Value, String> {
     // order of their ids
     let start = after.clone();
     for (id, s) in sessions.iter().filter(|(id, _)| **id > start) {
-        // step 2 may have changed or deleted the session of an agent being removed
+        // step 2 may have changed the session of an agent being removed
         let fresh = if going.contains(id) {
             h.get(id).ok()
         } else {
@@ -3959,11 +3957,13 @@ pub fn migrate(h: &dyn Host, p: &Value) -> Result<Value, String> {
 
 /// The order that gives the session of an agent being removed its removal, with the count it adds
 /// to, or nothing when the session has it (read here, in the section that writes: a second section
-/// or a second upgrade never attaches it twice). A job `wipe` of a version before 0.7.0 that is done
-/// deletes the agent, as the schedule would have; any other becomes the removal, with its time and
-/// who asked for it. Otherwise (another job took its place, or none is there) the removal is asked
-/// for now, by nobody known. The references of the session become texts in the same order (the third
-/// value counts them), since nothing but the drone writes a session once its removal hangs there.
+/// or a second upgrade never attaches it twice). A job `wipe` of a version before 0.7.0 becomes
+/// the removal, with its time and who asked for it, also one that is done: the drone finds the home
+/// gone and reports that. Deleted here, an agent the kernel does not let go would end the whole
+/// upgrade, past any check of this code; reported, it lands in the failure list. Otherwise (another
+/// job took its place, or none is there) the removal is asked for now, by nobody known. The
+/// references of the session become texts in the same order (the third value counts them), since
+/// nothing but the drone writes a session once its removal hangs there.
 fn settle_removal(
     h: &dyn Host,
     session_id: &str,
@@ -3980,24 +3980,6 @@ fn settle_removal(
         ops.push(job::ask_wipe(session_id, &time::iso(t), None));
         return Ok(Some(("wipesAdded", ops, moved)));
     };
-    if j.state == JobState::Done {
-        let ctx = ctx_of_session(h, session_id)?;
-        // the room would not go, and the order that deletes it would end the upgrade
-        if let Some(a) = foreign_assignment_at(h, &ctx.agent_room)? {
-            return Err(inconsistent("assignment at the agent's room", &a, &[]));
-        }
-        // nor would an object with a task only another module takes off
-        for id in ctx
-            .screen_id
-            .iter()
-            .chain([&ctx.session_id, &ctx.agent_id, &ctx.agent_room])
-        {
-            if look(h, id)?.is_some_and(|o| task_of_another_module(&o)) {
-                return Err(inconsistent("task of another module", id, &[]));
-            }
-        }
-        return Ok(Some(("agentsRemoved", delete_agent(h, &ctx)?, 0)));
-    }
     // before 0.6.0 a reference named the account
     let requester = Some(attr_str(&s, JOB, &Part::Run.requester()))
         .filter(|x| !x.is_empty())

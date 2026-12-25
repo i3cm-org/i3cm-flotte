@@ -311,8 +311,9 @@ fn a_dry_run_of_the_end_finds_references_to_what_it_deletes() {
     let tx = f.begin(json!({}));
     f.code(|s| s.order_in(&tx, &delete)).unwrap();
     let r = end(&tx, true);
-    let by = json!([{ "reference": "tasks:Task.concerns", "from": task_at, "to": on }]);
-    assert_eq!(param(&r, "references"), by);
+    let by =
+        json!([{ "object": task_at, "type": "tasks:Task", "field": "concerns", "target": on }]);
+    assert_eq!(param(&r, "blockers"), by);
     assert_eq!(eid(r), "object.referenced");
     assert_eq!(f.state(&tx).0, "open");
     f.code(|s| s.rollback_transaction(&tx)).unwrap();

@@ -65,7 +65,8 @@ pub const FACETS: [&str; 1] = ["tasks:Deadline"];
 
 /// Those of them that are data of the object the task hangs at alone. A link at one of the others
 /// (`parent`, `subtasks`, `occurrences`, `currentOf`) is data of the other task too, which may lie
-/// where the module has no right: ending it could be refused.
+/// where the module has no right: ending it could be refused. What becomes of them when the object is
+/// deleted: see [`delete_with_task`].
 const OWN_ENDS: [&str; 6] = [
     "assignees",
     "editor",
@@ -328,20 +329,16 @@ fn take_off(obj: &Value, ends: &[&str]) -> Vec<Value> {
     ops
 }
 
-/// Whether `obj` carries a task with the role of another module: from 0.8 on the tasks module lets
-/// only that module take it off (`tasks.part_reserved`), so the object cannot be deleted.
-pub fn task_of_another_module(obj: &Value) -> bool {
-    attr_str(obj, TASK, "role")
-        .split_once(':')
-        .is_some_and(|(ns, _)| ns != "flotte" && ns != "tasks")
-}
-
 /// The order operations that delete `obj`, with any task it carries, the module's or somebody
 /// else's. The kernel asks `delete` on every type of an object it deletes. From 0.8 on the tasks
 /// module puts types of its own at a task (`tasks:Open`, `tasks:Escalation`), on which the
 /// module's carrier holds no right; earlier versions do not know them, so its profile cannot name
-/// them. They go with `tasks:Task`, so that is taken off first, in the same order. What links at
-/// other tasks are left end with the object.
+/// them. They go with `tasks:Task`, so that is taken off first, in the same order. A task with the
+/// role of another module only that module takes off, from 0.8 on (`tasks.part_reserved`).
+///
+/// The links with other tasks are left alone. Subtasks are parts: they go with the object. Its own
+/// `parent` holds nothing up. An occurrence (`series`) or a series (`current`) elsewhere that points
+/// here does, from kernel 0.13.0-beta.1 on: whoever may write that task ends it there.
 pub fn delete_with_task(obj: &Value) -> Vec<Value> {
     let id = id_of(obj);
     let mut ops = if has_type(obj, TASK) {

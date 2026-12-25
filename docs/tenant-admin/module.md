@@ -223,6 +223,14 @@ drone's or the pane host's trouble and then say "Try again".
   on ([release notes](../release-notes/0.8.0.md)).
 - **Discarding is refused** (`flotte.wipe_required`): the home would stay on the fleet, and the
   agent would hang in `removing` for good. Removing the agent once more writes nothing.
+- **Something that points to the agent can keep it.** From kernel 0.13.0-beta.1 on nothing is deleted while something else
+  points to it, for example a task elsewhere that concerns the agent, its session, its snapshot or its room, or an
+  occurrence of a recurring task at the agent. The removal then fails with `module refused the report
+  (object.referenced)`. The home is gone by then; everything else is still there. A tenant administrator finds the
+  reference with `GET /v1/objects/<id>/blockers`, asked for the agent, its session and its snapshot; leave out what these
+  have among themselves. For the room the kernel gives no list while they lie in it (`room.not_empty`): if the three show
+  nothing, look for a task that concerns the room. Whoever may write the object named there ends the reference, or deletes that object. Then
+  "Try again". An agent whose home is gone cannot be brought back.
 - **An assignment made by hand can keep an agent.** When somebody assigned at the agent's room a
   profile with rights the module does not hold itself, the kernel refuses to delete the room, and
   the removal fails with `module refused the report (grant.beyond_own)`, from a drone before 0.8.1
@@ -445,7 +453,8 @@ own rights.
 - **Keeping the account:** for an account the module made, the page offers a second choice next to
   deleting it, both when you remove the agent and when you link another account: keep it, switched
   off. Choose it when something outside the module still needs the account, such as a team or tasks:
-  deleting it takes it out of there, or is refused. Its tokens end and it is switched off
+  deleting it takes it out of there, or is refused. From kernel 0.13.0-beta.1 on it is always refused while something points
+  to the account. The page then lists what that is, as far as you may read it, and offers to keep the account instead. Its tokens end and it is switched off
   at once. It still counts against its sponsor's 20; a tenant administrator deletes it once nothing
   needs it. The page then lists assignments somebody made by hand at the agent's room, as far as you may read
   them: end them, or the removal of the agent can fail after its home is wiped
@@ -459,14 +468,14 @@ own rights.
   Decide before you confirm: removing the agent a second time neither deletes nor keeps its account.
   A team of the messaging module goes on showing a kept account as its member, although it is
   switched off.
-- **Before you delete a person** who has tasks of this module, switch their account off. The next
+- **Before you delete a person** who has tasks of this module, switch their account off. From kernel 0.13.0-beta.1 on their
+  account cannot be deleted before. The next
   runs of the schedules, within an hour, give a task at an agent to the sponsor of the agent's account
   or to whoever linked it, if one of them is active. If not, and for a task at a fleet, whose assignee
   stays, give the task away in the module `tasks` yourself, or remove the agent.
 - **When the account cannot be deleted:** the kernel may refuse to delete an account of the module, for
   one of these reasons: it holds assignments or memberships outside the module's rooms (its sponsor
-  can give it some), an object outside the module still points to it, or another module refuses,
-  for example because the account is still a member there. The module answers
+  can give it some), or another module refuses, for example because the account is still a member there. The module answers
   `flotte.account_not_deleted` (with the error id of the refusal in `params.kernelError`) and `removeAgent` (or `linkAccount`) is
   aborted as a whole: the agent stays, with its account and token. Way out: do it again and keep the
   account (above). Or the sponsor or a tenant administrator ends what holds the account, or a tenant
@@ -481,13 +490,13 @@ own rights.
 - **When another module holds the account,** go in this order:
   1. Remove the agent, or link another account, and keep the account: it is switched off.
   2. An administrator releases the account in the other module, for example ends its membership of
-     a team in the messaging module `a2a`. A module may let only an administrator do that, and only
+     a team in the messaging module `a2a` or gives its tasks to someone else. A module may let only an administrator do that, and only
      for an account that is switched off; this module cannot do it for you.
   3. A tenant administrator deletes the account. This module no longer can: it has let go of it.
 
   The removal of the agent itself does not wait for steps 2 and 3. It deletes no account, so such a
   refusal does not bring it into the failure list.
-- **An account deleted outside the module** (by a tenant administrator) leaves the agent without
+- **An account deleted outside the module** (by a tenant administrator, on a kernel before 0.13.0-beta.1) leaves the agent without
   an account: `issueCode` answers `flotte.no_account`, the pane is not found, and
   `createAccount` makes a new one. Within a minute the module forgets the account's id, and the
   page shows the agent without an account. Sessions an account or a person
@@ -495,6 +504,22 @@ own rights.
   whoever it was, as a text, and the id stays. Accounts that an earlier build of the module switched off
   instead of deleting still count against their sponsor's 20; a tenant administrator deletes
   them.
+
+## Deleting an account that flotte uses
+
+From kernel 0.13.0-beta.1 on the kernel refuses to delete an account while something points to it (`object.referenced`, with
+the references you may read). These are the references of this module, and what ends them:
+
+| The account is | Held by | First |
+|---|---|---|
+| a fleet's drone | `Fleet.drone` | `bindDrone` with another account, or `retireFleet` |
+| an agent's account | `Agent.account` and `Session.account` | `removeAgent` or `linkAccount`; both delete an account the module made and let go of any other |
+| a person with tasks of this module | `assignees` of the task at the agent or fleet | switch the account off; within an hour the task at an agent goes to someone else. Otherwise give it away in the module `tasks` |
+
+Whoever only started a session or asked for a job is never held: the module keeps their id as a text.
+
+A deleted object is gone from the pages and lists. The kernel keeps it, with its earlier versions, until it is
+removed for good there.
 
 ## Kinds of agent accounts
 

@@ -10,6 +10,7 @@ use crate::sim::{Handle, Kernel, Via};
 use crate::{Host, OPERATIONS, error_id, job, screen};
 
 mod overview;
+mod references;
 mod task_marks;
 
 fn eid(r: Result<Value, String>) -> String {
@@ -3648,11 +3649,14 @@ fn a_delete_lock_puts_the_removal_off() {
     assert!(!t.k.w.borrow().objs.contains_key(&by_hand));
 }
 
-/// The error of an order that leaves references into what it deleted, as (reference, from, to).
+/// The references an order names that hold what it deletes, as (type and end, object, target).
 fn held_by(e: &str) -> Vec<(String, String, String)> {
     assert_eq!(error_id(e), "object.referenced");
-    let of = |r: &Value| (s(r, "reference"), s(r, "from"), s(r, "to"));
-    let list = params(e)["references"].clone();
+    let of = |r: &Value| {
+        let end = format!("{}.{}", s(r, "type"), s(r, "field"));
+        (end, s(r, "object"), s(r, "target"))
+    };
+    let list = params(e)["blockers"].clone();
     list.as_array().unwrap().iter().map(of).collect()
 }
 
@@ -3713,6 +3717,7 @@ fn references_are_checked_at_the_end_of_an_order() {
 fn someone_elses_reference_stops_the_removal() {
     let t = T::new();
     let (agent, session, acc, token) = made_agent(&t);
+    t.k.assign("tasks:reader", &t.admin, "root");
     t.k.w.borrow_mut().protect = true;
     // a task someone attached elsewhere, assigned to the agent's account
     let elsewhere = {
@@ -3747,7 +3752,10 @@ fn someone_elses_reference_stops_the_removal() {
     let (lock, due) = lock_wipe(&t.k, &t.drone).unwrap();
     assert_eq!(due, session);
     let report = || report_wipe(&t.k, &t.drone, &lock, &session);
-    assert_eq!(held_by(&report().unwrap_err()).len(), 1);
+    // the drone does not read that task
+    let e = report().unwrap_err();
+    assert!(held_by(&e).is_empty());
+    assert_eq!(params(&e)["more_hidden"], json!(true));
     assert!(t.k.w.borrow().objs.contains_key(&agent));
     t.k.w.borrow_mut().links.retain(|l| l.from != elsewhere);
     ok(report());
@@ -8328,7 +8336,7 @@ fn the_upgrade_from_the_earlier_versions() {
     // the counts add up over the sections of ten orders
     assert_eq!(
         r,
-        json!({ "deletedJobs": 12, "sessionsStopped": 1, "enrolmentsFailed": 1, "agentsRemoved": 0,
+        json!({ "deletedJobs": 12, "sessionsStopped": 1, "enrolmentsFailed": 1,
             "wipesMoved": 0, "wipesAdded": 1, "fleetsStopped": 1, "accountIdsMoved": 0,
             "removingWithoutSession": 0, "removingInconsistent": 0 })
     );
@@ -9322,7 +9330,7 @@ fn old_wipe(t: &T, agent: &str, session: &str, kind: &str, state: &str, referenc
 }
 
 /// The upgrade turns the jobs `wipe` of 0.6.0 and 0.5.0 into removals, with their time and who asked
-/// for them, and deletes the agents whose home is already gone.
+/// for them, also where the home is already gone: the drone reports that again.
 #[test]
 fn the_upgrade_moves_every_wipe() {
     for (from, reference) in [("0.6.0", false), ("0.5.0", true)] {
@@ -9331,13 +9339,6 @@ fn the_upgrade_moves_every_wipe() {
             old_wipe(&t, &t.agent, &t.session, "wipe", state, reference);
             let r = ok(t.k.upgrade_from(from));
             let w = t.k.w.borrow().clone();
-            if state == "done" {
-                assert_eq!(r["agentsRemoved"], json!(1), "{from} {state}");
-                for id in [&t.agent, &t.session] {
-                    assert!(!w.objs.contains_key(id), "{from} {state}");
-                }
-                continue;
-            }
             assert_eq!(r["wipesMoved"], json!(1), "{from} {state}: {r}");
             assert_eq!(
                 t.part(WIPE),
@@ -9656,38 +9657,31 @@ fn the_upgrade_passes_over_a_broken_removal() {
             false,
         );
     }
-    let room = t.k.w.borrow().objs[&agents[0].1].rooms[0].clone();
-    // removed already, but the kernel would refuse to delete its room
-    let foreign = t.k.assign("test:tenantAdmin", &t.op, &room);
-    // somebody put its session into a second room
-    {
+    let unreadable = |e: &str| {
         let mut w = t.k.w.borrow_mut();
-        let elsewhere = w.flotte.clone();
-        w.objs.get_mut(&agents[1].1).unwrap().rooms.push(elsewhere);
-    }
+        w.unreadable.insert(agents[1].1.clone(), e.into());
+    };
     // a conflict is no broken agent
-    t.k.w
-        .borrow_mut()
-        .unreadable
-        .insert(agents[1].1.clone(), "order.retry".into());
+    unreadable("order.retry");
     assert_eq!(eid(t.k.upgrade_from("0.6.0")), "order.retry");
-    t.k.w.borrow_mut().unreadable.clear();
+    unreadable("object.not_found");
     let r = ok(t.k.upgrade_from("0.6.0"));
-    assert_eq!(r["removingInconsistent"], json!(2), "{r}");
     assert_eq!(
-        (&r["agentsRemoved"], &r["wipesMoved"]),
-        (&json!(1), &json!(1)),
+        (&r["removingInconsistent"], &r["wipesMoved"]),
+        (&json!(1), &json!(3)),
         "the others are settled: {r}"
     );
-    let there = |id: &str| t.k.w.borrow().objs.contains_key(id);
-    assert!(there(&agents[0].0) && there(&agents[1].0) && !there(&agents[2].0));
-    // the schedule asks for their removal again; there a refusal shows in the failure list
-    assert_eq!(ok(t.k.schedule())["wipesAdded"], json!(2));
+    t.k.w.borrow_mut().unreadable.clear();
+    let r = ok(t.k.upgrade_from("0.7.0"));
     assert_eq!(
-        ok(t.k.upgrade_from("0.7.0"))["removingInconsistent"],
-        json!(0)
+        (&r["removingInconsistent"], &r["wipesMoved"]),
+        (&json!(0), &json!(1)),
+        "{r}"
     );
-    assert!(there(&foreign));
+    let w = t.k.w.borrow();
+    for (agent, session) in &agents {
+        assert!(w.objs.contains_key(agent) && w.is(session, WIPE));
+    }
 }
 
 /// The upgrade writes no session that carries a removal, since a drone may hold it; the references

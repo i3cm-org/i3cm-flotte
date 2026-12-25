@@ -603,12 +603,16 @@ pub struct World {
     delegated: bool,
     /// tests: the carrier does not see the reference `sponsor` of an agent account
     pub hide_sponsor: bool,
-    /// tests: references protect their target, as announced for the kernel: an order (or the end of
-    /// a transaction) that deletes an object some other object still points to is refused at its end
-    /// (`object.referenced`), after the module's code ran, so that the code cannot catch it. An
-    /// assumption: no such kernel has been measured. Off, the references to a deleted object end
-    /// with it, as in kernel 0.12
+    /// tests: references protect their target, as from kernel 0.13.0-beta.1 on: an order (or the end
+    /// of a transaction) that deletes an object some other object still points to is refused at its
+    /// end (`object.referenced`), after the module's code ran, so that the code cannot catch it.
+    /// Written after the kernel's source, not measured. Off, the references to a deleted object end
+    /// with it, as in the kernels before
     pub protect: bool,
+    /// tests: `delete` on one type an object carries deletes the whole object, instead of `delete` on
+    /// each. Wider than kernel 0.13.0-beta.1, which leaves out types attached later and failures: what
+    /// the module refuses here it refuses there too
+    pub one_type_deletes: bool,
     /// tests: agent accounts another module does not let go, with its error: refused by a `before`
     /// hook on the deletion
     pub refused_before: BTreeMap<String, String>,
@@ -1544,8 +1548,11 @@ impl World {
                     if self.delegated && ends.iter().any(|x| self.is(x, "base:Assignment")) {
                         return Err(delegated_refusal("base:Assignment"));
                     }
+                    // its parts go with it, whatever rights the caller has on them
+                    ends.extend(self.parts_of(&id));
                     self.touch(&id);
                     for x in &ends {
+                        self.touch(x);
                         self.drop_object(x);
                     }
                     self.attempts.retain(|(o, _), _| *o != id);
@@ -1941,8 +1948,11 @@ impl World {
     /// The end state of an order: no reference into what it deleted is left
     /// (`object.referenced`, with [`World::protect`]), and every required reference holds
     /// (`integrity.violated`).
-    pub fn end_state(&self) -> Result<(), String> {
-        self.check_referenced()?;
+    ///
+    /// `reader` is whoever gets the answer: the caller of the operation or the order, `None` for a
+    /// tenant administrator, who reads everything.
+    pub fn end_state(&self, reader: Option<&str>) -> Result<(), String> {
+        self.check_referenced(reader)?;
         for (id, e) in &self.refused_at_end {
             if !self.objs.contains_key(id) {
                 return Err(e.clone());
@@ -2168,32 +2178,66 @@ impl World {
         for (a, _, _) in self.assignments(id) {
             self.check_delete_lock(&a)?;
         }
+        let parts = self.parts_of(id);
         self.delete_account(id);
+        for x in &parts {
+            self.touch(x);
+            self.drop_object(x);
+        }
         Ok(())
     }
 
     /// With [`World::protect`]: `object.referenced` while an object that is still there points to
     /// one the order deleted. What the order deletes together does not hold itself, nor does a
     /// reference the order ended, before or after the deletion. An account's assignments go with it,
-    /// and its sponsor is no reference here. Status and `params` of the error are assumed, not taken
-    /// from a kernel; the module reads none of it.
-    fn check_referenced(&self) -> Result<(), String> {
-        let by: Vec<Value> = self
+    /// and its sponsor is no reference here.
+    ///
+    /// `params` as the kernel has them: `blockers` names at most 100 references by the object that holds
+    /// each, the type and the end that declare it and the object it points to, only those whose object
+    /// `reader` reads; `total` counts these, and `more_hidden` says whether there are others. Not
+    /// modelled: frozen objects (they hold nothing), `target: null` for a part the reader could not
+    /// read, `transaction` and `hidden_settings`.
+    fn check_referenced(&self, reader: Option<&str>) -> Result<(), String> {
+        let by: Vec<&Link> = self
             .dangling
             .iter()
             .filter(|l| self.objs.contains_key(&l.from))
-            .map(|l| json!({ "reference": l.reference, "from": l.from, "to": l.to }))
             .collect();
         if !self.protect || by.is_empty() {
             return Ok(());
         }
+        let mut named: Vec<Value> = by
+            .iter()
+            .filter(|l| reader.is_none_or(|r| self.reads(r, &l.from)))
+            .map(|l| {
+                json!({ "object": l.from, "type": ref_type(&l.reference),
+                    "field": forward(&l.reference), "target": l.to })
+            })
+            .collect();
+        let total = named.len();
+        named.truncate(100);
         Err(error(
             "object.referenced",
             409,
-            "other objects still point to what the order deletes",
-            "end these references first",
-            json!({ "references": by }),
+            "live references point at what the order deletes",
+            "remove the references first",
+            json!({ "blockers": named, "total": total, "more_hidden": total < by.len() }),
         ))
+    }
+
+    /// The parts of an object and their parts: the subtasks of the task it carries.
+    fn parts_of(&self, id: &str) -> Vec<String> {
+        let mut all = vec![id.to_string()];
+        let mut at = 0;
+        while at < all.len() {
+            for l in &self.links {
+                if l.reference == "tasks:Task.parent" && l.to == all[at] && !all.contains(&l.from) {
+                    all.push(l.from.clone());
+                }
+            }
+            at += 1;
+        }
+        all.split_off(1)
     }
 
     /// Deletes an account with its assignments, as the kernel does: the references to it end,
@@ -2829,6 +2873,11 @@ fn allowed(w: &World, caller: &str, list: &[Value]) -> Result<(), String> {
             "unlink" => w
                 .end_reference(s("id"), s("end"))
                 .is_some_and(|r| w.may(caller, s("id"), &format!("write@{}", ref_type(r)))),
+            "delete" if w.one_type_deletes => w.objs.get(s("id")).is_some_and(|o| {
+                o.types
+                    .iter()
+                    .any(|t| w.right(caller, "delete", t, &o.rooms))
+            }),
             _ => w.may(caller, s("id"), "write"),
         };
         if !allowed {
@@ -2956,7 +3005,7 @@ impl Kernel {
         let saved = self.w.borrow().clone();
         let mut w = self.w.borrow_mut();
         w.delete_account(account);
-        if let Err(e) = w.end_state() {
+        if let Err(e) = w.end_state(None) {
             *w = saved;
             return Err(e);
         }
@@ -3030,7 +3079,7 @@ impl Kernel {
         let r = code(&c, &s);
         let failed = self.w.borrow_mut().failed.take();
         let r = match (r, failed) {
-            (Ok(v), None) => self.w.borrow().end_state().map(|_| v),
+            (Ok(v), None) => self.w.borrow().end_state(Some(caller)).map(|_| v),
             // the module caught the error and went on: the order is aborted all the same
             (Ok(_), Some(f)) => Err(module_status(&f)),
             // the module passed the error on: the caller gets it as the kernel gave it
@@ -3269,7 +3318,7 @@ impl Kernel {
             .ok_or_else(|| err("order.bad", 400))?;
         allowed(&self.w.borrow(), caller, &list)?;
         let r = self.w.borrow_mut().apply(caller, &json!(list));
-        let r = r.and_then(|v| self.w.borrow().end_state().map(|_| v));
+        let r = r.and_then(|v| self.w.borrow().end_state(Some(caller)).map(|_| v));
         match &r {
             Ok(_) => self.w.borrow_mut().commit(),
             Err(_) => *self.w.borrow_mut() = saved,

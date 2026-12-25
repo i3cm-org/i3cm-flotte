@@ -98,7 +98,8 @@ fn an_agent_goes_with_anybodys_task() {
                 let closed = ["done", "cancelled"].contains(&status);
                 assert_eq!(w.is(id, OPEN), marks && !closed);
             }
-            // links that are data of another task too: they end with the object
+            // an occurrence of the agent's task elsewhere: kernels that protect the target of a
+            // reference refuse this, see `references.rs`
             let root = t.k.w.borrow().root.clone();
             let other = {
                 let mut w = t.k.w.borrow_mut();
@@ -205,7 +206,7 @@ fn a_deadline_goes_with_the_modules_task() {
     }
 }
 
-/// `reportWipe` and the upgrade delete an agent with a deadline at its task.
+/// `reportWipe` deletes an agent with a deadline at its task, also after an upgrade.
 #[test]
 fn an_agent_goes_with_a_deadline() {
     for marks in VERSIONS {
@@ -218,11 +219,11 @@ fn an_agent_goes_with_a_deadline() {
             if upgrade {
                 old_wipe(&t, &t.agent, &t.session, "wipe", "done", false);
                 let r = ok(t.k.upgrade_from("0.6.0"));
-                assert_eq!(r["agentsRemoved"], json!(1), "{r}");
+                assert_eq!(r["wipesMoved"], json!(1), "{r}");
             } else {
                 t.remove();
-                ok(wiped(&t));
             }
+            ok(wiped(&t));
             assert!(all_gone(&t, &ids), "marks {marks}, upgrade {upgrade}");
         }
     }
@@ -295,25 +296,10 @@ fn an_account_goes_with_its_task() {
     }
 }
 
-/// The upgrade deletes an agent whose home is gone already, with its task.
+/// The upgrade deletes no agent, also not one whose home is gone already: one that may not go, here
+/// because its task is another module's, does not end the upgrade, and the drone gets the reason.
 #[test]
-fn the_upgrade_deletes_an_agent_with_its_task() {
-    for marks in VERSIONS {
-        let t = tenant(marks);
-        t.set(&t.agent, json!({ "wakerStale": true }));
-        t.sync();
-        old_wipe(&t, &t.agent, &t.session, "wipe", "done", false);
-        let ids = parts_of_agent(&t);
-        let r = ok(t.k.upgrade_from("0.6.0"));
-        assert_eq!(r["agentsRemoved"], json!(1), "{r}");
-        assert!(all_gone(&t, &ids));
-    }
-}
-
-/// One it cannot delete, because its task is another module's, is passed over and counted; the
-/// upgrade goes on.
-#[test]
-fn the_upgrade_passes_over_an_agent_with_another_modules_task() {
+fn the_upgrade_leaves_an_agent_with_another_modules_task_to_the_drone() {
     for marks in VERSIONS {
         for at in 0..4 {
             let t = tenant(marks);
@@ -321,9 +307,15 @@ fn the_upgrade_passes_over_an_agent_with_another_modules_task() {
             let ids = parts_of_agent(&t);
             put_task(&t, &ids[at], "open", Some("other:role"));
             let r = ok(t.k.upgrade_from("0.6.0"));
-            assert_eq!(r["removingInconsistent"], json!(1), "{r}");
-            assert_eq!(r["agentsRemoved"], json!(0), "{r}");
-            assert!(t.k.w.borrow().objs.contains_key(&t.agent));
+            assert_eq!(r["wipesMoved"], json!(1), "{r}");
+            let r = wiped(&t);
+            if marks {
+                assert_eq!(eid(r), "tasks.part_reserved");
+                assert!(t.k.w.borrow().objs.contains_key(&t.agent));
+            } else {
+                ok(r);
+                assert!(all_gone(&t, &ids));
+            }
         }
     }
 }

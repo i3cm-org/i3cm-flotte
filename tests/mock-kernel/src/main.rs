@@ -70,8 +70,8 @@
 //!     request of a transaction gets `order.retry`; no slot is free for module code beside its
 //!     order (`server.busy`). Replaces what was set before.
 //!   - `POST /mock/protect {"on"}`: an order or the end of a transaction that deletes an object
-//!     something else still points to is refused at its end (`object.referenced`). No kernel does
-//!     that yet; status and `params` are assumed.
+//!     something else still points to is refused at its end (`object.referenced`), as from kernel
+//!     0.13.0-beta.1 on.
 //!   - `POST /mock/mute-events {"on"}`: long polls answer no events (their cursor stays).
 //!   - `POST /mock/write {"ops"}`: an order as the module's carrier, past the rights.
 //!   - `GET /mock/ops`: every operation called through HTTP, in order, with caller, parameters,

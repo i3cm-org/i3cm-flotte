@@ -57,15 +57,17 @@ types the operation names. So `guard` also runs when someone works on the `tasks
 or a fleet; it lets an `update` there pass whose `types` name exactly `tasks:Task`, and leaves the
 decision to the kernel's rights and the hooks of the tasks module. Every other `update` gets
 `422 flotte.managed`: one that names another type, alone or beside the task (a `tasks:Deadline`
-too), and every one at a session.
+too), and every one at a session. So does every `delete` of one of these objects, whatever right led to it: from
+kernel 0.13.0-beta.1 on `delete` on one type an object was made with is enough to delete all of it.
 
 Whoever only did something is named by a text, the id of the account, never by a reference:
 `Fleet.boundBy`, `Agent.linkedBy`, `Session.starter`, `jobRequester` and `screenRequester`. So a
 person who started sessions or asked for jobs can be deleted, also on a kernel that refuses to
 delete an object something still points to; the id stays and may name an account that is gone.
 Read the account before you link it. Three references to accounts remain, because they bind the
-account: `Fleet.drone`, `Agent.account` and `Session.account`. None is required: when kernel 0.12
-deletes such an account, the references to it end with it (the module's hooks do not run for that).
+account: `Fleet.drone`, `Agent.account` and `Session.account`. None is required. On a kernel before
+0.13.0-beta.1 they end with the account when somebody deletes it (the module's hooks do not run for that);
+from then on they protect it ([below](#references-from-outside)).
 
 | Type | Lies in | Content |
 |---|---|---|
@@ -285,11 +287,14 @@ by whoever wanted it.
 - **The assignments at the agent's room** end with the room: the kernel ends each as if the module did
   it by hand. One with a right the module does not hold (a profile of another module) refuses the
   deletion; the attempt fails with `module refused the report (grant.beyond_own)` until somebody ends that assignment.
+- **A reference from outside** to the agent, its session, its snapshot or its room refuses the deletion as a whole
+  from kernel 0.13.0-beta.1 on ([below](#references-from-outside)). The home is gone by then; nothing else is lost.
 - **What the drone reports** as `message`: `pane host unreachable`, `pane host could not remove the
   home`, `pane host refused the removal` (the only one with `final: true`) and `module refused the
   report`, with the error id of the refusal in brackets when it has the form of one (words of `a-z`, `0-9`
   and `_` joined by dots, at most 64 characters), nothing else of the answer; a drone before 0.8.1
-  leaves the id out. `log` carries error id, HTTP status and the session's id: no name, no path, nothing the
+  leaves the id out. After `(object.referenced)` it says what that means, as only somebody outside the
+  module can clear it. `log` carries error id, HTTP status and the session's id: no name, no path, nothing the
   pane host wrote.
 - **`404` from `reportWipe`** means either that the session is gone (reported before) or that the
   kernel refused the deletion and hides it. The drone reads the session again: gone, it is done;
@@ -627,14 +632,19 @@ catalog of `tasks`.
 deletes. Tasks 0.8 keeps types of its own at a task: `tasks:Open` while it is open or has a role,
 `tasks:Escalation` once it is escalated. The module's carrier has no right on them, and its profile
 cannot name them, because tasks 0.7 does not know them. Where the module deletes an object
-(`reportWipe`, `removeAgent` and `linkAccount` for an account it made, the upgrade hook), it
+(`reportWipe`, `removeAgent` and `linkAccount` for an account it made, old job objects in the upgrade hook), it
 therefore reads the object first. If a task hangs there, whoever put it there, the same order takes
 it off before the `delete`, and the tasks module takes its own types with it. Unlinked before that are only
 the ends that are data of this task alone (`assignees`, `editor`, `series`, `current`, `concerns`,
-`escalateTo`); a link with another task ends with the object. The agent is held before it is read,
+`escalateTo`). The agent is held before it is read,
 because `syncTasks` may write its task at the same moment. A task with the role of another module
 is one tasks 0.8 lets only that module take off (`422 tasks.part_reserved`): `reportWipe` is refused
-as a whole, and the upgrade hook passes the agent over (`removingInconsistent`).
+as a whole, and the removal ends as a failed one.
+
+**The links with other tasks** are left alone when an object goes. Subtasks are its parts and are deleted with it. Its
+own `parent` stops nothing. An occurrence (`series`) or a series (`current`) elsewhere that points to it
+stops the deletion from kernel 0.13.0-beta.1 on ([References from outside](#references-from-outside)): that
+link is data of the other task, which may lie where the module has no right.
 
 **A deadline at the task.** A person may attach `tasks:Deadline` to any task, the module's too. The type
 requires `tasks:Task`: it does not go with the task by itself, and the kernel refuses an order that
@@ -772,7 +782,7 @@ Errors carry `error_id`, `description`, `hint`, `params`. The module's own:
 | `flotte.not_sponsor` | 404 | `issueCode` by someone other than the account's sponsor; no token ends |
 | `flotte.account_exists`, `flotte.no_account` | 409 | the agent has an account already, or none yet (also from `deliverCode`) |
 | `flotte.foreign_account` | 409 | `issueCode` for an account the module did not make (`params.origin`); its code comes from the tenant administrator or the module that made it |
-| `flotte.account_not_deleted` | 409 | `removeAgent` or `linkAccount`: the kernel, or a hook of another module, refused to delete the account the module made (`params.kernelError` is the error id of that refusal); nothing is changed. A refusal judged only at the end of the order comes after the module's code and arrives as it is, for example `409 integrity.violated` with `cardinality.violated` in `params.violations`, or another module's own error with its `description`, `params` and `hint` (the kernel adds `module`, `op` and `hook`, the refusing hook as `<module>:<operation>`, to `params`); nothing is changed then either, and when it is about the account the way out is the same. Way out: end what holds the account, or [keep it](#keeping-the-account). A refusal of a moment is passed on as it is instead: `409 lock.held` with `mode: delete` and `holders` while someone holds a delete lock on the account or on an assignment that ends with it, `409 order.retry`; then call again. Never for an account of another module or of a tenant administrator: the module does not delete those |
+| `flotte.account_not_deleted` | 409 | `removeAgent` or `linkAccount`: the kernel, or a hook of another module, refused to delete the account the module made (`params.kernelError` is the error id of that refusal); nothing is changed. A refusal judged only at the end of the order comes after the module's code and arrives as it is, for example `409 integrity.violated` with `cardinality.violated` in `params.violations`, or another module's own error with its `description`, `params` and `hint` (the kernel adds `module`, `op` and `hook`, the refusing hook as `<module>:<operation>`, to `params`), or `409 object.referenced` ([References from outside](#references-from-outside)); nothing is changed then either, and when it is about the account the way out is the same. Way out: end what holds the account, or [keep it](#keeping-the-account). A refusal of a moment is passed on as it is instead: `409 lock.held` with `mode: delete` and `holders` while someone holds a delete lock on the account or on an assignment that ends with it, `409 order.retry`; then call again. Never for an account of another module or of a tenant administrator: the module does not delete those |
 | `flotte.not_bound`, `flotte.fleet_retired`, `flotte.fleet_not_running` | 409 | the drone is not the fleet's drone, or the fleet is retired or not running: `requested`, or `stopped` after an upgrade until the drone has registered again (`deliverCode`: also when the fleet has no `sealKey`) |
 | `flotte.drone_outdated` | 409 | the drone is older than the module's protocol: `registerDrone` with a `droneVersion` below 0.5.0 (`params.droneVersion`; `params.needs` is the oldest version taken), or `claimJob` or `reportJob` without `seq`. Nothing is written. The module's drone ends with exit code 5 on it |
 | `flotte.session_running`, `flotte.session_not_running`, `flotte.agent_removed` | 409 | the session or agent cannot do this now (`flotte.session_running` also from `issueCode` without `force`) |
@@ -963,7 +973,8 @@ registers nothing: the agent does that with its own token.
 
 `removeAgent {agent, account: "keep"}` and `linkAccount {agent, account, oldAccount: "keep"}` leave an
 account the module made in place where they otherwise delete it, for example because it is a member of
-a team or has tasks. Deleting takes it out of there, or is refused when the other module needs it. (`linkAccount` names it `oldAccount` because `account` is the new one there.)
+a team or has tasks. Deleting takes it out of there, or is refused when the other module needs it; from kernel
+0.13.0-beta.1 on it is refused as long as anything points to the account ([below](#references-from-outside)). (`linkAccount` names it `oldAccount` because `account` is the new one there.)
 
 - In the same operation every token of the account and its open code end, and the account is switched
   off. When either fails, nothing of the operation stays.
@@ -984,6 +995,29 @@ a team or has tasks. Deleting takes it out of there, or is refused when the othe
 i3cm op flotte removeAgent --param agent=<agent> --param account=keep
 i3cm op flotte linkAccount --param agent=<agent> --param account=<new account> --param oldAccount=keep
 ```
+
+## References from outside
+
+Up to kernel 0.13.0-alpha.4 a reference ends with the object it points to. From 0.13.0-beta.1 on it protects that
+object: the kernel refuses an order that deletes something while a live object outside of what the order deletes still
+points to it, with `409 object.referenced`. It looks at the end of the order, after the module's code, so the module
+cannot catch the refusal: the whole operation is undone and the caller gets the kernel's error. `params` names the
+references whose holder the caller may read (`blockers`, each `{object, type, field, target}` and `transaction` when it
+is pending; at most 100), their number (`total`), whether there are others (`more_hidden`) and whether a person's own
+settings are among them (`hidden_settings`). `GET /v1/objects/{id}/blockers` lists them for whoever may delete the object.
+
+| Deleted by | What may point there from outside | What happens |
+|---|---|---|
+| `reportWipe`: snapshot, session, agent, room | `concerns` of a task elsewhere, `series` and `current` of an occurrence or a series of the task at the agent, any reference of another module | the attempt fails with `module refused the report (object.referenced)`; after five it stands in the failure list, and "Try again" goes through once the reference is ended |
+| `removeAgent`, `linkAccount`: the account the module made | `assignees`, `editor`, `escalateTo` and `concerns` of a task, a membership in another module | nothing is changed; end the reference, or [keep the account](#keeping-the-account) |
+| the upgrade hook: job objects of 0.4 | any of these | the upgrade ends, nothing is changed |
+| a tenant administrator: an account | `Fleet.drone`, `Agent.account`, `Session.account`, and `assignees` of the module's tasks | refused: [let go of it here first](../tenant-admin/module.md#deleting-an-account-that-flotte-uses) |
+
+The references among snapshot, session and agent do not count, as they go together, and neither do the subtasks of a
+task at one of them. `removeAgent` and `linkAccount` unlink `Agent.account` and `Session.account` in the same operation.
+
+The module does not ask beforehand (the kernel's function `blockers`): a component that imports it would not load on a
+kernel without it, and this version runs on both.
 
 ## Delivering a code
 
@@ -1063,14 +1097,17 @@ shows an account, so normally none.
 
 1. Every object that carries `flotte:Job` and is not a session is deleted: the job objects of
    0.4. Nothing is carried over. This is required, not tidying: `flotte:Job` now needs a session
-   as its host, and the kernel would report the old objects as unmet for good.
+   as its host, and the kernel would report the old objects as unmet for good. From kernel 0.13.0-beta.1 on a
+   reference from outside to one of them ends the upgrade with `object.referenced`, which names it, and nothing is
+   changed: end that reference and upgrade again.
 2. What the old jobs leave is settled as the schedule would have settled it, only where the
    session carries no job part yet: a session `starting` is set `stopped`; an agent at
    `enroll: delivered` becomes `failed` with
    `drone_timeout`, its sealed code goes. Then every agent being removed gets its removal:
-   - a job `wipe` that is `done`: the agent is deleted, as `reportWipe` would;
-   - a job `wipe` in any other state: `flotte:WipeJob` takes its place, with `wipeRequestedAt` and
-     `wipeRequester` from the job;
+   - a job `wipe`: `flotte:WipeJob` takes its place, with `wipeRequestedAt` and `wipeRequester` from
+     the job, also when it is `done`. The drone then asks the pane host again, which no longer knows
+     the agent, and reports the removal. The hook deletes no agent itself: a refusal the kernel gives at the
+     end of the order would end the whole upgrade, while a refused report stands in the failure list;
    - any other job, or none: a job under way ends as `expired`, and `flotte:WipeJob` is attached
      with the time of the upgrade and no requester;
    - `flotte:WipeJob` hangs there already: nothing is written, in step 4 neither. The texts of step 4
@@ -1089,12 +1126,11 @@ shows an account, so normally none.
 5. No task is attached here; the first runs of the task schedules do that.
 
 The answer names the counts over all sections: `{deletedJobs, sessionsStopped, enrolmentsFailed,
-agentsRemoved, wipesMoved, wipesAdded, fleetsStopped, accountIdsMoved, removingWithoutSession,
+wipesMoved, wipesAdded, fleetsStopped, accountIdsMoved, removingWithoutSession,
 removingInconsistent}`.
 `removingWithoutSession` counts agents being removed that have no session; there should be none,
 and nothing is written for them. `removingInconsistent` counts those passed over because session,
-fleet or room is not as the module built it, or because the home is gone and the room holds an
-assignment the module cannot end or an object carries a task of another module; an error of the kernel (a conflict, a time limit) still ends the
+fleet or room is not as the module built it; an error of the kernel (a conflict, a time limit) still ends the
 upgrade. `Fleet.requestedAt`, `Fleet.boundBy` and `Agent.codeAt` stay empty on what was
 made before 0.5.0: an empty `requestedAt` counts as older than 24 hours, an empty `codeAt` as
 older than 60 minutes, and a task at such a fleet names no assignee until `bindDrone` is called
