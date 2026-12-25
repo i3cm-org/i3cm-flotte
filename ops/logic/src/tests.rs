@@ -3858,6 +3858,34 @@ fn a_kept_account_names_only_the_assignments_the_caller_reads() {
     assert_eq!(r["moreForeignAssignments"], json!(false));
 }
 
+/// What the account still holds is looked up after it was kept: when that fails, the removal goes on
+/// and the answer says that there may be more.
+#[test]
+fn a_failed_look_at_the_assignments_stops_no_removal() {
+    for list in [false, true] {
+        let t = T::new();
+        let (agent, session, acc, token) = made_agent(&t);
+        let room = t.k.w.borrow().objs[&session].rooms[0].clone();
+        t.k.assign("test:assignmentReader", &t.admin, "root");
+        let by_hand = t.k.assign("test:tenantAdmin", &acc, &room);
+        let what = if list {
+            "all of base:Assignment".into()
+        } else {
+            by_hand
+        };
+        t.k.w
+            .borrow_mut()
+            .unreadable
+            .insert(what, "db.trouble".into());
+        let p = json!({ "agent": agent, "account": "keep" });
+        let r = ok(t.k.call(&t.admin, "removeAgent", p, Via::Request));
+        assert_eq!(r["accountKept"], json!(acc), "{list}");
+        assert_eq!(r["foreignAssignments"], json!([]));
+        assert_eq!(r["moreForeignAssignments"], json!(true));
+        assert!(!powers(&t, &acc, &token, &room).0);
+    }
+}
+
 /// `linkAccount` with `oldAccount: "keep"`: the new account is bound, the module's earlier one is
 /// switched off with its tokens ended, and what it holds at the agent's room is told.
 #[test]

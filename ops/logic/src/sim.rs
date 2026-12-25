@@ -2333,7 +2333,10 @@ impl Host for View<'_> {
     }
     fn query(&self, t: &str, filter: &Value) -> Result<Value, String> {
         self.w.slow(self.w.read_delay);
-        if let Some(e) = self.w.unreadable.get(t) {
+        // tests: every query of a type fails, or only the list of all its objects
+        let all = filter["where"].is_null().then(|| format!("all of {t}"));
+        let all = all.and_then(|all| self.w.unreadable.get(&all));
+        if let Some(e) = self.w.unreadable.get(t).or(all) {
             return Err(err(e, 409));
         }
         query(self.w, &self.me, t, filter)

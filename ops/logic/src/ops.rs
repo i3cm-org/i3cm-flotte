@@ -1139,18 +1139,19 @@ fn keep_module_account(sys: &dyn Host, account: &str) -> Result<bool, String> {
 /// Writes into an answer that `account` was kept, and what it still holds at the agent's room
 /// through profiles that are not the module's. Such an assignment stays (the module may not end it)
 /// and later stops the deletion of the room. Named are those the caller reads; of the others only
-/// that there are more.
-fn tell_kept(
-    r: &mut Value,
-    caller: &dyn Host,
-    sys: &dyn Host,
-    account: &str,
-    room: &str,
-) -> Result<(), String> {
-    let (mut named, mut more) = (Vec::new(), false);
-    for a in foreign_assignments_at(sys, room)? {
-        if !refs(&sys.get(&a)?, "holder").iter().any(|h| h == account) {
-            continue;
+/// that there are more. The account is kept by now: what cannot be looked up aborts nothing, it is told
+/// as if there were more.
+fn tell_kept(r: &mut Value, caller: &dyn Host, sys: &dyn Host, account: &str, room: &str) {
+    let found = foreign_assignments_at(sys, room);
+    let (mut named, mut more) = (Vec::new(), found.is_err());
+    for a in found.unwrap_or_default() {
+        match sys.get(&a) {
+            Ok(x) if !refs(&x, "holder").iter().any(|h| h == account) => continue,
+            Ok(_) => {}
+            Err(_) => {
+                more = true;
+                continue;
+            }
         }
         match caller.get(&a) {
             Ok(x) => named.push(json!({
@@ -1162,7 +1163,6 @@ fn tell_kept(
     r["accountKept"] = json!(account);
     r["foreignAssignments"] = json!(named);
     r["moreForeignAssignments"] = json!(more);
-    Ok(())
 }
 
 /// The error of a refused deletion of the module's account. Passed on as they are: `agent.not_found`,
@@ -1661,7 +1661,7 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
         if !keep {
             delete_module_account(sys, &o)?;
         } else if keep_module_account(sys, &o)? {
-            tell_kept(&mut r, caller, sys, &o, &ctx.agent_room)?;
+            tell_kept(&mut r, caller, sys, &o, &ctx.agent_room);
         }
     }
     Ok(r)
@@ -1880,7 +1880,7 @@ pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
         if !keep {
             delete_module_account(sys, &a)?;
         } else if keep_module_account(sys, &a)? {
-            tell_kept(&mut r, caller, sys, &a, &ctx.agent_room)?;
+            tell_kept(&mut r, caller, sys, &a, &ctx.agent_room);
         }
     }
     Ok(r)

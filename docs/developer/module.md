@@ -924,8 +924,8 @@ a team or has tasks. (`linkAccount` names it `oldAccount` because `account` is t
 - `accountKept` is the id of the kept account, else `null`. With it come `foreignAssignments`, a list of
   `{assignment, profile}`, and `moreForeignAssignments`. They name the assignments the account holds at
   the agent's room that are not of a profile of the module, read with the caller's own rights;
-  `moreForeignAssignments: true` says that there are some the caller cannot read, without telling
-  which. They stay. When the room goes, the kernel ends them only if the module holds what they give;
+  `moreForeignAssignments: true` says, without telling which, that there are some the caller cannot
+  read, or that the module could not look them up; that never stops the operation. They stay. When the room goes, the kernel ends them only if the module holds what they give;
   otherwise the removal ends as a failed one ([Removing an agent](#removing-an-agent)).
 - Any other value of the parameter is refused with `flotte.bad_parameters` before anything is written.
   Calling `removeAgent` again for an agent being removed changes nothing, whatever it names.
