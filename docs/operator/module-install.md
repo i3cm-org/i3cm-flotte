@@ -11,6 +11,7 @@ it writes anything. The tag v0.13.0-alpha.2 follows.
 | Kernel | What `module install` does with flotte 0.8.0 |
 |---|---|
 | 0.13.0-alpha.2 or later | installs it. A kernel that lacks a feature refuses it: `module.kernel_feature_missing`, with the name of the feature. Code that does not fit the kernel is refused with `module.code_mismatch` |
+| a build between 0.13.0-alpha.1 and 0.13.0-alpha.2 that already reads pre-releases | refuses it: `module.kernel_too_old`. Such a build still calls itself 0.13.0-alpha.1, so it is too old even when `features` names both features. An earlier build answers as the next row says |
 | 0.12.2 to 0.13.0-alpha.1 | refuses it: `module.bad_part`, "names its smallest kernel version as "0.13.0-alpha.2", not as MAJOR.MINOR.PATCH". These kernels cannot read a version with a pre-release; the package is sound, the kernel is too old |
 | before 0.12.2 | **checks nothing.** The installation ends with exit status 0, and the kernel does not start any more. Never install it there |
 
@@ -59,10 +60,25 @@ A refused installation changes nothing: the version installed before goes on run
 
 Whoever goes back to an older kernel leaves flotte 0.8.0 in the modules directory. A kernel from
 0.12.2 on then starts without the module, and without any module that requires it. The log says so,
-and `GET /v1/modules` lists it with `"loaded": false` and `loadError`: `module.bad_part` up to
-0.13.0-alpha.1, `module.kernel_too_old`, `module.kernel_feature_missing` or `module.code_mismatch`
-from 0.13.0-alpha.2 on. The data stay. Go back to the newer kernel, or install a version of the
-module made for this one, and restart the kernel.
+and `GET /v1/modules` lists it with `"loaded": false` and a `loadError`:
+
+| Kernel | `loadError` |
+|---|---|
+| 0.12.2 to 0.13.0-alpha.1 | `module.bad_part` |
+| a build between 0.13.0-alpha.1 and 0.13.0-alpha.2 that already reads pre-releases | `module.kernel_too_old` |
+| 0.13.0-alpha.2 or later | `module.kernel_feature_missing` when it lacks a feature, `module.code_mismatch` when the code does not fit |
+
+The data stay. Go back to the newer kernel, or install a version of the module made for this one, and
+restart the kernel.
+
+**Back to kernel 0.13.0-alpha.1:** the kernel starts, and flotte 0.8.0 is not loaded
+(`module.bad_part`). flotte 0.7.0 can be installed there again, in the running server's container:
+
+```sh
+i3cm-server module install flotte-0.7.0.tar.gz
+```
+
+After a restart of the kernel flotte 0.7.0 runs with the data of before.
 
 A kernel before 0.12.2 does not start. The last line of its output names the module and what the
 kernel lacks:

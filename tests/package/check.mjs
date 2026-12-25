@@ -6,7 +6,10 @@
 //    the one below: these rights, nothing included, not a guardian, no other field. The kernel
 //    assigns it to agent accounts other modules made, at their sponsor's request; widening it
 //    widens every such agent at once, so a change here needs a deliberate change of this list.
-// 3. The browser code: every .js file is reached from the one the frame loads, and every element of
+// 3. The package names the kernel it needs: `minKernel` and `kernelFeatures` in module.json are
+//    exactly the ones below. An older kernel refuses the package by them alone; without them it
+//    would install code it cannot run.
+// 4. The browser code: every .js file is reached from the one the frame loads, and every element of
 //    the module is defined there (browser.mjs).
 import path from "node:path";
 import { packed } from "./packed.mjs";
@@ -19,6 +22,7 @@ const AGENT_PROFILE = {
   includes: [],
   guardian: false,
 };
+const NEEDS = { minKernel: "0.13.0-alpha.2", kernelFeatures: ["module-transactions", "pane-typed"] };
 // a stable form for the comparison: keys sorted, lists of words sorted
 const canon = (v) =>
   Array.isArray(v) ? (v.every((x) => typeof x === "string") ? [...v].sort() : v.map(canon))
@@ -42,7 +46,14 @@ for (const { file: f, entries, signed } of packages) {
   console.log(`${f}: ${entries.size} files, none of the test module`);
   if (entries.has("module.json")) {
     profileSeen = true;
-    const profiles = JSON.parse(entries.get("module.json").toString("utf8")).modules?.[0]?.profiles ?? [];
+    const module = JSON.parse(entries.get("module.json").toString("utf8")).modules?.[0];
+    for (const [name, want] of Object.entries(NEEDS)) {
+      const is = module?.[name];
+      if (JSON.stringify(canon(is)) !== JSON.stringify(canon(want)))
+        fail(`${f}: ${name} is ${JSON.stringify(is)}, expected ${JSON.stringify(want)}`);
+      else console.log(`${name}: ${JSON.stringify(is)}`);
+    }
+    const profiles = module?.profiles ?? [];
     const agent = profiles.filter((x) => x.name === AGENT_PROFILE.name);
     if (agent.length !== 1) fail(`${f}: ${agent.length} profiles ${AGENT_PROFILE.name}`);
     else if (JSON.stringify(canon(agent[0])) !== JSON.stringify(canon(AGENT_PROFILE)))

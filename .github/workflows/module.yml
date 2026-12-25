@@ -183,8 +183,9 @@ jobs:
 
   package:
     # The package as the release packs it carries nothing of the test modules under tests/, every
-    # file of its browser code is loaded by a page and every element defined there, and the
-    # rights of the profile flotte:agent are exactly the listed ones (tests/package/check.mjs).
+    # file of its browser code is loaded by a page and every element defined there, it names the
+    # kernel and the features it needs, and the rights of the profile flotte:agent are exactly the
+    # listed ones (tests/package/check.mjs).
     name: package
     # public repository: GitHub-hosted runners only, never the self-hosted ones
     runs-on: ubuntu-latest

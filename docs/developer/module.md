@@ -725,7 +725,7 @@ that pass through the module keep theirs (`403 agent.token_required`, for exampl
 | `tests/e2e/` | drone, pane host and kernel mock together |
 | `tests/ui/` | component tests of the pages under `node --test`, against the browser code as the package carries it |
 | `tests/seal.py`, `tests/vectors/seal.json` | sealing a code as the page does, and the shared test vector of the format |
-| `tests/package/check.mjs` | checks of the package: nothing of the test modules in it, every file of the browser code loaded by a page, and the rights of `flotte:agent` |
+| `tests/package/check.mjs` | checks of the package: nothing of the test modules in it, every file of the browser code loaded by a page, the kernel it needs (`minKernel`, `kernelFeatures`), and the rights of `flotte:agent` |
 | `tests/catalog/check.mjs` | the module's writes of `tasks:Task` against the pinned catalog of `tasks` |
 | `tests/modules/otheragents/` | a test module that makes agent accounts of another module; never in the package |
 
@@ -740,8 +740,8 @@ alongside. The job `catalog` builds the catalog with `tasks`
 and checks that the module's writes of `tasks:Task` name exactly the attributes and ends of that
 pinned catalog (`tests/catalog/check.mjs`). The job `package` packs the module as the release
 does and fails if the package carries any file of `tests/modules/` or names the test module, if it
-carries browser code no page loads or uses an element of the module that no loaded code defines, and
-if the profile `flotte:agent` holds anything but `read` and `write` on `flotte:Session` at the room
+carries browser code no page loads or uses an element of the module that no loaded code defines, if
+`minKernel` or `kernelFeatures` in its `module.json` are not the ones the check lists, and if the profile `flotte:agent` holds anything but `read` and `write` on `flotte:Session` at the room
 `flotte`. The kernel checks a sponsor's consent only when the profile is assigned: a wider
 `flotte:agent` would widen every agent that holds it at once, so changing it needs a deliberate
 change of that list. A release runs only once every job has passed.
