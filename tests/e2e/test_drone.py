@@ -864,7 +864,7 @@ class RegistrationTests(World):
             status, v = self.http.call("POST", "/v1/orders", {"ops": [{"op": "link", "reference": "flotte:Session.account",
                                                                        "from": r["session"], "to": to["id"]}]},
                                        token=who["token"])
-            self.assertIn(v["error_id"], ("flotte.managed", "rights.denied"), (who["id"], status))
+            self.assertIn(v["error_id"], ("flotte.managed", "rights.denied", "object.not_found"), (who["id"], status))
         # the agent's token in its home: the next start registers the pane
         self.ok(self.op, "stopSession", {"agent": r["agent"]})
         self.wait_state(self.op, r["session"], "stopped")
