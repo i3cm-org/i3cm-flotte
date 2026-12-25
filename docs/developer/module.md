@@ -457,7 +457,8 @@ a run ten seconds; the code is `ops/logic/src/units.rs`, with its times in one p
 - `lock.held`, `order.retry`, `version.changed` and `tenant.busy` defer the unit. `server.busy` and
   `tx.too_many` end the run without an error. A unit whose own object
   (the session, else the agent or fleet) was deleted between the list and the lock is done with: the
-  kernel refuses that lock with `rights.denied`, and the object can no longer be read. Every other
+  kernel refuses that lock with `rights.denied` (in an order it says `object.not_found`; the run takes
+  either), and the object can no longer be read. Every other
   error is a failure of that unit: `rights.denied` while its own object can still be read, for example,
   or another object of the unit, such as the session's fleet, that is out of reach.
 - After every error the run rolls the transaction back, also after `end`: an end that runs into a
@@ -664,7 +665,7 @@ Errors carry `error_id`, `description`, `hint`, `params`. The module's own:
 | `flotte.not_sponsor` | 404 | `issueCode` by someone other than the account's sponsor; no token ends |
 | `flotte.account_exists`, `flotte.no_account` | 409 | the agent has an account already, or none yet (also from `deliverCode`) |
 | `flotte.foreign_account` | 409 | `issueCode` for an account the module did not make (`params.origin`); its code comes from the tenant administrator or the module that made it |
-| `flotte.account_not_deleted` | 409 | `removeAgent` or `linkAccount`: the kernel refused to delete the account the module made (`params.kernelError`); nothing is changed. Never for an account of another module or of a tenant administrator: the module does not delete those |
+| `flotte.account_not_deleted` | 409 | `removeAgent` or `linkAccount`: the kernel refused to delete the account the module made (`params.kernelError`); nothing is changed. A refusal of a moment is passed on as it is instead: `409 lock.held` with `mode: delete` and `holders` while someone holds a delete lock on the account or on an assignment that ends with it, `409 order.retry`; then call again. Never for an account of another module or of a tenant administrator: the module does not delete those |
 | `flotte.not_bound`, `flotte.fleet_retired`, `flotte.fleet_not_running` | 409 | the drone is not the fleet's drone, or the fleet is retired or not running: `requested`, or `stopped` after an upgrade until the drone has registered again (`deliverCode`: also when the fleet has no `sealKey`) |
 | `flotte.drone_outdated` | 409 | the drone is older than the module's protocol: `registerDrone` with a `droneVersion` below 0.5.0 (`params.droneVersion`; `params.needs` is the oldest version taken), or `claimJob` or `reportJob` without `seq`. Nothing is written. The module's drone ends with exit code 5 on it |
 | `flotte.session_running`, `flotte.session_not_running`, `flotte.agent_removed` | 409 | the session or agent cannot do this now (`flotte.session_running` also from `issueCode` without `force`) |

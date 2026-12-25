@@ -416,10 +416,10 @@ fn a_client_writes_in_a_transaction_with_its_own_rights() {
     let (mine, theirs) = (begin(&p), begin(&q));
     let order = |tx: &str| json!({ "transaction": tx, "ops": ops });
     f.k.w.borrow_mut().busy_rows.clear();
-    assert_eq!(eid(f.k.order(&q, &order(&theirs))), "rights.denied");
+    assert_eq!(eid(f.k.order(&q, &order(&theirs))), "object.not_found");
     assert_eq!(f.state(&theirs), ("aborted", Some("rejected")));
     // p may not read the fleet itself, so not attach to it either
-    assert_eq!(eid(f.k.order(&p, &order(&mine))), "rights.denied");
+    assert_eq!(eid(f.k.order(&p, &order(&mine))), "object.not_found");
     f.k.assign("flotte:viewer", &p, "flotte");
     let mine = begin(&p);
     f.k.order(&p, &order(&mine)).unwrap();

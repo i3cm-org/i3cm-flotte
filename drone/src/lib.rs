@@ -2985,6 +2985,7 @@ mod tests {
             (409, "failure.open", true),
             (409, "failure.not_attached", true),
             (404, "rights.denied", true),
+            (404, "object.not_found", true),
             // the lock ran out: there is none to release
             (409, "lock.held", false),
         ] {
@@ -3017,6 +3018,12 @@ mod tests {
                 vec![LOCKS, REPORT, fail, release, LOCKS],
             ),
             (
+                "the session is still there, something else is not found",
+                (404, "object.not_found"),
+                false,
+                vec![LOCKS, REPORT, fail, release, LOCKS],
+            ),
+            (
                 "any other error",
                 (422, "flotte.managed"),
                 false,
@@ -3043,6 +3050,12 @@ mod tests {
             (
                 "the session cannot be read",
                 (404, "rights.denied"),
+                true,
+                vec![LOCKS, REPORT, LOCKS],
+            ),
+            (
+                "nor found",
+                (404, "object.not_found"),
                 true,
                 vec![LOCKS, REPORT, LOCKS],
             ),

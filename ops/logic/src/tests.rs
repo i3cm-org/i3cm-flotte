@@ -1707,7 +1707,8 @@ fn link_refused(t: &T, who: &str, session: &str, to: &str) {
         who,
         &json!([{ "op": "link", "reference": "flotte:Session.account", "from": session, "to": to }]),
     ));
-    assert!(e == "flotte.managed" || e == "rights.denied", "{who}: {e}");
+    let refusals = ["flotte.managed", "rights.denied", "object.not_found"];
+    assert!(refusals.contains(&e.as_str()), "{who}: {e}");
 }
 
 #[test]
@@ -3208,6 +3209,43 @@ fn an_account_deleted_outside_the_module() {
         json!({ "agent": agent }),
         Via::Request,
     ));
+}
+
+/// Someone's delete lock on an assignment that ends with the account, or with the agent's room, is
+/// a refusal of a moment: `lock.held` as it is, and nothing changed. Once released, it runs.
+#[test]
+fn a_delete_lock_puts_the_removal_off() {
+    let t = T::new();
+    let (agent, session, acc, token) = made_agent(&t);
+    let outside = t.k.assign("flotte:viewer", &acc, &t.fleet_room);
+    let hold = |id: &str| t.k.w.borrow_mut().delete_locks = [id.to_string()].into();
+    let remove = || {
+        let agent = json!({ "agent": agent });
+        t.k.call(&t.admin, "removeAgent", agent, Via::Request)
+    };
+    hold(&outside);
+    let e = remove().unwrap_err();
+    assert_eq!(
+        (error_id(&e).as_str(), params(&e)["mode"].clone()),
+        ("lock.held", json!("delete"))
+    );
+    assert_eq!(t.k.token_account(&token), Some(acc.clone()));
+    assert!(!t.k.w.borrow().is(&session, WIPE));
+    t.k.w.borrow_mut().delete_locks.clear();
+    ok(remove());
+    assert!(!t.k.w.borrow().objs.contains_key(&acc));
+    // the report of the removal: the room ends an assignment somebody made by hand
+    let room = t.k.w.borrow().objs[&session].rooms[0].clone();
+    let by_hand = t.k.assign("flotte:paneViewer", &t.op, &room);
+    let (lock, due) = lock_wipe(&t.k, &t.drone).unwrap();
+    assert_eq!(due, session);
+    hold(&by_hand);
+    let report = || report_wipe(&t.k, &t.drone, &lock, &session);
+    assert_eq!(eid(report()), "lock.held");
+    assert!(t.k.w.borrow().objs.contains_key(&session));
+    t.k.w.borrow_mut().delete_locks.clear();
+    ok(report());
+    assert!(!t.k.w.borrow().objs.contains_key(&by_hand));
 }
 
 /// `linkAccount` deletes an earlier account of the module once the new one is bound; when that
@@ -9282,6 +9320,45 @@ fn ending_links_needs_read_and_an_empty_end_changes_nothing() {
     t.k.w.borrow_mut().unseen.insert(t.session.clone());
     assert_eq!(eid(unlink(&carrier, "account")), "object.not_found");
     assert_eq!(eid(unlink(&carrier, "agent")), "object.not_found");
+}
+
+/// What the caller cannot read answers as an unknown id does, whatever the operation, before the
+/// module's hook and the state of the object could tell anything.
+#[test]
+fn what_cannot_be_read_is_not_found() {
+    let t = T::new();
+    let nobody = t.k.person("nobody");
+    let unknown = "0190a0b0-0000-7000-8000-0000000000ff";
+    for id in [t.session.as_str(), unknown] {
+        for op in [
+            json!({ "op": "update", "id": id, "types": { "flotte:Session": { "state": "x" } } }),
+            json!({ "op": "attach", "id": id, "type": "flotte:Job", "values": {} }),
+            json!({ "op": "detach", "id": id, "type": "flotte:Job" }),
+            json!({ "op": "delete", "id": id }),
+            json!({ "op": "unlink", "id": id, "end": "account" }),
+            json!({ "op": "link", "reference": "flotte:Session.account", "from": id, "to": nobody }),
+        ] {
+            let e = t.k.order(&nobody, &json!([op])).unwrap_err();
+            assert_eq!(error_id(&e), "object.not_found", "{op}");
+            assert_eq!(params(&e)["id"], json!(id));
+        }
+    }
+    // a link: both ends, but not the caller's own account
+    t.k.assign("flotte:agent", &nobody, &t.agent_room());
+    let link = |to: &str| {
+        let op = json!([{ "op": "link", "reference": "flotte:Session.account", "from": t.session, "to": to }]);
+        eid(t.k.order(&nobody, &op))
+    };
+    assert_eq!(link(&t.op), "object.not_found");
+    assert_eq!(link(&nobody), "flotte.managed");
+    // the carrier is told no more
+    let carrier = t.k.w.borrow().carrier.clone();
+    t.k.w.borrow_mut().unseen.insert(t.agent.clone());
+    let ops = json!([{ "op": "attach", "id": t.agent, "type": "tasks:Task", "values": {} }]);
+    assert_eq!(
+        eid(t.k.w.borrow_mut().apply(&carrier, &ops)),
+        "object.not_found"
+    );
 }
 
 /// The module ends links as its carrier only. No profile writes a type without reading it, so

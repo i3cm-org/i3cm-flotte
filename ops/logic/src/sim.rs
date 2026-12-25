@@ -600,6 +600,11 @@ pub struct World {
     pub busy_rows: BTreeSet<String>,
     /// tests: the same, but only the end of a transaction meets the other order
     pub busy_ends: BTreeSet<String>,
+    /// tests: objects under a delete lock of someone else: neither they nor what they end with goes
+    pub delete_locks: BTreeSet<String>,
+    /// tests: `transaction-lock` too answers `object.not_found` for what the caller cannot read, as
+    /// orders do
+    pub lock_not_found: bool,
     /// tests: no slot for side requests of module code comes free
     pub no_slot: bool,
     /// tests: milliseconds each side request of module code takes
@@ -1132,6 +1137,10 @@ impl World {
             };
             let kind = s("op");
             let id = self.resolve(&s("id"));
+            if account != KERNEL {
+                let (from, to) = (self.resolve(&s("from")), self.resolve(&s("to")));
+                self.check_visible(account, op, [&id, &from, &to])?;
+            }
             // the types the operation writes: the hook of each runs
             let written: Vec<String> = match kind.as_str() {
                 "create" => op["types"]
@@ -1389,10 +1398,6 @@ impl World {
                 "unlink" => {
                     let end = s("end");
                     let target = op.get("target").and_then(Value::as_str).map(String::from);
-                    // who cannot read the object does not find it, whatever stands at the end
-                    if account != KERNEL && !self.reads(account, &id) {
-                        return Err(err("object.not_found", 404));
-                    }
                     let ended = |l: &Link| {
                         let mine = (l.from == id && forward(&l.reference) == end)
                             || (l.to == id && reverse(&l.reference) == end);
@@ -1427,6 +1432,9 @@ impl World {
                     let mut ends = vec![id.clone()];
                     if self.is(&id, "base:Room") {
                         ends.extend(self.room_ends(account, &id)?);
+                    }
+                    for x in &ends {
+                        self.check_delete_lock(x)?;
                     }
                     if self.delegated && ends.iter().any(|x| self.is(x, "base:Assignment")) {
                         return Err(delegated_refusal("base:Assignment"));
@@ -1896,6 +1904,31 @@ impl World {
     /// and may end assignments only there: an account outside that tree, or one that holds an
     /// assignment outside it, is refused (`rights.denied`), and the order aborts. Others delete
     /// accounts only as a tenant administrator ([`Kernel::delete_as_admin`]).
+    /// Every operation on an existing object first needs read on it, a link at both ends:
+    /// `object.not_found` as for an unknown id, before the hooks, the rights and the state of the
+    /// object. Not at the account an assignment is for, nor at the caller's own account; what the
+    /// order made counts as read. Not modelled: `room.unknown` for a room the caller cannot read.
+    fn check_visible(&self, account: &str, op: &Value, ids: [&str; 3]) -> Result<(), String> {
+        let [id, from, to] = ids;
+        let named = match op["op"].as_str().unwrap_or_default() {
+            "create" => Vec::new(),
+            "link" if op["reference"] == "base:Assignment.holder" || to == account => vec![from],
+            "link" => vec![from, to],
+            _ => vec![id],
+        };
+        let sees = |x: &str| self.reads(account, x) || self.local.values().any(|l| l == x);
+        match named.into_iter().find(|x| !sees(x)) {
+            Some(x) => Err(error(
+                "object.not_found",
+                404,
+                "object not found",
+                "",
+                json!({ "id": x }),
+            )),
+            None => Ok(()),
+        }
+    }
+
     fn delete_account_checked(&mut self, account: &str, id: &str) -> Result<(), String> {
         if account != self.carrier {
             return Err(err("rights.denied", 404));
@@ -1912,6 +1945,9 @@ impl World {
             return Err(err("rights.denied", 404));
         }
         self.check_referenced(id)?;
+        for (a, _, _) in self.assignments(id) {
+            self.check_delete_lock(&a)?;
+        }
         self.delete_account(id);
         Ok(())
     }
@@ -2450,6 +2486,7 @@ fn delegated_refusal(t: &str) -> String {
 fn allowed(w: &World, caller: &str, list: &[Value]) -> Result<(), String> {
     for op in list {
         let s = |k: &str| op.get(k).and_then(Value::as_str).unwrap_or_default();
+        w.check_visible(caller, op, [s("id"), s("from"), s("to")])?;
         let rooms = |id: &str| w.objs.get(id).map(|o| o.rooms.clone()).unwrap_or_default();
         let allowed = match s("op") {
             // write on the declaring type at the datum end; read at the lookup end, or
@@ -2473,10 +2510,6 @@ fn allowed(w: &World, caller: &str, list: &[Value]) -> Result<(), String> {
                 t.keys()
                     .all(|t| w.may(caller, s("id"), &format!("write@{t}")))
             }),
-            // by its end: the object must be readable, also where nothing stands at the end
-            "unlink" if !w.reads(caller, s("id")) => {
-                return Err(err("object.not_found", 404));
-            }
             "unlink" => w
                 .end_reference(s("id"), s("end"))
                 .is_some_and(|r| w.may(caller, s("id"), &format!("write@{}", ref_type(r)))),

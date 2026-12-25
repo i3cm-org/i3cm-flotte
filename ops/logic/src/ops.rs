@@ -890,10 +890,12 @@ fn delete_module_account(sys: &dyn Host, account: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The error of a refused deletion of the module's account; `agent.not_found` is passed on as it is.
+/// The error of a refused deletion of the module's account. Passed on as they are: `agent.not_found`,
+/// and what passes by itself, such as someone's delete lock on the account or on an assignment that
+/// ends with it (`lock.held`): nobody has to end anything, and the caller repeats the call.
 fn account_not_deleted(account: &str, e: String) -> String {
     let id = error_id(&e);
-    if id == "agent.not_found" {
+    if id == "agent.not_found" || crate::units::passing(&e) {
         return e;
     }
     error(

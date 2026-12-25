@@ -274,12 +274,23 @@ fn an_error_costs_its_unit_alone() {
 /// that is there is a failure, though the kernel refuses the lock with the same words.
 #[test]
 fn a_deleted_object_is_no_failure_and_a_missing_right_is_one() {
+    deleted_or_denied("rights.denied");
+}
+
+/// The same where the kernel says `object.not_found` for what cannot be read, as it does in orders.
+#[test]
+fn a_deleted_object_is_no_failure_whatever_the_kernel_calls_it() {
+    deleted_or_denied("object.not_found");
+}
+
+fn deleted_or_denied(unreadable: &str) {
     let f = f(3);
+    f.k.w.borrow_mut().lock_not_found = unreadable == "object.not_found";
     let r = f.k.module_code(&f.me, |_, h| {
         let tx = id_of(&h.begin_transaction(&json!({}))?);
         let lock = |id: &str| h.transaction_lock(&tx, &json!({ "objects": [id] }));
         let e = lock("0190a0b0-0000-7000-8000-0000000000ff").unwrap_err();
-        assert_eq!(error_id(&e), "rights.denied");
+        assert_eq!(error_id(&e), unreadable);
         h.rollback_transaction(&tx)
     });
     r.unwrap();

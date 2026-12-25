@@ -85,6 +85,12 @@ fn class(e: &str) -> Class {
     }
 }
 
+/// Whether an error only says that someone else was at the object, or that the kernel had no room for
+/// the request: the same call goes through a little later.
+pub fn passing(e: &str) -> bool {
+    class(e) != Class::Failed
+}
+
 /// Reads an object; `None` for one that is not there or that the carrier does not read. Any other
 /// error is one: it says nothing about the object.
 pub fn look(h: &dyn Host, id: &str) -> Result<Option<Value>, String> {
@@ -352,8 +358,8 @@ impl<'a> Run<'a> {
 /// Locks the objects of a unit for the transaction and reads them, all of them. `None`: the unit's
 /// `own` object is gone, and with it what there was to do.
 ///
-/// The kernel refuses the lock of a deleted object with the same `rights.denied` as a missing right.
-/// What tells them apart: the run has just read `own`, so when it can still be read, something else
+/// The kernel refuses the lock of a deleted object with the same `rights.denied` as a missing right
+/// (orders say `object.not_found` for whatever cannot be read; both are taken here). What tells them apart: the run has just read `own`, so when it can still be read, something else
 /// is wrong, and when it cannot, it was deleted (or left the module's rooms, and then no later run
 /// lists it either). Another object of the unit that is refused or cannot be read, such as a
 /// session's fleet, is an error: the unit still has its work to do, and nobody would learn of it.

@@ -339,13 +339,15 @@ impl World {
         ))
     }
 
-    /// An object a transaction links to stays until that transaction ends.
+    /// An object a transaction links to stays until that transaction ends, and one under a delete
+    /// lock of someone else until that is released.
     pub(super) fn check_delete_lock(&self, id: &str) -> Result<(), String> {
         let holders: Vec<String> = self
             .holds(id)
             .into_iter()
             .filter(|h| h.mode == "delete")
             .map(|h| h.holder)
+            .chain(self.delete_locks.get(id).map(|_| "someone".to_string()))
             .collect();
         if holders.is_empty() {
             return Ok(());
@@ -865,7 +867,12 @@ impl World {
             .iter()
             .find(|id| !w.may_lock(&who.account, id, mode))
         {
-            return Err(refused("rights.denied", 404, json!({ "id": id })));
+            let e = if self.lock_not_found && !w.reads(&who.account, id) {
+                "object.not_found"
+            } else {
+                "rights.denied"
+            };
+            return Err(refused(e, 404, json!({ "id": id })));
         }
         self.rows(who, &objects)?;
         let conflict = objects.iter().find_map(|id| {
