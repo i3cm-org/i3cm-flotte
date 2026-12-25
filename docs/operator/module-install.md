@@ -78,7 +78,9 @@ restart the kernel.
 i3cm-server module install flotte-0.7.0.tar.gz
 ```
 
-After a restart of the kernel flotte 0.7.0 runs with the data of before.
+After a restart of the kernel flotte 0.7.0 runs with the data of before. The kernel's log says that the
+version recorded for the module, 0.8.0, is newer than the one installed, and it runs no lifecycle hook.
+That is expected.
 
 A kernel before 0.12.2 does not start. The last line of its output names the module and what the
 kernel lacks:
