@@ -430,6 +430,41 @@ test("manage fleets: a missing right or any other refusal shows no way out", asy
   }
 });
 
+test("a field for an account takes its id only: a login name calls nothing and says so", async () => {
+  const calls = (api, op) => api.calls.filter((c) => c.path === `/v1/modules/flotte/ops/${op}`);
+  const manage = () => fleetsPage({
+    "POST /v1/modules/flotte/ops/overview": { body: { ...overview(agent({ account: null })), canAdmin: true } },
+    "POST /v1/modules/flotte/ops/linkAccount": { body: {} }, "POST /v1/modules/flotte/ops/bindDrone": { body: {} },
+  });
+  const share = () => page({
+    "POST /v1/modules/flotte/ops/overview": { body: overview(agent({ canScreen: true, canShare: true })) },
+    [`GET /v1/agents/${ACC}/pane`]: { body: { text: "x", ageSeconds: 1 } },
+    "POST /v1/modules/flotte/ops/sharePane": { body: {} },
+  });
+  for (const [make, op, label, button, key] of [
+    [manage, "linkAccount", "flotte-ui-agent-account", "link", "account"], [manage, "bindDrone", "flotte-ui-drone-account", "bind", "drone"],
+    [share, "sharePane", "flotte-ui-share-account", "share", "to"],
+  ]) {
+    for (const text of ["", "someone", "drone:fleet-d"]) {
+      const { p, api } = make();
+      await settle(); await settle();
+      if (make === share) { click(find(p, "data-agent", A1)); await settle(); await settle(); }
+      find(p, "aria-label", label).value = text;
+      click(find(p, "data-do", button));
+      await settle(); await settle();
+      assert.equal(calls(api, op).length, 0, `${op} with "${text}"`);
+      assert.match(p.querySelector(".flotte-note").textContent, /flotte-ui-account-id/);
+    }
+    const { p, api } = make();
+    await settle(); await settle();
+    if (make === share) { click(find(p, "data-agent", A1)); await settle(); await settle(); }
+    find(p, "aria-label", label).value = ` ${ACC.toUpperCase()} `;
+    click(find(p, "data-do", button));
+    await settle(); await settle();
+    assert.equal(calls(api, op)[0].body[key], ACC, "in the form the kernel writes ids");
+  }
+});
+
 test("manage fleets: a switched-off account, a registered pane, no warning far from the end", async () => {
   const info = { active: false, tokens: 0, tokenExpires: "2027-03-01T00:00:00.000Z", redeemedAt: null, attemptsAfterUse: 0, lastUsed: null };
   const { p } = fleetsPage({

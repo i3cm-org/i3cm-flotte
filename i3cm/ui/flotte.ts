@@ -533,6 +533,15 @@ abstract class FlottePage extends I3cmElement {
     this.note.replaceChildren(el("strong", {}, this.t("flotte-ui-error")), ": ", text);
   }
 
+  /** Hands the id of an account from a field on. The operations take ids only: the kernel finds no
+   * account by its login name for a caller who may not list accounts, so the page says what it needs
+   * and calls nothing. */
+  protected withAccount(field: HTMLInputElement, run: (id: string) => void): void {
+    const id = (field.value ?? "").trim().toLowerCase();
+    if (ACCOUNT_ID.test(id)) run(id);
+    else this.refused(this.t("flotte-ui-account-id"));
+  }
+
   /** Runs an operation and reads the overview again; `after` may put a notice from the answer into
    * the note. */
   protected async act<T = unknown>(name: string, params: Record<string, unknown>, after?: (answer: T) => void): Promise<void> {
@@ -774,7 +783,7 @@ export class FlotteMain extends FlottePage {
     }
     return el("div", { class: "flotte-share" }, el("h4", {}, this.t("flotte-ui-share")), list,
       el("label", {}, this.t("flotte-ui-share-account"), " ", to), mode,
-      el("button", { type: "button", "data-do": "share", onclick: () => void this.act("sharePane", { agent: a.id, to: to.value.trim(), mode: mode.value }) }, this.t("flotte-ui-share")));
+      el("button", { type: "button", "data-do": "share", onclick: () => this.withAccount(to, (id) => void this.act("sharePane", { agent: a.id, to: id, mode: mode.value })) }, this.t("flotte-ui-share")));
   }
 }
 
@@ -845,7 +854,7 @@ export class FlotteFleets extends FlottePage {
     box.append(
       el("div", { class: "flotte-actions" },
         el("label", {}, this.t("flotte-ui-drone-account"), " ", drone),
-        el("button", { type: "button", "data-do": "bind", onclick: () => void this.act<{ staleWakers?: string[] }>("bindDrone", { fleet: f.id, drone: drone.value.trim() }, (r) => this.staleWakers(r?.staleWakers)) }, this.t("flotte-ui-bind-drone")),
+        el("button", { type: "button", "data-do": "bind", onclick: () => this.withAccount(drone, (id) => void this.act<{ staleWakers?: string[] }>("bindDrone", { fleet: f.id, drone: id }, (r) => this.staleWakers(r?.staleWakers))) }, this.t("flotte-ui-bind-drone")),
         el("button", { type: "button", "data-do": "retire", onclick: () => { if (confirm(this.t("flotte-ui-retire-confirm"))) void this.act("retireFleet", { fleet: f.id }); } }, this.t("flotte-ui-retire"))),
       el("div", { class: "flotte-actions" },
         el("label", {}, this.t("flotte-ui-agent-name"), " ", agentName), profile,
@@ -857,7 +866,7 @@ export class FlotteFleets extends FlottePage {
         ...this.taskMark(a.task),
         a.state === "removing" ? this.removal(a.wipe, d.now) : "",
         a.account ? link(a.account, a.account) : el("span", {}, acct,
-          el("button", { type: "button", "data-do": "link", onclick: () => void this.act<LinkAnswer>("linkAccount", { agent: a.id, account: acct.value.trim() }, (r) => this.linked(r)) }, this.t("flotte-ui-link-account"))),
+          el("button", { type: "button", "data-do": "link", onclick: () => this.withAccount(acct, (id) => void this.act<LinkAnswer>("linkAccount", { agent: a.id, account: id }, (r) => this.linked(r))) }, this.t("flotte-ui-link-account"))),
         a.state === "active" ? el("button", { type: "button", "data-do": "remove", onclick: () => { if (confirm(this.removeQuestion(a))) void this.act<RemoveAnswer>("removeAgent", { agent: a.id }, (r) => this.removed(r)); } }, this.t("flotte-ui-remove")) : "",
         a.state === "active" ? this.accountState(a, d.now) : "",
         a.state === "active" ? this.delivery(f, a) : "",
