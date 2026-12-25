@@ -202,6 +202,11 @@ impl<'a> Run<'a> {
         self.h.now_ms().map_or(i64::MAX, |t| t - self.start)
     }
 
+    /// Whether there is time for a list nothing else waits for.
+    pub fn at_ease(&self) -> bool {
+        self.elapsed() < READ_END_MS / 2
+    }
+
     /// Whether there is time for the single reads an object needs.
     pub fn may_look(&mut self) -> bool {
         let yes = self.elapsed() < READ_END_MS;

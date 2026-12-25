@@ -516,6 +516,35 @@ test("whoever started the session keeps the right as long as it runs: no button 
   assert.equal(api.calls.find((c) => c.path === "/v1/modules/flotte/ops/unsharePane").body.to, READER);
 });
 
+test("a right the session does not name is listed: the module's own with a button, one given by hand without", async () => {
+  const [OWNER, LOST, OLD, HAND] = ["b1", "b2", "b3", "b4"].map((x) => `00000000-0000-4000-8000-0000000000${x}`);
+  const holders = [
+    { mode: "owner", account: OWNER },
+    { mode: "write", account: LOST, recorded: false, byHand: false },
+    { mode: "owner", account: OLD, recorded: false, byHand: false },
+    { mode: "write", account: HAND, recorded: false, byHand: true },
+  ];
+  const { p, api } = page({
+    "POST /v1/modules/flotte/ops/overview": { body: overview(agent({ canScreen: true, canShare: true, session: { ...agent({}).session, holders } })) },
+    [`GET /v1/agents/${ACC}/pane`]: { body: { text: "x", ageSeconds: 1 } },
+    "POST /v1/modules/flotte/ops/unsharePane": { body: {} },
+  });
+  await settle(); await settle();
+  click(find(p, "data-agent", A1));
+  await settle(); await settle();
+  const row = (a) => find(p, "data-holder", a);
+  for (const [a, button] of [[OWNER, false], [LOST, true], [OLD, true], [HAND, false]]) {
+    assert.equal(!!find(row(a), "data-do", "unshare"), button, a);
+    assert.equal(/flotte-ui-holder-by-hand/.test(row(a).textContent), a === HAND, a);
+  }
+  assert.match(row(OLD).textContent, /flotte-ui-mode-owner-left/);
+  click(find(row(LOST), "data-do", "unshare"));
+  await settle(); await settle();
+  assert.equal(api.calls.find((c) => c.path === "/v1/modules/flotte/ops/unsharePane").body.to, LOST);
+  const fs = await import("node:fs");
+  for (const lang of ["en", "de"]) for (const k of ["mode-owner-left", "holder-by-hand"]) assert.match(fs.readFileSync(`i3cm/i18n/${lang}.ftl`, "utf8"), new RegExp(`^flotte-ui-${k} = `, "m"));
+});
+
 test("who may pass the pane on without seeing the screen gets the form; the hint shows only where it helps", async () => {
   for (const [state, canShare, hint] of [["running", false, true], ["stopped", false, false], ["exited", false, false], ["running", true, false]]) {
     const { p } = page({ "POST /v1/modules/flotte/ops/overview": { body: overview(withSession(state, { canShare })) } });

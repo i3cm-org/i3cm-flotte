@@ -238,3 +238,5 @@ flotte-ui-account-id = Enter the id of the account (as in 00000000-0000-4000-800
 flotte-ui-screen-no-right = You have no right to see this agent's screen.
 flotte-ui-screen-ask = Whoever started the session can share it with you.
 flotte-ui-mode-owner = Started the session; ends with it
+flotte-ui-mode-owner-left = Started an earlier session; the right should have ended
+flotte-ui-holder-by-hand = Assigned by hand, not here: only a tenant administrator ends it.

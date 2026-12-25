@@ -72,6 +72,10 @@ both operations answer `flotte.bad_drone` or `flotte.bad_account`, which never s
   read or to write (mode `read` or `write`), and ends the sharing again. Agent accounts cannot
   receive a share. Someone who holds only a pane profile sees the shared session on the page
   "Fleets" in a list of its own, without the fleet.
+- **A pane right given by hand.** The pane profiles are meant for the module alone. When a tenant
+  administrator assigns one by hand at an agent's room, it acts until a tenant administrator ends it:
+  no stop and no end of a share does. The page lists it for tenant administrators at the session,
+  marked as assigned by hand.
 - **The pane needs a registered agent account:** the kernel's pane routes find a session by its
   agent account, and only when the agent made that link itself. Without an account the detail
   says so; without a registration it says "not registered" and shows no pane.
@@ -224,7 +228,7 @@ The module runs three schedules as its own account. The kernel lists them as gen
 
 | Schedule | When | Does |
 |---|---|---|
-| `tick` | every minute | ages jobs, closes what the drone never took or never reported, takes ended jobs off after a day, sees to it that every agent being removed has its removal waiting for the drone, keeps the account marks on agents |
+| `tick` | every minute | ages jobs, closes what the drone never took or never reported, takes ended jobs off after a day, sees to it that every agent being removed has its removal waiting for the drone, keeps the account marks on agents, ends pane rights an earlier version left behind |
 | `syncTasks` | every minute | attaches, updates and takes off the tasks, from what the module itself keeps |
 | `syncAccountTasks` | every hour at minute 30 | the same for agents whose account the module made, with the account's state from the kernel (code tried again, tokens) |
 

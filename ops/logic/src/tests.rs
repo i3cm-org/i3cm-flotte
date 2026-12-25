@@ -9160,7 +9160,7 @@ fn a_busy_session_holds_up_no_other_fleet() {
     let r = ok(t.k.schedule());
     assert_eq!(t.order_count(), count, "at rest nothing is written");
     let zero = json!({ "changed": 0, "detached": 0, "wipesAdded": 0, "accountsGone": 0,
-        "agentsShown": 0, "deferred": 0, "failed": 0, "firstError": null,
+        "agentsShown": 0, "rightsEnded": 0, "deferred": 0, "failed": 0, "firstError": null,
         "noteFailed": 0 });
     assert_eq!(r, zero);
 }
@@ -9844,4 +9844,292 @@ fn an_input_stays_in_versions_and_not_in_the_audit() {
         let flat = guide.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(flat.contains(warning));
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Two operations at once, and assignments the session does not name
+
+/// The profiles of the assignments at a room, with their holders, that `ours` accepts.
+fn rights_at(t: &T, room: &str, profile: &str) -> Vec<(String, String, Value)> {
+    let w = t.k.w.borrow();
+    w.of_type("base:Assignment")
+        .into_iter()
+        .filter(|a| w.objs[a].rooms.iter().any(|r| r == room))
+        .filter(|a| w.attr(a, "profile").as_str().unwrap().starts_with(profile))
+        .map(|a| {
+            let holder = w.targets(&a, "holder")[0].clone();
+            (a.clone(), holder, w.attr(&a, "origin"))
+        })
+        .collect()
+}
+
+/// Every pane right the kernel knows at the agent's room is in `holders`, and the other way round.
+fn all_recorded(t: &T, what: &str) {
+    let mut there: Vec<String> = rights_at(t, &t.agent_room(), "flotte:pane")
+        .into_iter()
+        .map(|(a, _, _)| a)
+        .collect();
+    let session = t.part("flotte:Session");
+    let mut known: Vec<String> = session["holders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h.as_str().unwrap().splitn(3, ':').nth(2).unwrap().into())
+        .collect();
+    there.sort();
+    known.sort();
+    assert_eq!(there, known, "{what}");
+}
+
+/// A call of an operation: who, which, with what.
+type Asked = (String, &'static str, Value);
+
+/// `first` read, then `second` ran as a whole, then `first` writes.
+fn overtaken(t: &T, first: &Asked, second: &Asked) -> Result<Value, String> {
+    let (who, op, p) = second.clone();
+    t.k.w.borrow_mut().between = Some(crate::sim::Between(std::sync::Arc::new(move |k| {
+        ok(k.call(&who, op, p.clone(), Via::Request));
+    })));
+    let r = t.k.call(&first.0, first.1, first.2.clone(), Via::Request);
+    assert!(t.k.w.borrow().between.is_none(), "{} wrote", first.1);
+    r
+}
+
+/// Sharing, ending a share, starting and stopping, each overtaken by each: the later one is refused
+/// and changes nothing, and no right is left that the session does not name.
+#[test]
+fn no_pane_right_escapes_two_operations_at_once() {
+    for state in ["running", "exited"] {
+        for (i, j) in (0..4).flat_map(|i| (0..4).map(move |j| (i, j))) {
+            let t = T::new();
+            t.start(&t.op, REF1);
+            let (friend, writer) = (t.k.person("friend"), t.k.person("writer"));
+            let agent = json!({ "agent": t.agent });
+            let share = |to: &str, mode: &str| {
+                let p = json!({ "agent": t.agent, "to": to, "mode": mode });
+                (t.op.clone(), "sharePane", p)
+            };
+            let (who, op, p) = share(&friend, "write");
+            ok(t.k.call(&who, op, p, Via::Request));
+            if state == "exited" {
+                ok(t.k.call(
+                    &t.drone,
+                    "reportState",
+                    json!({ "session": t.session, "state": state, "paneRef": REF1 }),
+                    Via::Request,
+                ));
+            }
+            let asked: [Asked; 4] = [
+                share(&writer, "write"),
+                (
+                    t.op.clone(),
+                    "unsharePane",
+                    json!({ "agent": t.agent, "to": friend }),
+                ),
+                (t.op.clone(), "stopSession", agent.clone()),
+                (t.op.clone(), "startSession", agent),
+            ];
+            // a running session does not start
+            if state == "running" && (i == 3 || j == 3) {
+                continue;
+            }
+            let what = format!("{state}: {} overtaken by {}", asked[i].1, asked[j].1);
+            let r = overtaken(&t, &asked[i], &asked[j]);
+            assert_eq!(eid(r), "version.changed", "{what}");
+            all_recorded(&t, &what);
+            // asked again it does its work, or says why there is none
+            let (who, op, p) = asked[i].clone();
+            let _ = t.k.call(&who, op, p, Via::Request);
+            all_recorded(&t, &format!("{what}, asked again"));
+            if i == 1 {
+                let left = rights_at(&t, &t.agent_room(), "flotte:pane");
+                assert!(left.iter().all(|(_, h, _)| *h != friend), "{what}");
+            }
+        }
+    }
+}
+
+/// What versions before 0.8.0 could leave: a right the module made that the session does not name.
+fn stray(t: &T, profile: &str, account: &str) -> String {
+    let id = t.k.assign(profile, account, &t.agent_room());
+    let mut w = t.k.w.borrow_mut();
+    let o = w.objs.get_mut(&id).unwrap();
+    o.attrs.insert("origin".into(), json!(crate::ORIGIN));
+    id
+}
+
+/// Start, stop, the end of a share, a new share, the removal and the schedule end the module's own
+/// strays, and never a right someone assigned by hand.
+#[test]
+fn strays_end_and_rights_given_by_hand_stay() {
+    for op in [
+        "startSession",
+        "stopSession",
+        "unsharePane",
+        "sharePane",
+        "removeAgent",
+        "tick",
+    ] {
+        for profile in ["flotte:paneOwner", "flotte:paneWriter", "flotte:paneViewer"] {
+            let t = T::new();
+            t.start(&t.op, REF1);
+            let (lost, admin) = (t.k.person("lost"), t.k.person("chosen"));
+            if op == "startSession" {
+                t.stop(&t.op);
+            }
+            let gone = stray(&t, profile, &lost);
+            let other = t.k.assign("flotte:operator", &lost, &t.agent_room());
+            let hand = t.k.assign(profile, &admin, &t.agent_room());
+            let what = format!("{op} {profile}");
+            if op == "tick" {
+                assert_eq!(ok(t.k.schedule())["rightsEnded"], json!(1), "{what}");
+                let from = t.order_count();
+                assert_eq!(ok(t.k.schedule())["rightsEnded"], json!(0), "{what}");
+                assert!(
+                    t.orders_since(from).is_empty(),
+                    "at rest nothing is written"
+                );
+            } else {
+                let p = match op {
+                    "unsharePane" => json!({ "agent": t.agent, "to": lost }),
+                    "sharePane" => json!({ "agent": t.agent, "to": lost, "mode": "read" }),
+                    _ => json!({ "agent": t.agent }),
+                };
+                let who = if op == "removeAgent" { &t.admin } else { &t.op };
+                let r = ok(t.k.call(who, op, p, Via::Request));
+                assert_eq!(r.get("unchanged"), None, "{what}");
+            }
+            let there = |id: &str| t.k.w.borrow().objs.contains_key(id);
+            assert!(!there(&gone), "{what}");
+            assert!(there(&hand) && there(&other), "{what}");
+        }
+    }
+}
+
+/// Ending a share of someone who also holds a right given by hand says so; the starter's own right
+/// stays; and without anything to end nothing is written.
+#[test]
+fn the_end_of_a_share_names_a_right_given_by_hand() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let friend = t.k.person("friend");
+    let unshare = |to: &str| {
+        let p = json!({ "agent": t.agent, "to": to });
+        ok(t.k.call(&t.op, "unsharePane", p, Via::Request))
+    };
+    let from = t.order_count();
+    assert_eq!(unshare(&t.op)["unchanged"], json!(true));
+    t.k.assign("flotte:paneWriter", &friend, &t.agent_room());
+    let r = unshare(&friend);
+    assert_eq!(
+        (&r["unchanged"], &r["byHand"]),
+        (&json!(true), &json!(true))
+    );
+    assert!(t.orders_since(from).is_empty());
+    let gone = stray(&t, "flotte:paneViewer", &friend);
+    let another = stray(&t, "flotte:paneViewer", &t.k.person("another"));
+    let r = unshare(&friend);
+    assert!(t.k.w.borrow().objs.contains_key(&another), "not asked for");
+    assert_eq!((r.get("unchanged"), &r["byHand"]), (None, &json!(true)));
+    assert!(!t.k.w.borrow().objs.contains_key(&gone));
+    // a stray of the starter goes, the right of the run stays
+    let gone = stray(&t, "flotte:paneWriter", &t.op);
+    unshare(&t.op);
+    assert!(!t.k.w.borrow().objs.contains_key(&gone));
+    ok(t.keys(&t.op, "x"));
+}
+
+/// The schedule ends no share that was recorded after it had looked.
+#[test]
+fn the_schedule_leaves_a_share_recorded_meanwhile() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let friend = t.k.person("friend");
+    let id = stray(&t, "flotte:paneWriter", &friend);
+    let holders = json!({ "holders": [format!("write:{friend}:{id}")] });
+    t.k.w.borrow_mut().meanwhile = Some((t.session.clone(), "flotte:Session", holders));
+    assert_eq!(ok(t.k.schedule())["rightsEnded"], json!(0));
+    assert!(t.k.w.borrow().objs.contains_key(&id));
+}
+
+/// `overview` shows whoever may list assignments the rights the session does not name.
+#[test]
+fn overview_shows_rights_the_session_does_not_name() {
+    let t = T::new();
+    t.start(&t.op, REF1);
+    let (lost, chosen) = (t.k.person("lost"), t.k.person("chosen"));
+    stray(&t, "flotte:paneWriter", &lost);
+    t.k.assign("flotte:paneViewer", &chosen, &t.agent_room());
+    let holders = |who: &str| {
+        let o = ok(t.k.call(who, "overview", json!({}), Via::Request));
+        o["fleets"][0]["agents"][0]["session"]["holders"].clone()
+    };
+    let owner = json!({ "mode": "owner", "account": t.op });
+    assert_eq!(
+        holders(&t.op),
+        json!([owner]),
+        "the starter lists no assignments"
+    );
+    let tenant = t.k.person("tenant-admin");
+    t.k.assign("test:tenantAdmin", &tenant, "root");
+    let seen = holders(&tenant);
+    let seen = seen.as_array().unwrap();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert_eq!(seen[0], owner);
+    for (mode, account, by_hand) in [("write", &lost, false), ("read", &chosen, true)] {
+        let x = json!({ "mode": mode, "account": account, "recorded": false, "byHand": by_hand });
+        assert!(seen.contains(&x), "{seen:?}");
+    }
+}
+
+/// The other assignments the module keeps an id of: the drone's at the fleet and the agent account's
+/// at the agent's room. Two bindings at once leave one, and two agents added at once two slots.
+#[test]
+fn two_bindings_at_once_leave_one_assignment() {
+    let t = T::new();
+    let ask = |op: &'static str, p: Value| -> Asked { (t.admin.clone(), op, p) };
+    let bind = |d: &str| ask("bindDrone", json!({ "fleet": t.fleet, "drone": d }));
+    let (d1, d2) = (t.k.drone_account("d1"), t.k.drone_account("d2"));
+    assert_eq!(
+        eid(overtaken(&t, &bind(&d1), &bind(&d2))),
+        "version.changed"
+    );
+    let left = rights_at(&t, &t.fleet_room, "flotte:drone");
+    assert_eq!((left.len(), &left[0].1), (1, &d2));
+    // accounts
+    let (a1, a2) = (t.k.agent_account("a1"), t.k.agent_account("a2"));
+    let link = |a: &str| ask("linkAccount", json!({ "agent": t.agent, "account": a }));
+    assert_eq!(
+        eid(overtaken(&t, &link(&a1), &link(&a2))),
+        "version.changed"
+    );
+    let left = rights_at(&t, &t.agent_room(), "flotte:agent");
+    assert_eq!((left.len(), &left[0].1), (1, &a2));
+    // agents: names of their own, one free slot after the other
+    let add = |n: &str| {
+        let p = json!({ "fleet": t.fleet, "name": n, "profile": "shell" });
+        ask("addAgent", p)
+    };
+    assert_eq!(
+        eid(overtaken(&t, &add("one"), &add("two"))),
+        "version.changed"
+    );
+    let (who, op, p) = add("one");
+    let one = ok(t.k.call(&who, op, p, Via::Request));
+    let (agent, room) = (s(&one, "agent"), s(&one, "room"));
+    assert_eq!(one["slot"], json!(2), "0 and 1 are taken");
+    // an account of the module's own
+    let make = ask("createAccount", json!({ "agent": agent }));
+    assert_eq!(eid(overtaken(&t, &make, &make)), "version.changed");
+    assert_eq!(rights_at(&t, &room, "flotte:agent").len(), 1);
+    // a fleet retired while a drone is bound
+    let p = json!({ "name": "empty" });
+    let r = ok(t.k.call(&t.admin, "createFleet", p, Via::Request));
+    let (fleet, room) = (s(&r, "fleet"), s(&r, "room"));
+    let retire = ask("retireFleet", json!({ "fleet": fleet }));
+    let bind = ask("bindDrone", json!({ "fleet": fleet, "drone": d1 }));
+    assert_eq!(eid(overtaken(&t, &retire, &bind)), "version.changed");
+    let (who, op, p) = retire;
+    ok(t.k.call(&who, op, p, Via::Request));
+    assert_eq!(rights_at(&t, &room, "flotte:drone").len(), 0);
 }

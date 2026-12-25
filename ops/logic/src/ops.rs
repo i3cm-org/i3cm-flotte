@@ -378,9 +378,18 @@ fn write_job(
 /// when another job came in between, the kernel refuses it (`version.changed`) and nothing is
 /// overwritten unseen.
 fn order_at_session(sys: &dyn Host, ctx: &Ctx, ops: &[Value]) -> Result<Value, String> {
+    order_at(sys, &ctx.session, ops)
+}
+
+/// Writes an order decided on what `read` said, with the version it was read in: when someone else
+/// wrote that object in between, the kernel refuses (`version.changed`) and ends the whole
+/// operation. The kernel compares versions only of objects the order changes, one operation after
+/// the other, so the first of `ops` changes `read`; and only the first order of an operation that
+/// changes an object can expect a version of it, since that changes with the order itself.
+fn order_at(sys: &dyn Host, read: &Value, ops: &[Value]) -> Result<Value, String> {
     sys.order(&json!({
         "ops": ops,
-        "expectVersions": { ctx.session_id.as_str(): version_of(&ctx.session) },
+        "expectVersions": { id_of(read): version_of(read) },
     }))
 }
 
@@ -428,6 +437,65 @@ fn end_assignments(sys: &dyn Host, hs: &[Holder]) -> Vec<Value> {
     hs.iter()
         .filter(|h| sys.get(&h.assignment).is_ok())
         .map(|h| json!({ "op": "delete", "id": h.assignment }))
+        .collect()
+}
+
+/// An assignment of a pane profile as the kernel has it, whatever `Session.holders` says.
+#[derive(Debug, Clone)]
+struct PaneRight {
+    rooms: Vec<String>,
+    holder: Holder,
+    /// made by this module. The kernel alone writes `origin` of an assignment: an assignment
+    /// someone made by hand never names the module
+    ours: bool,
+}
+
+/// Every assignment of the three pane profiles that `h` reads.
+fn pane_rights(h: &dyn Host) -> Result<Vec<PaneRight>, String> {
+    let filter = format!("profile in ('{PANE_OWNER}', '{PANE_WRITER}', '{PANE_VIEWER}')");
+    Ok(query_all(
+        h,
+        "base:Assignment",
+        json!({ "where": filter, "references": true, "limit": 500 }),
+    )?
+    .iter()
+    .map(|a| {
+        let of = |k: &str| attr_str(a, "base:Assignment", k);
+        let mode = match of("profile").as_str() {
+            PANE_OWNER => "owner",
+            PANE_WRITER => "write",
+            _ => "read",
+        };
+        PaneRight {
+            rooms: rooms_of(a),
+            holder: Holder {
+                mode: mode.into(),
+                account: first_ref(a, "holder").unwrap_or_default(),
+                assignment: id_of(a),
+            },
+            ours: of("origin") == ORIGIN,
+        }
+    })
+    .collect())
+}
+
+/// Of `rights`, those that act at the session but are not among its `holders`.
+fn unrecorded<'a>(rights: &'a [PaneRight], session: &Value) -> Vec<&'a PaneRight> {
+    let (rooms, known) = (rooms_of(session), holders(session));
+    rights
+        .iter()
+        .filter(|r| r.rooms.iter().any(|x| rooms.contains(x)))
+        .filter(|r| !known.iter().any(|h| h.assignment == r.holder.assignment))
+        .collect()
+}
+
+/// The assignments the module made at the session's room that `holders` does not name, of one
+/// account or of all: versions before 0.8.0 could leave some. Nothing else would end them.
+fn strays(rights: &[PaneRight], session: &Value, account: Option<&str>) -> Vec<Holder> {
+    unrecorded(rights, session)
+        .into_iter()
+        .filter(|r| r.ours && account.is_none_or(|a| a == r.holder.account))
+        .map(|r| r.holder.clone())
         .collect()
 }
 
@@ -570,11 +638,15 @@ fn accounts_room(sys: &dyn Host, ctx: &Ctx) -> Result<String, String> {
         { "op": "create", "ref": "accounts", "room": ctx.fleet_room, "types": { "base:Room": { "name": ACCOUNTS_ROOM } } },
     ]))?;
     let accounts = created(&r, "accounts");
-    sys.order(&json!([update(
-        &ctx.fleet_id,
-        FLEET,
-        json!({ "accountsRoom": accounts })
-    )]))?;
+    order_at(
+        sys,
+        &ctx.fleet,
+        &[update(
+            &ctx.fleet_id,
+            FLEET,
+            json!({ "accountsRoom": accounts }),
+        )],
+    )?;
     Ok(accounts)
 }
 
@@ -639,7 +711,9 @@ pub fn bind_drone(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
             json!({ "fleet": fleet_id, "drone": drone, "unchanged": true, "staleWakers": stale }),
         );
     }
-    let mut ops = marks;
+    // the fleet first, in the version read: another binding in between would leave its assignment
+    let mut ops = vec![update(fleet_id, FLEET, json!({ "boundBy": me }))];
+    ops.extend(marks);
     let old = attr_str(&fleet, FLEET, "droneAssignment");
     if !old.is_empty() && sys.get(&old).is_ok() {
         ops.push(json!({ "op": "delete", "id": old }));
@@ -648,12 +722,12 @@ pub fn bind_drone(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
     ops.push(
         json!({ "op": "link", "reference": "flotte:Fleet.drone", "from": fleet_id, "to": drone }),
     );
-    sys.order(&json!(ops))?;
+    order_at(sys, &fleet, &ops)?;
     let asg = assign(sys, DRONE, drone, &fleet_room)?;
     sys.order(&json!([update(
         fleet_id,
         FLEET,
-        json!({ "droneAssignment": asg, "boundBy": me })
+        json!({ "droneAssignment": asg })
     )]))?;
     Ok(json!({ "fleet": fleet_id, "drone": drone, "staleWakers": stale }))
 }
@@ -707,18 +781,18 @@ pub fn retire_fleet(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
             json!({ "fleet": fleet_id }),
         ));
     }
-    let mut ops = Vec::new();
+    // the fleet first, in the version read: no drone was bound and no agent added in between
+    let mut ops = vec![update(
+        fleet_id,
+        FLEET,
+        json!({ "state": "retired", "droneAssignment": null }),
+    )];
     let asg = attr_str(&fleet, FLEET, "droneAssignment");
     if !asg.is_empty() && sys.get(&asg).is_ok() {
         ops.push(json!({ "op": "delete", "id": asg }));
     }
     ops.push(json!({ "op": "unlink", "id": fleet_id, "end": "drone" }));
-    ops.push(update(
-        fleet_id,
-        FLEET,
-        json!({ "state": "retired", "droneAssignment": null }),
-    ));
-    sys.order(&json!(ops))?;
+    order_at(sys, &fleet, &ops)?;
     Ok(json!({ "fleet": fleet_id, "state": "retired" }))
 }
 
@@ -886,6 +960,8 @@ pub fn add_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, 
     })?;
     let t = time::iso(now(sys)?);
     let ops = vec![
+        // unchanged, but in the version read: two agents added at once would get the same slot
+        update(fleet_id, FLEET, json!({ "maxAgents": max })),
         json!({ "op": "create", "ref": "room", "room": fleet_room, "types": { "base:Room": { "name": name } } }),
         json!({ "op": "create", "ref": "agent", "room": fleet_room, "types": { AGENT: { "name": name, "slot": slot, "profile": profile, "state": "active" } } }),
         json!({ "op": "link", "reference": "flotte:Agent.fleet", "from": "agent", "to": fleet_id }),
@@ -894,7 +970,7 @@ pub fn add_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, 
         json!({ "op": "create", "ref": "screen", "room": "room", "types": { SCREEN: { "paneRef": "" } } }),
         json!({ "op": "link", "reference": "flotte:Screen.session", "from": "screen", "to": "session" }),
     ];
-    let r = sys.order(&json!(ops))?;
+    let r = order_at(sys, &fleet, &ops)?;
     Ok(
         json!({ "agent": created(&r, "agent"), "session": created(&r, "session"), "screen": created(&r, "screen"), "room": created(&r, "room"), "slot": slot }),
     )
@@ -1023,8 +1099,8 @@ pub fn create_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Va
     );
     let account = sys.create_agent_account(&name, &accounts)?;
     let asg = assign(sys, AGENT_PROFILE, &account, &ctx.agent_room)?;
-    let mut ops = bind_account_ops(&ctx, &account);
-    ops.push(update(
+    // the agent first, in the version read: another binding in between would leave its assignment
+    let mut ops = vec![update(
         agent_id,
         AGENT,
         json!({
@@ -1034,8 +1110,9 @@ pub fn create_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Va
             "a2aAgent": null, "a2aMember": null, "wakerDrone": null, "wakerStale": null,
             "linkedBy": null, "codeAt": time::iso(now(sys)?),
         }),
-    ));
-    sys.order(&json!(ops))?;
+    )];
+    ops.extend(bind_account_ops(&ctx, &account));
+    order_at(sys, &ctx.agent, &ops)?;
     Ok(json!({ "agent": agent_id, "account": account, "name": name }))
 }
 
@@ -1312,11 +1389,15 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
         if !foreign {
             // an account of a tenant administrator carries no ids: only the id of its
             // assignment, if the agent lost it
-            sys.order(&json!([update(
-                agent_id,
-                AGENT,
-                json!({ "accountAssignment": current })
-            )]))?;
+            order_at(
+                sys,
+                &ctx.agent,
+                &[update(
+                    agent_id,
+                    AGENT,
+                    json!({ "accountAssignment": current }),
+                )],
+            )?;
             return Ok(answer(&current));
         }
         // an account of another module: every change goes through a new assignment, which the
@@ -1336,8 +1417,9 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
             attrs[*k] = json!(v);
         }
         mark_waker(&ctx, &mut attrs);
-        ops.push(update(agent_id, AGENT, attrs));
-        if let Err(e) = sys.order(&json!(ops)) {
+        // the agent first, in the version read
+        ops.insert(0, update(agent_id, AGENT, attrs));
+        if let Err(e) = order_at(sys, &ctx.agent, &ops) {
             let _ = sys.order(&json!([{ "op": "delete", "id": asg }]));
             return Err(e);
         }
@@ -1394,13 +1476,14 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
         attrs["sealedAt"] = Value::Null;
     }
     mark_waker(&ctx, &mut attrs);
-    ops.push(update(agent_id, AGENT, attrs));
-    let bound = if enrolment.is_some() {
-        order_at_session(sys, &ctx, &ops)
-    } else {
-        sys.order(&json!(ops))
-    };
-    if let Err(e) = bound {
+    // the agent first, in the version read: another binding in between would leave its assignment.
+    // An enrolment that is closed was read at the session
+    ops.insert(0, update(agent_id, AGENT, attrs));
+    let mut expect = json!({ agent_id: version_of(&ctx.agent) });
+    if enrolment.is_some() {
+        expect[ctx.session_id.as_str()] = json!(version_of(&ctx.session));
+    }
+    if let Err(e) = sys.order(&json!({ "ops": ops, "expectVersions": expect })) {
         let _ = sys.order(&json!([{ "op": "delete", "id": asg }]));
         return Err(e);
     }
@@ -1573,8 +1656,11 @@ pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
             _ => {}
         }
     }
-    let hs = holders(&ctx.session);
-    let mut ops = end_assignments(sys, &hs);
+    // the session first: it carries the version this rests on
+    let mut ops = vec![update(&ctx.session_id, SESSION, json!({ "holders": [] }))];
+    let mut hs = holders(&ctx.session);
+    hs.extend(strays(&pane_rights(sys)?, &ctx.session, None));
+    ops.extend(end_assignments(sys, &hs));
     // every assignment of `flotte:agent` at the agent's room ends, also one whose id the agent
     // no longer keeps
     let asg = attr_str(&ctx.agent, AGENT, "accountAssignment");
@@ -1607,7 +1693,6 @@ pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
         AGENT,
         json!({ "state": "removing", "accountAssignment": null, "sealedCode": null, "sealedAt": null }),
     ));
-    ops.push(update(&ctx.session_id, SESSION, json!({ "holders": [] })));
     ops.extend(job::end_run(&ctx.session_id, &ctx.session, t));
     ops.push(job::ask_wipe(
         &ctx.session_id,
@@ -1704,19 +1789,22 @@ pub fn start_session(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Val
     let Over::Write = over_run(&ctx, "start", t)? else {
         return Err(inconsistent("job", &ctx.session_id, &[]));
     };
-    // rights of an earlier run end with the new one
-    let mut ops = end_assignments(sys, &holders(&ctx.session));
-    if !ops.is_empty() {
-        sys.order(&json!(ops))?;
-    }
     let owner = assign(sys, PANE_OWNER, &me, &ctx.agent_room)?;
     let hs = vec![Holder {
         mode: "owner".into(),
         account: me.clone(),
         assignment: owner,
     }];
-    ops = Vec::new();
-    ops.push(update(&ctx.session_id, SESSION, json!({ "state": "starting", "stateSince": time::iso(t), "startedAt": time::iso(t), "starter": me, "holders": holder_strings(&hs) })));
+    let mut ops = vec![update(
+        &ctx.session_id,
+        SESSION,
+        json!({ "state": "starting", "stateSince": time::iso(t), "startedAt": time::iso(t), "starter": me, "holders": holder_strings(&hs) }),
+    )];
+    // rights of an earlier run end with the new one, recorded or not
+    let mut old = holders(&ctx.session);
+    old.extend(strays(&pane_rights(sys)?, &ctx.session, None));
+    old.retain(|h| h.assignment != hs[0].assignment);
+    ops.extend(end_assignments(sys, &old));
     let (w, seq) = write_job(&ctx, Part::Run, "start", &me, t, Map::new());
     ops.extend(w);
     order_at_session(sys, &ctx, &ops)?;
@@ -1745,8 +1833,10 @@ pub fn stop_session(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     if let Over::Same(j) = over_run(&ctx, "stop", t)? {
         return Ok(json!({ "session": ctx.session_id, "job": ctx.session_id, "seq": j.seq }));
     }
-    let mut ops = end_assignments(sys, &holders(&ctx.session));
-    ops.push(update(&ctx.session_id, SESSION, json!({ "holders": [] })));
+    let mut ops = vec![update(&ctx.session_id, SESSION, json!({ "holders": [] }))];
+    let mut old = holders(&ctx.session);
+    old.extend(strays(&pane_rights(sys)?, &ctx.session, None));
+    ops.extend(end_assignments(sys, &old));
     let (w, seq) = write_job(&ctx, Part::Run, "stop", &caller.me(), t, Map::new());
     ops.extend(w);
     order_at_session(sys, &ctx, &ops).map_err(|e| invited_stops_nothing(agent_id, e))?;
@@ -1803,17 +1893,15 @@ pub fn share_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
         ));
     }
     let mut hs = holders(&ctx.session);
+    let astray = strays(&pane_rights(sys)?, &ctx.session, Some(to));
     if hs
         .iter()
-        .any(|h| h.account == to && (h.mode == mode || h.mode == "owner"))
+        .any(|h| h.account == to && (h.mode == "owner" || (h.mode == mode && astray.is_empty())))
     {
         return Ok(json!({ "agent": agent_id, "to": to, "mode": mode, "unchanged": true }));
     }
-    let old: Vec<Holder> = hs.iter().filter(|h| h.account == to).cloned().collect();
-    let ops = end_assignments(sys, &old);
-    if !ops.is_empty() {
-        sys.order(&json!(ops))?;
-    }
+    let mut old: Vec<Holder> = hs.iter().filter(|h| h.account == to).cloned().collect();
+    old.extend(astray);
     hs.retain(|h| h.account != to);
     let asg = assign(sys, profile, to, &ctx.agent_room)?;
     hs.push(Holder {
@@ -1823,37 +1911,52 @@ pub fn share_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
     });
     // a removal (or another share) that came in between is not written over: the kernel then rolls
     // the whole operation back, the assignment made above with it
-    let holders = update(
+    let mut ops = vec![update(
         &ctx.session_id,
         SESSION,
         json!({ "holders": holder_strings(&hs) }),
-    );
-    order_at_session(sys, &ctx, &[holders])?;
+    )];
+    ops.extend(end_assignments(sys, &old));
+    order_at_session(sys, &ctx, &ops)?;
     Ok(json!({ "agent": agent_id, "to": to, "mode": mode }))
 }
 
+/// Ends the rights to the pane the module gave a person, also one that `holders` does not name. The
+/// right of whoever started the run stays. So does one that someone assigned by hand; the answer
+/// then says `byHand`, since the person still has access.
 pub fn unshare_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
     let agent_id = param(p, "agent")?;
     let to = param(p, "to")?;
     let ctx = share_check(caller, sys, agent_id)?;
     let mut hs = holders(&ctx.session);
-    let gone: Vec<Holder> = hs
+    let rights = pane_rights(sys)?;
+    let mut gone: Vec<Holder> = hs
         .iter()
         .filter(|h| h.account == to && h.mode != "owner")
         .cloned()
         .collect();
-    if gone.is_empty() {
-        return Ok(json!({ "agent": agent_id, "to": to, "unchanged": true }));
+    gone.extend(strays(&rights, &ctx.session, Some(to)));
+    let mut answer = json!({ "agent": agent_id, "to": to });
+    if unrecorded(&rights, &ctx.session)
+        .iter()
+        .any(|r| !r.ours && r.holder.account == to)
+    {
+        answer["byHand"] = json!(true);
     }
-    let mut ops = end_assignments(sys, &gone);
+    if gone.is_empty() {
+        answer["unchanged"] = json!(true);
+        return Ok(answer);
+    }
     hs.retain(|h| !(h.account == to && h.mode != "owner"));
-    ops.push(update(
+    // a share, a stop or a start that came in between is not written over
+    let mut ops = vec![update(
         &ctx.session_id,
         SESSION,
         json!({ "holders": holder_strings(&hs) }),
-    ));
-    sys.order(&json!(ops))?;
-    Ok(json!({ "agent": agent_id, "to": to }))
+    )];
+    ops.extend(end_assignments(sys, &gone));
+    order_at_session(sys, &ctx, &ops)?;
+    Ok(answer)
 }
 
 /// Snapshot jobs written on `today` for a session (the day's counter on its snapshot part).
@@ -2408,20 +2511,46 @@ pub fn report_state(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
 
 /// The session part of an overview entry, with the actions the caller may take, each asked as its
 /// operation asks.
-fn session_entry(caller: &dyn Host, own: Own, entry: &mut Value, sid: &str, s: &Value, t: i64) {
+///
+/// `rights`: the pane assignments the caller reads (tenant administrators do), asked for once and
+/// only when a session's holders are shown. One that acts here without a place in `holders` is
+/// listed too: `recorded` false, and `byHand` when the module did not make it and does not end it.
+fn session_entry(
+    caller: &dyn Host,
+    own: Own,
+    rights: &std::cell::OnceCell<Vec<PaneRight>>,
+    entry: &mut Value,
+    sid: &str,
+    s: &Value,
+    t: i64,
+) {
     let state = attr_str(s, SESSION, "state");
     let since = attr_time(s, SESSION, "stateSince");
     let shares = may_share(caller, sid).unwrap_or(false);
     // the operations on an agent refuse a caller who does not read it
     let agent = first_ref(s, "agent").is_some_and(|a| caller.get(&a).is_ok());
     let screen_ok = first_ref(s, "screen").is_some_and(|sc| caller.get(&sc).is_ok());
+    let held = shares.then(|| {
+        let mut out: Vec<Value> = holders(s)
+            .iter()
+            .map(|h| json!({ "mode": h.mode, "account": h.account }))
+            .collect();
+        // whoever may not list assignments sees the recorded ones
+        let rights = rights.get_or_init(|| pane_rights(caller).unwrap_or_default());
+        let seen = unrecorded(rights, s);
+        let seen = seen.iter().filter(|r| !r.holder.account.is_empty());
+        out.extend(seen.map(|r| {
+            json!({ "mode": r.holder.mode, "account": r.holder.account, "recorded": false, "byHand": !r.ours })
+        }));
+        out
+    });
     entry["session"] = json!({
         "id": sid, "state": state, "stateSince": since.map(time::iso),
         "mailSince": attr(s, SESSION, "mailSince"), "startedBy": attr(s, SESSION, "starter"),
         "startedAt": attr(s, SESSION, "startedAt"),
         // a start still pending after 30 s: the drone does not answer
         "droneSilent": state == "starting" && since.is_some_and(|x| t - x > rules::KEYS_TTL_MS),
-        "holders": if shares { json!(holders(s).iter().map(|h| json!({ "mode": h.mode, "account": h.account })).collect::<Vec<_>>()) } else { Value::Null },
+        "holders": held,
     });
     let id = attr_str(s, SESSION, "accountId");
     if entry.get("account").is_none_or(Value::is_null) {
@@ -2516,6 +2645,7 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
         None => false,
     };
     let own = own_account(caller);
+    let rights = std::cell::OnceCell::new();
     let mut seen = std::collections::BTreeSet::new();
     let mut fleets = Vec::new();
     for f in query_all(caller, FLEET, json!({ "references": true, "limit": 100 }))? {
@@ -2569,7 +2699,7 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
                 && let Ok(s) = caller.get(&sid)
             {
                 seen.insert(sid.clone());
-                session_entry(caller, own, &mut entry, &sid, &s, t);
+                session_entry(caller, own, &rights, &mut entry, &sid, &s, t);
                 overdue |= job_overdue(&s, t);
             }
             agents.push(entry);
@@ -2599,7 +2729,7 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
             // the agent may not be readable: the session stands in for it
             let id = first_ref(&s, "agent").unwrap_or_else(|| sid.clone());
             let mut entry = json!({ "id": id, "name": attr_str(&s, SESSION, "agentName"), "account": first_ref(&s, "account") });
-            session_entry(caller, own, &mut entry, &sid, &s, t);
+            session_entry(caller, own, &rights, &mut entry, &sid, &s, t);
             shared.push(entry);
         }
         shared.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
@@ -2739,12 +2869,21 @@ pub fn guard(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, Stri
 /// switched off or on (`accountActive`), a sponsor who is no longer `linkedBy`
 /// (`sponsorChanged`, for accounts of another module, only while it reads the sponsor), and it
 /// drops a sealed code older than its code. It ends or removes nothing because of these.
+/// It ends one kind of assignment: a pane right the module made that the session's `holders` do not
+/// name ([`strays`]); one query a run finds them.
 /// Each session is written with its agent, in a transaction of its own ([`crate::units`]).
 pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
     let mut run = Run::new(h, "tick", 60_000, p)?;
     let sessions = query_all(h, SESSION, json!({ "references": true, "limit": 500 }))?;
     let mut agents = query_all(h, AGENT, json!({ "references": true, "limit": 500 }))?;
     let fleets = query_all(h, FLEET, json!({ "limit": 500 }))?;
+    // read after the sessions: a share in between is only looked at again below, never ended
+    // a slow kernel does without: jobs come first
+    let rights = if run.at_ease() {
+        pane_rights(h)?
+    } else {
+        Vec::new()
+    };
     agents.sort_by_key(id_of);
     let mut sessions: std::collections::BTreeMap<String, Value> =
         sessions.into_iter().map(|s| (id_of(&s), s)).collect();
@@ -2778,6 +2917,11 @@ pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
                 .and_then(|a| first_ref(a, "fleet"))
                 .unwrap_or_default(),
             silent: false,
+            strays: s
+                .as_ref()
+                .filter(|s| job::wipe(s).is_none())
+                .map(|s| strays(&rights, s, None))
+                .unwrap_or_default(),
         };
         members.insert(u.id().to_string(), u.fleet.clone());
         // jobs age without a single read; only what changed at the account takes some
@@ -2792,7 +2936,7 @@ pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
             a.as_ref(),
             run.start,
         ) {
-            Ok(plan) if !plan.is_empty() => {
+            Ok(plan) if !plan.is_empty() || !u.strays.is_empty() => {
                 u.silent = plan.silent;
                 waiting.push(u);
             }
@@ -2805,7 +2949,7 @@ pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
     let c = &work.count;
     Ok(run.answer(json!({
         "changed": c.changed, "detached": c.detached, "wipesAdded": c.wipes,
-        "accountsGone": c.cleared, "agentsShown": c.shown,
+        "accountsGone": c.cleared, "agentsShown": c.shown, "rightsEnded": c.rights,
     })))
 }
 
@@ -2816,6 +2960,8 @@ struct TickUnit {
     fleet: String,
     /// a job the drone never took ends: the fleet's drone is silent since now
     silent: bool,
+    /// pane rights the module made that the session's `holders` do not name
+    strays: Vec<Holder>,
 }
 
 impl Unit for TickUnit {
@@ -2838,6 +2984,7 @@ struct TickCount {
     wipes: usize,
     cleared: usize,
     shown: usize,
+    rights: usize,
 }
 
 struct TickWork {
@@ -2870,6 +3017,19 @@ impl Work for TickWork {
         let get = |id: &Option<String>| id.as_ref().and_then(|id| now.get(id));
         let (s, a) = (get(&u.session), get(&u.agent));
         let mut plan = plan_unit(h, s, a, a, t)?;
+        // looked at again on the session as it is now: a share since then is recorded there
+        if let Some(s) = s.filter(|s| job::wipe(s).is_none()) {
+            let known = holders(s);
+            let left: Vec<Holder> = u
+                .strays
+                .iter()
+                .filter(|x| !known.iter().any(|h| h.assignment == x.assignment))
+                .cloned()
+                .collect();
+            let ends = end_assignments(h, &left);
+            plan.count.rights += ends.len();
+            plan.ops.extend(ends);
+        }
         if plan.silent && !u.fleet.is_empty() && !self.silent.contains(&u.fleet) {
             match now.get(&u.fleet) {
                 Some(f) if attr(f, FLEET, "droneSilentSince").is_none() => plan.ops.push(update(
@@ -2906,6 +3066,7 @@ impl Work for TickWork {
         sum.wipes += c.wipes;
         sum.cleared += c.cleared;
         sum.shown += c.shown;
+        sum.rights += c.rights;
     }
 }
 

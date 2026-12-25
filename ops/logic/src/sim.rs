@@ -170,6 +170,8 @@ pub fn profile_rights(name: &str) -> Vec<(&'static [&'static str], &'static [&'s
                     "base:DroneAccount",
                 ],
             ),
+            (R, &["base:Assignment", "base:Room"]),
+            (C, &["flotte:ShareRight"]),
         ],
         // not of the module: lets a test account read accounts (as a tenant administrator would)
         "test:accountReader" => vec![(
@@ -511,6 +513,18 @@ pub struct Event {
     pub t: String,
 }
 
+/// A whole operation of someone else, run and committed just before the first order of the one
+/// under way. The kernel has one writer per tenant at a time: once an operation has written, no
+/// other one comes in between, so this is every way two of them interleave.
+#[derive(Clone)]
+pub struct Between(pub std::sync::Arc<dyn Fn(&Kernel) + Send + Sync>);
+
+impl std::fmt::Debug for Between {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Between")
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct World {
     pub objs: BTreeMap<String, Obj>,
@@ -572,6 +586,8 @@ pub struct World {
     pub info_delay: i64,
     /// tests: someone else writes this object just before the next order of module code
     pub race: Option<String>,
+    /// tests: see [`Between`]
+    pub between: Option<Between>,
     /// time spent by reads in the running operation, added to the clock at its end
     pub lag: Cell<i64>,
     /// tests: every order as it was asked for, with the account that asked, refused ones too
@@ -977,7 +993,7 @@ impl World {
             return (id == account && !self.unseen.contains(id))
                 || self.right(account, "read", t, &o.rooms);
         }
-        if t.starts_with("base:") {
+        if t.starts_with("base:") && t != "base:Assignment" {
             return false;
         }
         self.right(account, "read", t, &o.rooms)
@@ -1140,8 +1156,9 @@ impl World {
             _ => return Err(err("order.bad", 400)),
         };
         for (id, v) in &expect {
+            // an object this order already changed has another version than the one read
             let cur = self.objs.get(id).map(|o| o.version);
-            if cur != v.as_u64() {
+            if cur != v.as_u64() || self.touched.contains(id) {
                 return Err(err("version.changed", 409));
             }
         }
@@ -1282,6 +1299,13 @@ impl World {
                     let mut a = attrs.as_object().cloned().unwrap_or_default();
                     a.retain(|_, v| !v.is_null());
                     let id = self.add(&t, Value::Object(a), &[&room]);
+                    // the kernel marks what module code assigns; one made by hand has no origin
+                    if t == "base:Assignment"
+                        && account == self.carrier
+                        && let Some(o) = self.objs.get_mut(&id)
+                    {
+                        o.attrs.insert("origin".into(), json!(crate::ORIGIN));
+                    }
                     self.touched.insert(id.clone());
                     self.before.insert(id.clone(), (Vec::new(), vec![room]));
                     if let Some(r) = op.get("ref").and_then(Value::as_str) {
@@ -2402,6 +2426,35 @@ impl Handle<'_> {
         }
     }
 
+    /// Runs the operation of [`World::between`], if one waits, in a kernel of its own.
+    fn others_first(&self) {
+        let Some(Between(f)) = self.w.borrow_mut().between.take() else {
+            return;
+        };
+        let mine = self.w.borrow().clone();
+        assert!(mine.touched.is_empty(), "the operation has written already");
+        let k = Kernel {
+            w: RefCell::new(World {
+                base: None,
+                request: None,
+                delegated: false,
+                secret_op: false,
+                lag: Cell::new(0),
+                ..mine.clone()
+            }),
+        };
+        f(&k);
+        let now = k.w.into_inner();
+        *self.w.borrow_mut() = World {
+            base: Some(Box::new(now.clone())),
+            request: mine.request,
+            delegated: mine.delegated,
+            secret_op: mine.secret_op,
+            lag: mine.lag,
+            ..now
+        };
+    }
+
     /// The id of a transaction this handle may use for writing.
     fn tx(&self, id: &str) -> Result<(), String> {
         self.writable()?;
@@ -2424,6 +2477,7 @@ impl Host for Handle<'_> {
     }
     fn order(&self, ops: &Value) -> Result<Value, String> {
         self.writable()?;
+        self.others_first();
         let mut w = self.w.borrow_mut();
         if let Some(id) = w.race.take()
             && let Some(o) = w.objs.get_mut(&id)
@@ -2446,6 +2500,7 @@ impl Host for Handle<'_> {
     }
     fn create_agent_account(&self, name: &str, room: &str) -> Result<String, String> {
         self.writable()?;
+        self.others_first();
         self.w
             .borrow_mut()
             .create_agent_account(&self.me, name, room)
