@@ -6,7 +6,7 @@ installs packages, and whom it trusts, is in the kernel's own operator guide.
 
 flotte 0.8.0 needs **kernel 0.13.0-alpha.2 or later** with the features `module-transactions` and
 `pane-typed`. The package says so (`minKernel`, `kernelFeatures`), and the kernel checks it before
-it writes anything.
+it writes anything. Install v0.13.0-alpha.3 or later: for the tag v0.13.0-alpha.2 no image was published.
 
 | Kernel | What `module install` does with flotte 0.8.0 |
 |---|---|

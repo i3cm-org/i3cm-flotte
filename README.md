@@ -80,7 +80,8 @@ docker compose -f deploy/compose.yaml up -d          # after deploy/.env and dep
 
 The module needs kernel 0.13.0-alpha.2 or later with the features
 `module-transactions` and `pane-typed`; an older kernel refuses to install it, see
-[docs/operator/module-install.md](docs/operator/module-install.md). It also needs the module
+[docs/operator/module-install.md](docs/operator/module-install.md). For the tag v0.13.0-alpha.2 no
+image was published, so install v0.13.0-alpha.3 or later. It also needs the module
 `tasks` 0.7.0-alpha.11 or newer. Its tests
 run against a kernel mock; the checks of 0.5.0 have also run against a real kernel 0.12.8, those of
 0.8.0 only in part against a real kernel, a build from shortly before the tag v0.13.0-alpha.2. This tree is version 0.8.0; see
