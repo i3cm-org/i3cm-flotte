@@ -125,6 +125,7 @@ flotte-ui-removal-missing = Der Auftrag zum Entfernen dieses Agenten fehlt. Fehl
 flotte-ui-removal-failed = Entfernen gescheitert am { $at } nach { $attempts } Versuchen:
 flotte-ui-removal-retry = Erneut versuchen kann es, wer das Profil flotte:failureAdmin am Wurzelraum hält, oder ein Administrator des Mandanten, in der Fehlerliste des Kerns (Kontext flotte:jobs).
 flotte-ui-remove-confirm-unbound = Ein Konto, das nicht dieses Modul angelegt hat, wird nur entbunden und bleibt mit seinem Token aktiv.
+flotte-ui-waits = Stand von { $at }. Die Seite liest nicht neu, solange eine Eingabe offen ist.
 flotte-ui-screen-at = Abzug von
 flotte-ui-screen-none = Noch kein Abzug.
 flotte-ui-screen-waiting = Warte auf die Drohne …

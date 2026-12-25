@@ -125,6 +125,7 @@ flotte-ui-removal-missing = The order to remove this agent is missing. If it sti
 flotte-ui-removal-failed = Removal failed on { $at } after { $attempts } attempts:
 flotte-ui-removal-retry = Whoever holds the profile flotte:failureAdmin at the root room, or a tenant administrator, can try it again in the kernel's failure list (context flotte:jobs).
 flotte-ui-remove-confirm-unbound = An account this module did not make is only unbound and stays active, with its token.
+flotte-ui-waits = As of { $at }. The page does not read again while an input is open.
 flotte-ui-screen-at = Snapshot from
 flotte-ui-screen-none = No snapshot yet.
 flotte-ui-screen-waiting = Waiting for the drone …

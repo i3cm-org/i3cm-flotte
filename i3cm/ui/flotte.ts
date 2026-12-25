@@ -7,7 +7,8 @@
 //   takes input only with a token of the caller's own, so whoever may type gets the command lines
 //   to copy (`i3cm sendkeys`, `i3cm showpane`), with the account id and never a token. Sessions
 //   shared with the user outside the fleets they can see come in a list of their own. The
-//   overview is read again every 15 s.
+//   overview is read again every 15 s, but not while something typed, chosen or asked is open: then a
+//   line at the top says from when the page is, once that is a minute ago.
 // - "Manage fleets" (flotte/fleets, moduleadmin): create and retire fleets, bind the drone account,
 //   add and remove agents, link agent accounts. Per agent it shows the state of its account (switched
 //   off or not, token expiry with a warning 14 days ahead, when the code was redeemed, attempts with
@@ -424,6 +425,8 @@ const READS = ["overview"];
 export const TICK_MS = 15_000;
 /** After this time a reading without an answer no longer keeps the regular one from starting anew. */
 export const READING_MS = 60_000;
+/** From this age on a page that waits with its reading says from when it is. */
+export const OLD_MS = 60_000;
 export const FOLLOW_MS = 2_000;
 export const FOLLOW_TIMES = 5;
 
@@ -511,18 +514,24 @@ export function link(id: string, text: string = id): HTMLElement | string {
 }
 
 abstract class FlottePage extends I3cmElement {
-  /** What became of the last action. It stays in sight while the page scrolls below it: the button
-   * may be far down a long list. */
-  protected note: HTMLElement = el("div", {
-    class: "flotte-note", role: "status", "aria-live": "polite", "aria-atomic": "true",
+  /** What became of the last action. */
+  protected note: HTMLElement = el("div", { class: "flotte-note", role: "status", "aria-live": "polite", "aria-atomic": "true" });
+  /** From when the page is, while it waits with its reading; empty otherwise. A status of its own, so
+   * that neither text is read out again because of the other. */
+  private waits: HTMLElement = el("div", { class: "flotte-waits", role: "status", "aria-live": "polite", "aria-atomic": "true" });
+  /** Both stay in sight while the page scrolls below them: the button or the field may be far down a long list. */
+  protected top: HTMLElement = el("div", {
+    class: "flotte-top",
     // the shadow covers the padding of the frame's page above it, where the text would show through
     style: "position:sticky;top:0;z-index:2;box-shadow:0 -16px 0 0 var(--colorNeutralBackground1,Canvas);background:var(--colorNeutralBackground1,Canvas);color:var(--colorNeutralForeground1,CanvasText)",
-  });
+  }, this.note, this.waits);
   protected data: Overview | null = null;
   private loaded = false;
   /** The number of the newest reading, the only one that is shown, and since when it is under way. */
   private newest = 0;
   private began: number | null = null;
+  /** When the reading began whose answer the page shows, by the browser's clock. */
+  private readAt = 0;
   /** Whether the note says that a reading failed: the next one that works takes it away. */
   private unread = false;
   /** The fields of the last render with the value each was drawn with, and the place of the open question. */
@@ -548,8 +557,22 @@ abstract class FlottePage extends I3cmElement {
   private async regular(): Promise<void> {
     if (document.visibilityState === "hidden") return;
     this.passed();
+    if (!this.quiet()) return this.waiting();
     const underWay = this.began !== null && Math.abs(Date.now() - this.began) < READING_MS;
-    if (!underWay && this.quiet()) await this.reload(() => this.quiet());
+    if (!underWay) await this.reload(() => this.quiet());
+  }
+
+  /** Says from when the page is, once that is `OLD_MS` ago. Nothing else is drawn, and a text that
+   * stands there already is not set again: it would be read out anew. The next reading shown takes it away. */
+  private waiting(): void {
+    if (!this.data || Date.now() - this.readAt < OLD_MS) return;
+    const at = new Date(this.readAt);
+    const today = at.toDateString() === new Date().toDateString();
+    const form: Intl.DateTimeFormatOptions = {
+      ...(today ? {} : { day: "2-digit", month: "2-digit" }), hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+    };
+    const text = this.t("flotte-ui-waits", { at: at.toLocaleString(this.lang || undefined, form) });
+    if (this.waits.textContent !== text) this.waits.replaceChildren(text);
   }
 
   /** What changes on the page with time alone, without a reading. */
@@ -666,12 +689,15 @@ abstract class FlottePage extends I3cmElement {
    * may have begun to type meanwhile. Otherwise the answer, or the error, is dropped. */
   async reload(may: () => boolean = () => true): Promise<void> {
     const n = ++this.newest;
-    this.began = Date.now();
+    const at = Date.now();
+    this.began = at;
     const shown = () => n === this.newest && may();
     try {
       const data = await this.op<Overview>("overview", {});
       if (!shown()) return;
       this.data = data;
+      this.readAt = at;
+      this.waits.replaceChildren();
       if (this.unread) this.note.replaceChildren();
       this.unread = false;
       this.render();
@@ -680,7 +706,8 @@ abstract class FlottePage extends I3cmElement {
       this.fail(e);
       this.unread = true;
       this.anew();
-      this.replaceChildren(this.note);
+      this.waits.replaceChildren();
+      this.replaceChildren(this.top);
     } finally {
       if (n === this.newest) this.began = null;
     }
@@ -754,7 +781,7 @@ export class FlotteMain extends FlottePage {
       body.append(el("section", { class: "flotte-fleet", "data-shared": "" }, el("h3", {}, this.t("flotte-ui-shared")), tiles));
     }
     const agent = this.agent();
-    this.replaceChildren(this.note, body, ...(agent ? [this.detail(agent[0], agent[1])] : []));
+    this.replaceChildren(this.top, body, ...(agent ? [this.detail(agent[0], agent[1])] : []));
   }
 
   /** The snapshots grow older. */
@@ -997,7 +1024,7 @@ export class FlotteFleets extends FlottePage {
     const list = el("div", {});
     for (const f of d.fleets) list.append(this.fleet(f, d));
     if (d.fleets.length === 0) list.append(el("p", {}, this.t("flotte-ui-no-fleets")));
-    this.replaceChildren(this.note, ...this.health(d.health), create, list);
+    this.replaceChildren(this.top, ...this.health(d.health), create, list);
   }
 
   /** Warnings for a resting schedule (with the generator's id, which a tenant administrator

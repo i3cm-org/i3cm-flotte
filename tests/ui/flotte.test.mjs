@@ -541,6 +541,81 @@ test("the error of a reading goes with the next one that works, the message of a
   assert.doesNotMatch(noted(p), /not there/);
 });
 
+test("a page that waits with its reading says from when it is once that is a minute ago, and redraws nothing", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: new Date(2026, 11, 7, 9, 5).getTime() });
+  const failed = { status: 503, body: { error_id: "server.busy", description: "not there", hint: "" } };
+  for (const [make, tag, label, value] of [
+    [page, "input", "flotte-ui-share-account", ACC], [page, "select", "flotte-ui-share-mode", "write"],
+    [fleetsPage, "input", "flotte-ui-agent-name", "beta"], [fleetsPage, null, "remove"],
+  ]) {
+    const start = new Date();
+    const clock = (d) => [d.getHours(), d.getMinutes()].map((n) => String(n).padStart(2, "0")).join(":");
+    const open = [];
+    const { p } = make({ [OVERVIEW]: () => new Promise((done) => open.push(done)), [`GET /v1/agents/${ACC}/pane`]: { body: { text: "hello", ageSeconds: 3 } } });
+    p.t = (k, args) => (args?.at ? `${k} [${args.at}]` : k);
+    const answer = async (n, r) => { open[n](r); await settle(); await settle(); };
+    const pass = async (ms) => { t.mock.timers.tick(ms); await settle(); await settle(); };
+    await settle(); await settle();
+    await answer(0, session("running"));
+    if (make === page) { click(find(p, "data-agent", A1)); await settle(); await settle(); }
+    const line = p.querySelector(".flotte-waits");
+    assert.equal(line.getAttribute("role"), "status");
+    assert.equal(line.parentNode, p.querySelector(".flotte-note").parentNode, "it stays in sight beside the note");
+    let set = 0;
+    const replace = line.replaceChildren;
+    line.replaceChildren = function (...a) { if (a.length) set++; return replace.apply(this, a); };
+
+    // ordinary running: nothing is said, however long it goes on
+    for (let n = 1; n <= 6; n++) { await pass(15_000); await answer(n, session("running")); assert.equal(line.textContent, ""); }
+    const read = new Date();
+    assert.equal(read - start, 90_000);
+
+    const kept = tag ? labelled(p, tag, label) : null;
+    const drawn = kept?.value;
+    if (kept) kept.value = value;
+    else click(find(p, "data-do", label));
+    const all = [...p.children];
+    await pass(45_000);
+    assert.equal(line.textContent, "", "not a minute yet");
+    await pass(15_000);
+    assert.equal(line.textContent, `flotte-ui-waits [${clock(read)}]`, label);
+    await pass(600_000);
+    assert.equal(line.textContent, `flotte-ui-waits [${clock(read)}]`);
+    assert.equal(set, 1, "said once, not at every turn");
+    assert.equal(open.length, 7, "and nothing is read");
+    assert.deepEqual(p.children.map((c, i) => c === all[i]), all.map(() => true), "nothing is drawn anew");
+    if (kept) assert.equal(labelled(p, tag, label), kept);
+    assert.equal(p.querySelector(".flotte-waits"), line);
+
+    // left overnight in a hidden tab: at once when it is shown again, with the day
+    turn("hidden");
+    await pass(86_400_000);
+    turn("visible"); await settle();
+    assert.match(line.textContent, new RegExp(`\\[.*${String(read.getDate()).padStart(2, "0")}.*${clock(read)}\\]`));
+    assert.equal(set, 2);
+
+    if (kept) kept.value = drawn;
+    else click(find(p, "data-do", "remove-cancel"));
+    await pass(15_000);
+    await answer(7, session("running"));
+    assert.equal(line.textContent, "", "the next reading takes it away");
+
+    // and so does one that fails: the page shows no state then
+    const again = tag ? labelled(p, tag, label) : null;
+    if (again) again.value = value;
+    else click(find(p, "data-do", label));
+    await pass(60_000);
+    assert.notEqual(line.textContent, "");
+    void p.reload();
+    await settle();
+    await answer(8, failed);
+    assert.equal(line.textContent, "");
+    assert.match(noted(p), /not there/);
+    leave(p);
+    await pass(15_000);
+  }
+});
+
 test("the age of a snapshot goes on with time, without fetching the pane again", async (t) => {
   const { p, api, answer, pass } = await answered(t, page, { [`GET /v1/agents/${ACC}/pane`]: { body: { text: "hello", ageSeconds: 3 } } });
   await answer(0, session("running"));
@@ -924,8 +999,9 @@ test("a message stays in sight, is read out, and names the parameter in the page
   click(find(p, "data-do", "stop"));
   await settle(); await settle();
   const note = p.querySelector(".flotte-note");
-  assert.match(note.getAttribute("style"), /position:sticky;top:0/);
-  assert.match(note.getAttribute("style"), /box-shadow:0 -16px 0 0 var\(--colorNeutralBackground1,Canvas\)/, "nothing shows through above it");
+  const top = note.parentNode.getAttribute("style");
+  assert.match(top, /position:sticky;top:0/);
+  assert.match(top, /box-shadow:0 -16px 0 0 var\(--colorNeutralBackground1,Canvas\)/, "nothing shows through above it");
   assert.equal(note.getAttribute("role"), "status");
   assert.equal(note.getAttribute("aria-live"), "polite");
   assert.match(note.textContent, /flotte-ui-error-flotte-bad_parameters \(agent\)/);
