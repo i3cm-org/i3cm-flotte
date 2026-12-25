@@ -605,6 +605,9 @@ pub struct World {
     pub race: Option<String>,
     /// tests: see [`Between`]
     pub between: Option<Between>,
+    /// tests: the order of another call of the module, committed just before the next order of
+    /// module code
+    pub other_call: Option<Value>,
     /// time spent by reads in the running operation, added to the clock at its end
     pub lag: Cell<i64>,
     /// tests: every order as it was asked for, with the account that asked, refused ones too
@@ -1349,7 +1352,7 @@ impl World {
                         return Err(err("object.not_found", 404));
                     };
                     if o.carries(&t) {
-                        return Err(err("part.exists", 409));
+                        return Err(err("type.already_attached", 409));
                     }
                     // a part type that requires a host attaches only to it
                     if SESSION_PARTS.iter().any(|(p, _)| *p == t) && o.types[0] != "flotte:Session"
@@ -2570,6 +2573,10 @@ impl Host for Handle<'_> {
             && let Some(o) = w.objs.get_mut(&id)
         {
             o.version += 1;
+        }
+        if let Some(theirs) = w.other_call.take() {
+            let carrier = w.carrier.clone();
+            w.apply(&carrier, &theirs).expect("the other call's order");
         }
         w.apply(&self.me, ops)
     }

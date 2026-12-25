@@ -2202,7 +2202,23 @@ fn pane_target(
     Ok(ctx)
 }
 
-pub fn show_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
+/// What `showPane` finds at a session: the answer without a new job, and whether to ask for one.
+struct Shown {
+    ctx: Ctx,
+    out: Value,
+    fetch: Fetch,
+    t: i64,
+    /// today's snapshot jobs of the session
+    mine: usize,
+}
+
+/// `fleet`: today's snapshot jobs of the fleet, counted once per call.
+fn shown_pane(
+    caller: &dyn Host,
+    sys: &dyn Host,
+    p: &Value,
+    fleet: &mut Option<usize>,
+) -> Result<Shown, String> {
     let ctx = pane_target(caller, sys, p, &["agent", "object"])?;
     let session_id = ctx.session_id.as_str();
     let state = ctx.session_state();
@@ -2212,9 +2228,14 @@ pub fn show_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, 
         .clone()
         .ok_or_else(|| inconsistent("session without screen", session_id, &[]))?;
     if readable(caller, &screen_id, SCREEN).is_err() {
-        return Ok(
-            json!({ "session": session_id, "state": state, "stateSince": since, "reason": "no_screen_right" }),
-        );
+        let out = json!({ "session": session_id, "state": state, "stateSince": since, "reason": "no_screen_right" });
+        return Ok(Shown {
+            ctx,
+            out,
+            fetch: Fetch::No,
+            t: 0,
+            mine: 0,
+        });
     }
     let shot = object(sys, &screen_id, SCREEN)?;
     let at = attr_time(&shot, SCREEN, "at");
@@ -2228,7 +2249,7 @@ pub fn show_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, 
     let mine = screen_jobs(&ctx.session, &today);
     let open = job::read(&ctx.session, Part::Screen)
         .is_some_and(|j| j.state == JobState::Open && j.running(t));
-    let mut out = json!({
+    let out = json!({
         "session": session_id, "state": state, "stateSince": since,
         "text": text, "at": at.map(time::iso), "ageSeconds": at.map(|a| (t - a) / 1000),
         "paneRef": attr_str(&shot, SCREEN, "paneRef"),
@@ -2237,19 +2258,47 @@ pub fn show_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, 
     // asks every few seconds
     let mut fetch = rules::fetch(&state, at, open, mine, 0, t);
     if matches!(fetch, Fetch::Yes) {
-        let fleet = fleet_screen_jobs(sys, &ctx, &today)?;
+        let fleet = match *fleet {
+            Some(n) => n,
+            None => *fleet.insert(fleet_screen_jobs(sys, &ctx, &today)?),
+        };
         fetch = rules::fetch(&state, at, open, mine, fleet, t);
     }
+    Ok(Shown {
+        ctx,
+        out,
+        fetch,
+        t,
+        mine,
+    })
+}
+
+pub fn show_pane(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
+    let mut fleet = None;
+    let mut seen = shown_pane(caller, sys, p, &mut fleet)?;
+    // someone else may ask for a snapshot at the same moment. The kernel would refuse the second
+    // job (`type.already_attached`) and with it the whole answer. So the session is held first and
+    // read anew: whoever comes second finds the job open
+    if matches!(seen.fetch, Fetch::Yes) {
+        sys.order(&json!([{ "op": "hold", "id": seen.ctx.session_id }]))?;
+        seen = shown_pane(caller, sys, p, &mut fleet)?;
+    }
+    let Shown {
+        ctx,
+        mut out,
+        fetch,
+        t,
+        mine,
+    } = seen;
     match fetch {
         Fetch::Yes => {
             let mut extra = Map::new();
-            extra.insert("day".into(), json!(today));
+            extra.insert("day".into(), json!(time::day(t)));
             extra.insert("count".into(), json!(mine + 1));
             let (w, seq) = write_job(&ctx, Part::Screen, "screen", &caller.me(), t, extra);
-            // without the session's version: a refused order would lose the whole answer, and a
-            // snapshot asked for twice does no harm
+            // the session is held: nobody wrote it since it was read
             sys.order(&json!(w))?;
-            out["job"] = json!(session_id);
+            out["job"] = json!(ctx.session_id);
             out["seq"] = json!(seq);
         }
         Fetch::Budget => out["budget"] = json!(true),

@@ -189,13 +189,15 @@ at the session.
 - **Nothing is overwritten unseen.** Every order that writes the part `flotte:Job`, those of the
   schedule `tick` included, names the session's version as read (`expectVersions`). When another
   job or a report came in between, the whole operation ends with the kernel's `409
-  version.changed`: call it again. Only `showPane` writes its snapshot job without the version: a
-  snapshot asked for twice does no harm. The same holds for every order that writes `holders` of a
-  session or `accountAssignment` and `droneAssignment`, the ids of assignments, at the agent or the
-  fleet it was read from, and for `registerDrone` and `issueCode`. That a drone serves one fleet and an
-  account one agent is a rule no single object of the module carries: `bindDrone` and
-  `linkAccount` hold the module's oldest fleet (`hold`) before they look again, so they go one after
-  the other. A call that waited may get `409 order.retry` instead of `version.changed`; call it again too.
+  version.changed`: call it again; the pages do so by themselves. The same holds for every order that
+  writes `holders` of a session or `accountAssignment` and `droneAssignment`, the ids of assignments,
+  at the agent or the fleet it was read from, and for `registerDrone` and `issueCode`. That a drone
+  serves one fleet and an account one agent is a rule no single object of the module carries:
+  `bindDrone` and `linkAccount` hold the module's oldest fleet (`hold`) before they look again, so they
+  go one after the other. A call that waited may get `409 order.retry` instead of `version.changed`;
+  call it again too. `showPane` holds the session
+  instead and reads it anew before it writes its snapshot job: of two callers at once one
+  asks for the snapshot, and the other is answered as at an open job.
 - **An input over a running stop:** whoever types through a pane profile gets `rights.denied`
   there, not `flotte.job_pending`, because the stop ends the pane profiles of the run.
 - **The input of a `keys` job** is on the part only from `sendKeys` until the drone takes it:

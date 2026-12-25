@@ -1041,6 +1041,44 @@ fn showpane() {
     assert_eq!(eid(t.keys(&viewer, "ls")), "rights.denied");
 }
 
+/// Two readers ask for a snapshot at the same moment: one job is written, and the second is
+/// answered as at an open job, neither with an error nor with a job of its own.
+#[test]
+fn two_snapshots_at_once_make_one_job() {
+    for again in [false, true] {
+        let t = T::new();
+        t.start(&t.op, REF1);
+        if again {
+            // the part is attached already, its job closed
+            ok(t.k.pane_show(&t.op, &t.account));
+            t.drone_does("screen", REF1, Some("$ hello"));
+            t.k.advance(20_000);
+        }
+        // the order the other call writes from the same state
+        let other = crate::sim::Kernel {
+            w: std::cell::RefCell::new(t.k.w.borrow().clone()),
+        };
+        let theirs = ok(other.pane_show(&t.op, &t.account));
+        assert_eq!(theirs["seq"], json!(if again { 2 } else { 1 }));
+        let order = other.w.borrow().orders.last().unwrap().1.clone();
+        t.k.w.borrow_mut().other_call = Some(order);
+        let mine = ok(t.k.pane_show(&t.op, &t.account));
+        assert!(t.k.w.borrow().other_call.is_none(), "it came in between");
+        let open = ok(t.k.pane_show(&t.op, &t.account));
+        assert!(mine.get("job").is_none(), "{mine}");
+        assert_eq!(mine, open, "the answer at an open job");
+        let part = t.part("flotte:ScreenJob");
+        assert_eq!(
+            (
+                &part["screenSeq"],
+                &part["screenCount"],
+                &part["screenState"]
+            ),
+            (&theirs["seq"], &theirs["seq"], &json!("open"))
+        );
+    }
+}
+
 #[test]
 fn no_read_no_provider() {
     let t = T::new();
