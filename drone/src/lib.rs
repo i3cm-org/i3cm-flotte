@@ -703,10 +703,11 @@ pub fn enroll_host_failure(e: &HostError) -> Value {
 }
 
 /// An attempt at a removal that failed, as the kernel is told. `message` and `log` are read in the
-/// kernel's failure list: they name no agent, no path and nothing the pane host wrote.
+/// kernel's failure list, `message` also on the module's page: they name no agent, no path and nothing
+/// the pane host wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WipeFailure {
-    pub message: &'static str,
+    pub message: String,
     /// trying again changes nothing
     pub is_final: bool,
     /// error id and HTTP status
@@ -728,11 +729,32 @@ fn plain_id(id: &str) -> &str {
     if ok { id } else { "none" }
 }
 
+/// Whether `id` has the form of an error id of the kernel or a module: words of `a-z`, `0-9` and `_`
+/// that begin with a letter, at least two, joined by dots, at most 64 characters in all.
+fn error_id_form(id: &str) -> bool {
+    let word = |w: &str| {
+        w.starts_with(|c: char| c.is_ascii_lowercase())
+            && w.bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+    };
+    id.len() <= 64 && id.contains('.') && id.split('.').all(word)
+}
+
+/// What the failure list says of a refused report: the error id as the reason, and nothing else of
+/// the answer. Anything that has not the form of an error id is left out.
+pub fn module_refused(id: &str) -> String {
+    if error_id_form(id) {
+        format!("{MODULE_REFUSED} ({id})")
+    } else {
+        MODULE_REFUSED.into()
+    }
+}
+
 /// Judges the pane host's answer to a removal; an agent it does not know is removed.
 pub fn wipe_try(r: Result<(), HostError>) -> Result<(), WipeFailure> {
-    let failure = |message, is_final, log| {
+    let failure = |message: &str, is_final, log| {
         Err(WipeFailure {
-            message,
+            message: message.into(),
             is_final,
             log,
         })
@@ -1958,7 +1980,7 @@ impl Drone {
 
     fn report_refused(&self, g: &Granted, e: &Error) {
         let f = WipeFailure {
-            message: MODULE_REFUSED,
+            message: module_refused(e.error_id()),
             is_final: false,
             log: refusal(e),
         };
@@ -2620,13 +2642,44 @@ mod tests {
             (refused(500, "alpha: /srv/homes/alpha"), HOST_FAILED, false),
         ] {
             let f = wipe_try(Err(e)).unwrap_err();
-            assert_eq!((f.message, f.is_final), (message, is_final));
+            assert_eq!((f.message.as_str(), f.is_final), (message, is_final));
             assert!(!f.log.contains("alpha") && !f.log.contains('/'), "{f:?}");
         }
         assert_eq!(
             wipe_try(Err(refused(502, "tmux"))).unwrap_err().log,
             "pane host: HTTP 502 tmux"
         );
+    }
+
+    #[test]
+    fn a_refused_report_names_the_error_id_and_nothing_that_is_none() {
+        let long = |n: usize| format!("flotte.{}", "a".repeat(n - 7));
+        for id in ["grant.beyond_own", "flotte.managed", "a2.b_1.c", &long(64)] {
+            assert_eq!(
+                module_refused(id),
+                format!("module refused the report ({id})")
+            );
+        }
+        for id in [
+            "",
+            "none",
+            "grant.",
+            ".grant",
+            "grant..own",
+            "grant.1own",
+            "grant._own",
+            "Grant.own",
+            "grant.own alpha",
+            "grant.own\n",
+            "grant.own)",
+            "grant.own-x",
+            "/srv/homes/alpha",
+            "grant.\u{e4}",
+            "00000000-0000-4000-8000-000000000001",
+            &long(65),
+        ] {
+            assert_eq!(module_refused(id), "module refused the report", "{id:?}");
+        }
     }
 
     /// One request as the kernel mock saw it.
@@ -3069,7 +3122,10 @@ mod tests {
             let seen = wipes(script, &socket, &["s1"]);
             assert_eq!(lines(&seen), want, "{what}");
             if want.contains(&fail) {
-                assert_eq!(seen[2].body["message"], json!("module refused the report"));
+                assert_eq!(
+                    seen[2].body["message"],
+                    json!(format!("module refused the report ({})", reports.1))
+                );
                 assert_eq!(seen[2].body["final"], json!(false));
                 assert_eq!(
                     seen[2].body["log"],

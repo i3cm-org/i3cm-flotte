@@ -273,10 +273,12 @@ by whoever wanted it.
   order. `registerDrone`, `reportState`, `tick` and `migrate` therefore leave such a session as it is.
 - **The assignments at the agent's room** end with the room: the kernel ends each as if the module did
   it by hand. One with a right the module does not hold (a profile of another module) refuses the
-  deletion; the attempt fails with `module refused the report` until somebody ends that assignment.
+  deletion; the attempt fails with `module refused the report (grant.beyond_own)` until somebody ends that assignment.
 - **What the drone reports** as `message`: `pane host unreachable`, `pane host could not remove the
   home`, `pane host refused the removal` (the only one with `final: true`) and `module refused the
-  report`. `log` carries error id, HTTP status and the session's id: no name, no path, nothing the
+  report`, with the error id of the refusal in brackets when it has the form of one (words of `a-z`, `0-9`
+  and `_` joined by dots, at most 64 characters), nothing else of the answer; a drone before 0.8.1
+  leaves the id out. `log` carries error id, HTTP status and the session's id: no name, no path, nothing the
   pane host wrote.
 - **`404` from `reportWipe`** means either that the session is gone (reported before) or that the
   kernel refused the deletion and hides it. The drone reads the session again: gone, it is done;

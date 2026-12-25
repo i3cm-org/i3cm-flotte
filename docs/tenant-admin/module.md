@@ -215,7 +215,8 @@ drone's or the pane host's trouble and then say "Try again".
   agent would hang in `removing` for good. Removing the agent once more writes nothing.
 - **An assignment made by hand can keep an agent.** When somebody assigned at the agent's room a
   profile with rights the module does not hold itself, the kernel refuses to delete the room, and
-  the removal fails with `module refused the report`. The home is gone by then. End that assignment
+  the removal fails with `module refused the report (grant.beyond_own)`, from a drone before 0.8.1
+  without the reason in brackets. The home is gone by then. End that assignment
   (whoever made it, or a tenant administrator), then "Try again".
 - **When the order itself is missing,** nothing stands in the failure list and "Try again" does not
   help. The agent carries a task, and "Manage fleets" says so. If `tick` rests, resume it

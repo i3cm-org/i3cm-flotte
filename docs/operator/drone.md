@@ -237,7 +237,7 @@ does not reach the kernel, or it ends in the middle of each removal. Look at the
 | `pane host unreachable` | the pane host runs, and the drone reaches its socket; a removal that takes longer than 12 s counts as this too, and the next attempt finds the home gone |
 | `pane host could not remove the home` | the pane host's log: the file system of the homes, or tmux |
 | `pane host refused the removal` | versions of drone and pane host that do not fit together |
-| `module refused the report` | the home is gone, the kernel or the module refused to delete the session; the drone's log names the error id |
+| `module refused the report (grant.beyond_own)` | the home is gone, the kernel or the module refused to delete the session; the error id in brackets is the reason. A drone before 0.8.1 leaves it out, and so does this one when the answer has none; its log says more |
 | `the lock expired before the work was done` | the drone ended or hung during the removal |
 
 **A fleet whose drone never comes back** keeps its agents `removing`: nobody else can say that the

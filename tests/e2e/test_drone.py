@@ -793,10 +793,10 @@ class JobProtocolTests(World):
         said = self.locks_log("fail")
         self.assertEqual([(e["answer"]["attempts"], e["answer"]["failed"]) for e in said],
                          [(1, False), (2, False), (3, False), (4, False), (5, True)])
-        self.assertEqual({e["params"]["message"] for e in said}, {"module refused the report"})
+        self.assertEqual({e["params"]["message"] for e in said}, {"module refused the report (flotte.managed)"})
         wipe = self.entry(r["agent"])["wipe"]
         self.assertEqual((wipe["failed"]["attempts"], wipe["failed"]["message"], wipe["waiting"]),
-                         (5, "module refused the report", False), wipe)
+                         (5, "module refused the report (flotte.managed)", False), wipe)
         self.assertEqual(self.ok(self.admin, "removeAgent", {"agent": r["agent"]})["state"], "failed")
         self.assertEqual(failures(self.admin), [], "a fleet administrator resolves nothing")
         found = failures(solver)
