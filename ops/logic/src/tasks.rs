@@ -57,6 +57,18 @@ pub const ENDS: [&str; 10] = [
     "escalateTo",
 ];
 
+/// Those of them that are data of the object the task hangs at alone. A link at one of the others
+/// (`parent`, `subtasks`, `occurrences`, `currentOf`) is data of the other task too, which may lie
+/// where the module has no right: ending it could be refused.
+const OWN_ENDS: [&str; 6] = [
+    "assignees",
+    "editor",
+    "series",
+    "current",
+    "concerns",
+    "escalateTo",
+];
+
 /// Characters of a subject at most.
 pub const SUBJECT_MAX: usize = 200;
 /// A prompt or an ended program counts after this long.
@@ -291,6 +303,33 @@ fn own_task(obj: &Value) -> Option<(bool, bool)> {
         || !refs(obj, "subtasks").is_empty()
         || attr(obj, TASK, "recurrence").is_some();
     Some((own, blocked))
+}
+
+/// Whether `obj` carries a task with the role of another module: from 0.8 on the tasks module lets
+/// only that module take it off (`tasks.part_reserved`), so the object cannot be deleted.
+pub fn task_of_another_module(obj: &Value) -> bool {
+    attr_str(obj, TASK, "role")
+        .split_once(':')
+        .is_some_and(|(ns, _)| ns != "flotte" && ns != "tasks")
+}
+
+/// The order operations that delete `obj`, with any task it carries, the module's or somebody
+/// else's. The kernel asks `delete` on every type of an object it deletes. From 0.8 on the tasks
+/// module puts types of its own at a task (`tasks:Open`, `tasks:Escalation`), on which the
+/// module's carrier holds no right; earlier versions do not know them, so its profile cannot name
+/// them. They go with `tasks:Task`, so that is taken off first, in the same order. What links at
+/// other tasks are left end with the object.
+pub fn delete_with_task(obj: &Value) -> Vec<Value> {
+    let id = id_of(obj);
+    let mut ops = Vec::new();
+    if has_type(obj, TASK) {
+        for e in OWN_ENDS {
+            ops.push(json!({ "op": "unlink", "id": id, "end": e }));
+        }
+        ops.push(json!({ "op": "detach", "id": id, "type": TASK }));
+    }
+    ops.push(json!({ "op": "delete", "id": id }));
+    ops
 }
 
 /// The order operations that bring an object's task in step with the wished subject (`None`: no

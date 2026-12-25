@@ -618,13 +618,26 @@ Before it detaches its task the module unlinks all ten ends of `tasks:Task` (`as
 `escalateTo`), in the same order. The CI job `catalog` compares both lists with the pinned
 catalog of `tasks`.
 
+**Deleting an object that carries a task.** The kernel asks `delete` on every type of an object it
+deletes. Tasks 0.8 keeps types of its own at a task: `tasks:Open` while it is open or has a role,
+`tasks:Escalation` once it is escalated. The module's carrier has no right on them, and its profile
+cannot name them, because tasks 0.7 does not know them. Where the module deletes an object
+(`reportWipe`, `removeAgent` and `linkAccount` for an account it made, the upgrade hook), it
+therefore reads the object first. If a task hangs there, whoever put it there, the same order takes
+it off before the `delete`, and the tasks module takes its own types with it. Unlinked before that are only
+the ends that are data of this task alone (`assignees`, `editor`, `series`, `current`, `concerns`,
+`escalateTo`); a link with another task ends with the object. The agent is held before it is read,
+because `syncTasks` may write its task at the same moment. A task with the role of another module
+is one tasks 0.8 lets only that module take off (`422 tasks.part_reserved`): `reportWipe` is refused
+as a whole, and the upgrade hook passes the agent over (`removingInconsistent`).
+
 **Whose task it is.** A task part with the role `flotte:fleetOperator` is the module's. A part
-with another role or none is foreign: never written, never detached, and no second one beside it
+with another role or none is foreign: never written, detached only when its object is deleted, and no second one beside it
 (`foreign` in the run's answer). The module's own task with a parent, subtasks or a recurrence is
 left as it is (`blocked`). The module declares nothing at `tasks:Task`, and its hook `guard` lets
 an `update` that names only `tasks:Task` pass: people with `write` there work on the task.
 
-**Only two schedules write tasks,** never an operation a person or the drone calls. If the tasks
+**Only two schedules write tasks** (apart from a deletion), never an operation a person or the drone calls. If the tasks
 module refuses a write, the kernel drops the whole operation, and with `reportState` or `tick`
 the fleet's work would hang on the tasks module; so the price is a delay instead. Both operations
 are declared like `tick` and could be called by an account; they act only when the identity that
@@ -1068,7 +1081,7 @@ removingInconsistent}`.
 `removingWithoutSession` counts agents being removed that have no session; there should be none,
 and nothing is written for them. `removingInconsistent` counts those passed over because session,
 fleet or room is not as the module built it, or because the home is gone and the room holds an
-assignment the module cannot end; an error of the kernel (a conflict, a time limit) still ends the
+assignment the module cannot end or an object carries a task of another module; an error of the kernel (a conflict, a time limit) still ends the
 upgrade. `Fleet.requestedAt`, `Fleet.boundBy` and `Agent.codeAt` stay empty on what was
 made before 0.5.0: an empty `requestedAt` counts as older than 24 hours, an empty `codeAt` as
 older than 60 minutes, and a task at such a fleet names no assignee until `bindDrone` is called

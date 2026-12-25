@@ -27,7 +27,8 @@
 //! asks `write` on every type the object carries, `write@ns:Type` only on that one. Filters name
 //! part attributes by their bare name: the object's own attribute wins, a name two attachable
 //! types declare is `path.ambiguous`. The tasks module is modelled as far as the module meets it
-//! (`tasks:Task` as a part, its reserved status and role, its ends, the read probe on `role`). A
+//! (`tasks:Task` as a part, its reserved status and role, its ends, the read probe on `role`), as
+//! version 0.7 or, with [`World::marks`], as 0.8, which keeps types of its own at a task. A
 //! type attached again starts empty, as on its first attach. Schedules count their failures
 //! as the kernel does (three in a row: `resting`), and `generator {"action": "list"}` lists them.
 //!
@@ -202,11 +203,19 @@ pub fn profile_rights(name: &str) -> Vec<(&'static [&'static str], &'static [&'s
         // not of the module either: lets a test account read assignments
         "test:assignmentReader" => vec![(R, &["base:Assignment"])],
         // the tasks module's own profiles, as far as tasks are concerned
-        "tasks:reader" => vec![(R, &["tasks:Task"])],
-        "tasks:worker" => vec![(RW, &["tasks:Task"]), (C, &["tasks:Task"])],
+        "tasks:reader" => vec![(R, &["tasks:Task", OPEN, ESCALATION])],
+        "tasks:worker" => vec![
+            (ALL, &["tasks:Task"]),
+            (&["read", "write", "delete"], &[OPEN, ESCALATION]),
+        ],
         _ => vec![],
     }
 }
+
+/// The types tasks 0.8 puts at a task itself ([`World::marks`]): the marker of every task that is
+/// open or has a role, and the record of an escalation.
+pub const OPEN: &str = "tasks:Open";
+pub const ESCALATION: &str = "tasks:Escalation";
 
 pub const PROFILES: &[&str] = &[
     "flotte:viewer",
@@ -615,6 +624,9 @@ pub struct World {
     /// tests: the tasks module knows `role` (0.7.0-alpha.11 and later); without it a query that
     /// names `role` fails, as the read probe expects of tasks 0.6.0
     pub tasks_role: bool,
+    /// tests: the tasks module is 0.8, which keeps [`OPEN`] and [`ESCALATION`] at tasks and
+    /// lets only a role's module take its task off
+    pub marks: bool,
     /// tests: objects at which the tasks module refuses every write of a task
     pub poison: BTreeSet<String>,
     /// tests: objects whose reading by module code fails with this error id (409); a type's name
@@ -1085,8 +1097,10 @@ impl World {
         let Some(o) = self.objs.get(id) else {
             return false;
         };
-        // the carrier reads the module's own parts by its profile, like anyone
-        if account == self.carrier && t.starts_with("flotte:") {
+        // the carrier reads the module's own parts by its profile, like anyone, and so the types
+        // tasks 0.8 puts at a task: none of them
+        if account == self.carrier && (t.starts_with("flotte:") || [OPEN, ESCALATION].contains(&t))
+        {
             return self.carrier_may("read", t, o.rooms.first().map_or("", String::as_str));
         }
         account == self.carrier
@@ -1210,6 +1224,7 @@ impl World {
             }
         }
         let mut created = Map::new();
+        let mut detached: Vec<(String, String)> = Vec::new();
         for op in &list {
             let s = |k: &str| {
                 op.get(k)
@@ -1399,21 +1414,6 @@ impl World {
                     if !self.objs.get(&id).is_some_and(|o| o.parts.contains_key(&t)) {
                         return Err(err("part.not_found", 404));
                     }
-                    // a part leaves no link behind
-                    let linked = REFERENCES.iter().filter(|r| ref_type(r) == t).any(|r| {
-                        self.links
-                            .iter()
-                            .any(|l| l.reference == *r && (l.from == id || l.to == id))
-                    });
-                    if linked {
-                        return Err(error(
-                            "integrity.violated",
-                            409,
-                            "the part still has links",
-                            "",
-                            json!({ "type": t }),
-                        ));
-                    }
                     if self.is(&id, &failure_type(&t)) {
                         return Err(err("requires.unmet", 409));
                     }
@@ -1422,6 +1422,7 @@ impl World {
                     let o = self.objs.get_mut(&id).unwrap();
                     o.parts.remove(&t);
                     o.types.retain(|x| *x != t);
+                    detached.push((id.clone(), t));
                 }
                 "update" => {
                     if !self.objs.contains_key(&id) {
@@ -1550,8 +1551,74 @@ impl World {
                 }
                 other => return Err(err(&format!("order.unknown_op.{other}"), 400)),
             }
+            if self.marks && ["attach", "update", "detach"].contains(&kind.as_str()) {
+                self.mark(&id);
+            }
+        }
+        // a part leaves no link behind; the kernel looks at the end, at the objects still there
+        for (id, t) in detached {
+            let linked = self
+                .links
+                .iter()
+                .any(|l| ref_type(&l.reference) == t && (l.from == id || l.to == id));
+            if linked && self.objs.get(&id).is_some_and(|o| !o.carries(&t)) {
+                return Err(error(
+                    "integrity.violated",
+                    409,
+                    "the part still has links",
+                    "",
+                    json!({ "type": t }),
+                ));
+            }
         }
         Ok(Value::Object(created))
+    }
+
+    /// The hook of tasks 0.8 after a step at an object, written by its own account in the same
+    /// order: [`OPEN`] hangs exactly at tasks that are open or have a role, and both types go with
+    /// the task. The module's hooks do not run for an attached or detached type of another module.
+    fn mark(&mut self, id: &str) {
+        let Some(o) = self.objs.get_mut(id) else {
+            return;
+        };
+        let text = |k: &str| {
+            let v = o.parts.get("tasks:Task").and_then(|m| m.get(k));
+            v.and_then(Value::as_str).map(String::from)
+        };
+        let task = o.carries("tasks:Task");
+        let closed = text("status").is_some_and(|s| s == "done" || s == "cancelled");
+        let open = task && (!closed || text("role").is_some());
+        if open && !o.carries(OPEN) {
+            o.types.push(OPEN.into());
+            o.parts.insert(OPEN.into(), Map::new());
+        }
+        for (t, stays) in [(OPEN, open), (ESCALATION, task)] {
+            if !stays {
+                o.types.retain(|x| x != t);
+                o.parts.remove(t);
+            }
+        }
+    }
+
+    /// The upgrade of the tasks module to 0.8: it marks the tasks that are there.
+    pub fn upgrade_tasks(&mut self) {
+        self.marks = true;
+        let ids: Vec<String> = self.objs.keys().cloned().collect();
+        for id in ids {
+            self.mark(&id);
+        }
+    }
+
+    /// The schedule of tasks 0.8 escalates the task at an object.
+    pub fn escalate(&mut self, id: &str) {
+        assert!(self.marks && self.is(id, "tasks:Task"));
+        let at = json!(crate::time::iso(self.clock));
+        let o = self.objs.get_mut(id).unwrap();
+        o.types.push(ESCALATION.into());
+        let record = json!({ "escalationAt": at, "escalationReason": "overdue" });
+        o.parts
+            .insert(ESCALATION.into(), record.as_object().cloned().unwrap());
+        o.version += 1;
     }
 
     /// The tasks module's rules for a write of a task, as far as the module meets them: a task
@@ -1566,6 +1633,16 @@ impl World {
                 "",
                 json!({ "id": id }),
             ));
+        }
+        // 0.8: a task with the role of a module is taken off by that module alone
+        if self.marks && op["op"] == "detach" && op["type"] == "tasks:Task" {
+            let task = self.objs.get(id).and_then(|o| o.parts.get("tasks:Task"));
+            let role = task.and_then(|m| m.get("role")).and_then(Value::as_str);
+            let of = role.and_then(|r| r.split_once(':')).map(|(ns, _)| ns);
+            let mine = account == self.carrier && of == Some("flotte");
+            if of.is_some_and(|ns| ns != "tasks") && !mine {
+                return Err(err("tasks.part_reserved", 422));
+            }
         }
         let values = match op.get("op").and_then(Value::as_str) {
             Some("attach") => op.get("values").cloned(),
@@ -1672,7 +1749,7 @@ impl World {
         let room = o.rooms.first().map_or("", String::as_str);
         for t in types
             .iter()
-            .filter(|t| t.starts_with("flotte:") || *t == "tasks:Task")
+            .filter(|t| t.starts_with("flotte:") || t.starts_with("tasks:"))
         {
             if !self.carrier_may(art, t, room) {
                 return Err(error(

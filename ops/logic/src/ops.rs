@@ -8,6 +8,7 @@ use serde_json::{Map, Value, json};
 
 use crate::job::{self, Job, Part};
 use crate::rules::{self, Fetch, JobState, Report, Standing};
+use crate::tasks::{delete_with_task, task_of_another_module};
 use crate::units::{self, Notes, Objects, Run, Step, Unit, Work, first_look, look};
 use crate::{
     ACCOUNTS_ROOM, ADMIN_RIGHT, AGENT, AGENT_PROFILE, CODE_MINUTES, DRONE, DRONE_RIGHT, FLEET,
@@ -1109,10 +1110,19 @@ fn module_account(sys: &dyn Host, account: &str) -> Result<bool, String> {
 fn delete_module_account(sys: &dyn Host, account: &str) -> Result<(), String> {
     if module_account(sys, account)? {
         sys.revoke_tokens(account)?;
-        sys.order(&json!([{ "op": "delete", "id": account }]))
+        sys.order(&json!(deletion(sys, account)?))
             .map_err(|e| account_not_deleted(account, e))?;
     }
     Ok(())
+}
+
+/// The order operations that delete an object, with a task it carries ([`delete_with_task`]). One the
+/// carrier does not read is left to the kernel to refuse.
+fn deletion(sys: &dyn Host, id: &str) -> Result<Vec<Value>, String> {
+    Ok(match look(sys, id)? {
+        Some(o) => delete_with_task(&o),
+        None => vec![json!({ "op": "delete", "id": id })],
+    })
 }
 
 /// Whether the account the module made is kept, switched off, instead of deleted: the parameter `k`
@@ -1906,15 +1916,21 @@ pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
 /// every part (also a failure that hangs there), the agent with its task, and its room. The kernel
 /// ends every assignment at the room with it, each as if the carrier ended it by hand: one with a
 /// right the carrier does not hold refuses the whole order. Its slot is free then.
-fn delete_agent(ctx: &Ctx) -> Vec<Value> {
+///
+/// The agent is held before it is read: `syncTasks` attaches and takes off its task while the
+/// removal waits, and an order made for the other state is refused. The others carry a task only
+/// when somebody with the rights for it put one there.
+fn delete_agent(sys: &dyn Host, ctx: &Ctx) -> Result<Vec<Value>, String> {
+    sys.order(&json!([{ "op": "hold", "id": ctx.agent_id }]))?;
     let mut ops = Vec::new();
-    if let Some(s) = &ctx.screen_id {
-        ops.push(json!({ "op": "delete", "id": s }));
+    for id in ctx
+        .screen_id
+        .iter()
+        .chain([&ctx.session_id, &ctx.agent_id, &ctx.agent_room])
+    {
+        ops.extend(deletion(sys, id)?);
     }
-    ops.push(json!({ "op": "delete", "id": ctx.session_id }));
-    ops.push(json!({ "op": "delete", "id": ctx.agent_id }));
-    ops.push(json!({ "op": "delete", "id": ctx.agent_room }));
-    ops
+    Ok(ops)
 }
 
 /// The fleet's drone removed the agent's home: deletes the agent. The drone calls it with its lock
@@ -1933,7 +1949,7 @@ pub fn report_wipe(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value
             json!({ "job": session_id }),
         ));
     }
-    sys.order(&json!(delete_agent(&ctx)))?;
+    sys.order(&json!(delete_agent(sys, &ctx)?))?;
     Ok(json!({ "agent": ctx.agent_id, "removed": true }))
 }
 
@@ -3819,11 +3835,7 @@ pub fn migrate(h: &dyn Host, p: &Value) -> Result<Value, String> {
     // 1. old jobs: objects of the job type that are not sessions
     for j in query_all(h, JOB, json!({ "limit": 500 }))? {
         if !has_type(&j, SESSION) {
-            work.push((
-                "deletedJobs",
-                vec![json!({ "op": "delete", "id": id_of(&j) })],
-                0,
-            ));
+            work.push(("deletedJobs", delete_with_task(&j), 0));
         }
     }
     let agents = query_all(h, AGENT, json!({ "references": true, "limit": 500 }))?;
@@ -3974,7 +3986,17 @@ fn settle_removal(
         if let Some(a) = foreign_assignment_at(h, &ctx.agent_room)? {
             return Err(inconsistent("assignment at the agent's room", &a, &[]));
         }
-        return Ok(Some(("agentsRemoved", delete_agent(&ctx), 0)));
+        // nor would an object with a task only another module takes off
+        for id in ctx
+            .screen_id
+            .iter()
+            .chain([&ctx.session_id, &ctx.agent_id, &ctx.agent_room])
+        {
+            if look(h, id)?.is_some_and(|o| task_of_another_module(&o)) {
+                return Err(inconsistent("task of another module", id, &[]));
+            }
+        }
+        return Ok(Some(("agentsRemoved", delete_agent(h, &ctx)?, 0)));
     }
     // before 0.6.0 a reference named the account
     let requester = Some(attr_str(&s, JOB, &Part::Run.requester()))

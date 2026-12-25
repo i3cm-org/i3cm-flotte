@@ -10,6 +10,7 @@ use crate::sim::{Handle, Kernel, Via};
 use crate::{Host, OPERATIONS, error_id, job, screen};
 
 mod overview;
+mod task_marks;
 
 fn eid(r: Result<Value, String>) -> String {
     match r {
@@ -4235,9 +4236,9 @@ fn link_account_leaves_a_foreign_earlier_account_standing() {
 /// simulation and tests, and the component) is cut into its top-level functions; comment lines are
 /// dropped and all white space removed, so that a delete written in any spacing or across lines is
 /// found. Every `"delete"` there must be an order operation (`"op":"delete"`), and every such
-/// operation must stand in [`DELETES`], by file, function and the expression of its id. An
-/// object is told from an account by that list: only the entry in `delete_module_account` deletes
-/// an account; every other entry names, in its function, the id of an assignment or of one of the
+/// operation must stand in [`DELETES`], by file, function and the expression of its id, every use of
+/// the helpers `deletion` and `delete_with_task` in [`CALLS`]. An object is told from an account by
+/// these lists: only the entry of `delete_module_account` deletes an account; every other entry names, in its function, the id of an assignment or of one of the
 /// module's own objects (job, screen, session, agent, agent room). A new delete anywhere, or one
 /// moved or renamed, makes this test fail until it is added to the list with what it deletes.
 #[test]
@@ -4259,9 +4260,15 @@ fn one_place_deletes_an_account() {
         ("ops.rs", "retire_fleet", "asg", "the drone's assignment"),
         (
             "ops.rs",
-            "delete_module_account",
-            "account",
-            "THE agent account the module made",
+            "deletion",
+            "id",
+            "what its callers name, see CALLS",
+        ),
+        (
+            "tasks.rs",
+            "delete_with_task",
+            "id",
+            "what its callers name, see CALLS",
         ),
         (
             "ops.rs",
@@ -4281,33 +4288,35 @@ fn one_place_deletes_an_account() {
             "a",
             "every assignment of the agent's profile at its room",
         ),
+    ];
+    /// (file, function, call, what it deletes): who uses the two helpers that delete an object
+    /// with the task at it
+    const CALLS: &[(&str, &str, &str, &str)] = &[
+        (
+            "ops.rs",
+            "delete_agent",
+            "deletion(sys,id)",
+            "screen, session, agent and room of an agent whose home is gone",
+        ),
+        (
+            "ops.rs",
+            "delete_module_account",
+            "deletion(sys,account)",
+            "THE agent account the module made",
+        ),
+        (
+            "ops.rs",
+            "deletion",
+            "delete_with_task(&o)",
+            "the object read",
+        ),
         (
             "ops.rs",
             "migrate",
-            "id_of(&j)",
+            "delete_with_task(&j)",
             "a job object of the earlier versions",
         ),
-        (
-            "ops.rs",
-            "delete_agent",
-            "s",
-            "the screen of an agent whose home is gone",
-        ),
-        ("ops.rs", "delete_agent", "ctx.session_id", "its session"),
-        (
-            "ops.rs",
-            "delete_agent",
-            "ctx.agent_id",
-            "the removed agent",
-        ),
-        (
-            "ops.rs",
-            "delete_agent",
-            "ctx.agent_room",
-            "the removed agent's room",
-        ),
     ];
-    const ACCOUNT: (&str, &str) = ("delete_module_account", "account");
     let files: &[(&str, &str)] = &[
         ("lib.rs", include_str!("lib.rs")),
         ("ops.rs", include_str!("ops.rs")),
@@ -4353,6 +4362,7 @@ fn one_place_deletes_an_account() {
     }
     let mut found: Vec<(String, String, String)> = Vec::new();
     let mut callers: Vec<String> = Vec::new();
+    let mut calls: Vec<(String, String, String)> = Vec::new();
     for (file, src) in files {
         for (name, code) in functions(src) {
             // the value of a parameter, no operation
@@ -4375,6 +4385,16 @@ fn one_place_deletes_an_account() {
                 found.push((file.to_string(), name.clone(), id[..end].to_string()));
                 rest = after;
             }
+            for helper in ["deletion(", "delete_with_task("] {
+                for (i, _) in code.match_indices(helper) {
+                    // the head of the helper itself
+                    if code[..i].ends_with("fn") {
+                        continue;
+                    }
+                    let end = i + code[i..].find(')').unwrap() + 1;
+                    calls.push((file.to_string(), name.clone(), code[i..end].to_string()));
+                }
+            }
             if name != "delete_module_account" && code.contains("delete_module_account(") {
                 callers.push(format!("{file} {name}"));
             }
@@ -4390,13 +4410,12 @@ fn one_place_deletes_an_account() {
         found, want,
         "every delete of the module's code, by place and id"
     );
-    assert_eq!(
-        DELETES
-            .iter()
-            .filter(|(_, n, id, _)| (*n, *id) == ACCOUNT)
-            .count(),
-        1
-    );
+    let want: Vec<(String, String, String)> = CALLS
+        .iter()
+        .map(|(f, n, call, _)| (f.to_string(), n.to_string(), call.to_string()))
+        .collect();
+    calls.sort();
+    assert_eq!(calls, want, "every use of the helpers that delete");
     callers.sort();
     assert_eq!(callers, vec!["ops.rs link_account", "ops.rs remove_agent"]);
     // inside the helper: account-info, revoke-tokens, delete, in this order
@@ -4408,7 +4427,7 @@ fn one_place_deletes_an_account() {
     let (info, revoke, delete) = (
         body.find("module_account(sys,account)").unwrap(),
         body.find("revoke_tokens(account)").unwrap(),
-        body.find("\"op\":\"delete\"").unwrap(),
+        body.find("deletion(sys,account)").unwrap(),
     );
     assert!(
         info < revoke && revoke < delete,
