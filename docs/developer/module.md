@@ -702,9 +702,11 @@ administrative operations check, so it shows exactly to those who may use it: ho
 the kernel this version needs refuses a `work` page without one (`page.no_icon`); an earlier one
 refuses the field (`page.unknown_field`).
 
-Both pages read `overview` when they open, after each action, and every 15 seconds. The regular reading rests while the
-browser tab is hidden (`visibilitychange`) and happens at once when it is shown again. It neither begins nor shows its
-answer while a text field holds text or a question is open.
+Both pages read `overview` when they open, after each action that worked, and every 15 seconds. The regular reading rests
+while the browser tab is hidden (`visibilitychange`) and happens at once when it is shown again. It neither begins nor
+shows its answer while a field (text, number or choice) has another value than it was drawn with, or a question is
+open. It does not begin while another reading is under way, unless that one began more than a minute ago
+(`READING_MS`). Readings are numbered: only the newest is shown, whatever comes later from an older one.
 
 What the pages show of 0.5.0, all from `overview`:
 
