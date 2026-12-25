@@ -30,8 +30,7 @@ docker build -f image/Dockerfile.test --target test .                    # tests
 The image runs the pane host as uid 10020, group 10030, with the socket
 `/run/i3cm-flotte/panehost.sock` and the homes in `/home/agents`. Its health
 check asks `GET /v1/health` over the socket. The CI builds the image on every
-push without publishing it; it will be published as
-`ghcr.io/i3cm-org/i3cm-flotte-test` with the first release of the module.
+push without publishing it, so build it yourself as above.
 
 ## Install with compose
 

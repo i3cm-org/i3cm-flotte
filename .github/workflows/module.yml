@@ -7,7 +7,7 @@
 #
 # The module needs kernel 0.13.0-alpha.2 and the module tasks 0.7.0-alpha.11 or newer (the part type
 # tasks:Task with `role`). The component uses the transactions of WIT i3cm:module@0.13.0,
-# which kernel v0.13.0-alpha.1 does not have; the first tag that has them, v0.13.0-alpha.2, follows.
+# which kernel v0.13.0-alpha.1 does not have; v0.13.0-alpha.2 is the first tag that has them.
 # Every job uses the kernel named in `KERNEL_REF` below; the job `kernel` checks that
 # ops/wit/module.wit is that kernel's. typecat runs with the tasks package
 # (`module-deps`, pinned by its sha256). The shared workflow fails on any error but does not compare warnings, so
@@ -29,9 +29,8 @@ permissions:
   contents: read
 
 env:
-  # The one place that names the kernel: a commit on the way to the tag v0.13.0-alpha.2, which
-  # follows. Then: the tag's commit, and its name here.
-  KERNEL_REF: a2a4081c8f7fc2198ca8d4a796472f02109af6d9
+  # The one place that names the kernel: the commit of the tag v0.13.0-alpha.2.
+  KERNEL_REF: 42488ff5aa21a2ec9fa895081e46a2e6b237b46d
 
 jobs:
   kernel:
