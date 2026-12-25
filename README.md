@@ -83,7 +83,7 @@ v0.13.0-alpha.2 follows; v0.13.0-alpha.1 lacks them and does not start any more 
 installed, see [docs/operator/module-install.md](docs/operator/module-install.md)) and the module
 `tasks` 0.7.0-alpha.11 or newer. Its tests
 run against a kernel mock; the checks of 0.5.0 have also run against a real kernel 0.12.8, those of
-0.8.0 not yet against a real kernel 0.13.0. This tree is version 0.8.0; see
+0.8.0 only in part against a real kernel 0.13.0, before its first tag with both features. This tree is version 0.8.0; see
 [docs/release-notes/0.8.0.md](docs/release-notes/0.8.0.md).
 
 - **Pane host:** `i3cm-flotte-panehost` in `panehost/` runs one tmux server
