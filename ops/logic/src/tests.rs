@@ -9,6 +9,8 @@ use crate::job::Part;
 use crate::sim::{Handle, Kernel, Via};
 use crate::{Host, OPERATIONS, error_id, job, screen};
 
+mod overview;
+
 fn eid(r: Result<Value, String>) -> String {
     match r {
         Ok(v) => panic!("expected an error, got {v}"),

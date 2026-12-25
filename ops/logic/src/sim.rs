@@ -182,6 +182,10 @@ pub fn profile_rights(name: &str) -> Vec<(&'static [&'static str], &'static [&'s
                 "base:DroneAccount",
             ],
         )],
+        // not of the module: accounts that read only some of its types
+        "test:fleetReader" => vec![(R, &["flotte:Fleet"])],
+        "test:agentReader" => vec![(R, &["flotte:Fleet", "flotte:Agent"])],
+        "test:sessionReader" => vec![(R, &["flotte:Fleet", "flotte:Session"])],
         // not of the module either: lets a test account read assignments
         "test:assignmentReader" => vec![(R, &["base:Assignment"])],
         // the tasks module's own profiles, as far as tasks are concerned
@@ -203,6 +207,9 @@ pub const PROFILES: &[&str] = &[
     "flotte:drone",
     "flotte:agent",
     "test:accountReader",
+    "test:fleetReader",
+    "test:agentReader",
+    "test:sessionReader",
     "test:assignmentReader",
     "test:tenantAdmin",
     "tasks:reader",
@@ -2962,7 +2969,30 @@ impl Kernel {
             return Err(err("operation.human_only", 409));
         }
         let request = (via != Via::Call).then(|| (caller.to_string(), browser));
+        #[cfg(test)]
+        if op == "overview" {
+            let before = self.overview_before(caller, &params);
+            let now = self.run_as(caller, def, &params, request);
+            // a run past the time limit is lost, whatever it read
+            if !matches!(&now, Err(e) if e.contains("module.timeout")) {
+                assert_eq!(now, before, "overview answers {caller} as before");
+            }
+            return now;
+        }
         self.run_as(caller, def, &params, request)
+    }
+
+    /// What `overview` of version 0.8.1 answers the caller; the time its reads take does not count.
+    #[cfg(test)]
+    fn overview_before(&self, caller: &str, params: &Value) -> Result<Value, String> {
+        let h = Handle {
+            w: &self.w,
+            me: caller.to_string(),
+            read_only: true,
+        };
+        let r = crate::ops::overview_before::overview(&h, params).map_err(|e| module_status(&e));
+        self.w.borrow().lag.set(0);
+        r
     }
 
     /// The lifecycle hook `upgrade` (`migrate`), as the kernel runs it: as the module's first

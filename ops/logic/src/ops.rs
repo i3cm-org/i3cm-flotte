@@ -18,6 +18,9 @@ use crate::{
     version_of,
 };
 
+#[cfg(test)]
+pub(crate) mod overview_before;
+
 // ---------------------------------------------------------------------------------------------
 // Parameters and small helpers
 
@@ -2774,12 +2777,15 @@ fn session_entry(
     s: &Value,
     t: i64,
 ) {
+    // the kernel names only objects the caller reads as targets of a reference: what is named here
+    // need not be read to know that
+    let known_account = entry["account"].as_str().map(String::from);
     let state = attr_str(s, SESSION, "state");
     let since = attr_time(s, SESSION, "stateSince");
     let shares = may_share(caller, sid).unwrap_or(false);
     // the operations on an agent refuse a caller who does not read it
-    let agent = first_ref(s, "agent").is_some_and(|a| caller.get(&a).is_ok());
-    let screen_ok = first_ref(s, "screen").is_some_and(|sc| caller.get(&sc).is_ok());
+    let agent = first_ref(s, "agent").is_some();
+    let screen_ok = first_ref(s, "screen").is_some();
     let held = shares.then(|| {
         let mut out: Vec<Value> = holders(s)
             .iter()
@@ -2820,13 +2826,19 @@ fn session_entry(
         json!(false)
     } else if first_ref(s, "account").as_deref() == Some(id.as_str()) {
         json!(true)
-    } else if caller.me() == id || caller.get(&id).is_ok() {
+    } else if caller.me() == id || known_account.as_ref() == Some(&id) || caller.get(&id).is_ok() {
         json!(false)
     } else {
         Value::Null
     };
-    entry["canStart"] = json!(agent && own.starts && may_start(caller, sid).unwrap_or(false));
-    entry["canStop"] = json!(agent && may_stop(caller, sid).unwrap_or(false));
+    // as `may_stop` decides, from the two answers already here
+    let starts = if agent {
+        may_start(caller, sid)
+    } else {
+        Ok(false)
+    };
+    entry["canStart"] = json!(own.starts && starts == Ok(true));
+    entry["canStop"] = json!(agent && starts.is_ok_and(|starts| starts || shares));
     entry["canShare"] = json!(agent && own.person && shares);
     // asked as `sendKeys` asks: `write` on the session's own type, and never the agent's account
     // at its own pane (it holds that right only to register the pane)
@@ -2886,6 +2898,28 @@ fn health(caller: &dyn Host) -> Value {
     json!({ "schedules": schedules, "tasksOutdated": crate::tasks::outdated(caller) })
 }
 
+/// What the caller reads, by id.
+type ById = std::collections::BTreeMap<String, Value>;
+
+/// All objects of a type the caller reads, with their references.
+fn list_of(caller: &dyn Host, t: &str) -> Result<ById, String> {
+    let all = query_all(caller, t, json!({ "references": true, "limit": 100 }))?;
+    Ok(all.into_iter().map(|o| (id_of(&o), o)).collect())
+}
+
+/// An object from a list read before, or read alone when the list does not have it: a list has only
+/// objects whose part of its type the caller reads, and the object may have come after it.
+fn find<'a>(caller: &dyn Host, list: &'a ById, id: &str) -> Option<std::borrow::Cow<'a, Value>> {
+    use std::borrow::Cow;
+    match list.get(id) {
+        Some(o) => Some(Cow::Borrowed(o)),
+        None => caller.get(id).ok().map(Cow::Owned),
+    }
+}
+
+/// Agents and sessions are read as one list each: for every agent there is then no read of its own, only
+/// questions about rights, and for administrators the state of its account. With `fleet` the lists
+/// would be longer than what is asked for, so the agents of that fleet are read one by one.
 pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
     let only = opt_str(p, "fleet")?;
     let t = now(caller)?;
@@ -2902,7 +2936,20 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
     let rights = std::cell::OnceCell::new();
     let mut seen = std::collections::BTreeSet::new();
     let mut fleets = Vec::new();
-    for f in query_all(caller, FLEET, json!({ "references": true, "limit": 100 }))? {
+    // in this order: an agent a fleet names is in the later lists, unless it went meanwhile
+    let all_fleets = query_all(caller, FLEET, json!({ "references": true, "limit": 100 }))?;
+    let (listed_agents, sessions) = if only.is_some() {
+        (ById::new(), ById::new())
+    } else {
+        let agents = if all_fleets.is_empty() {
+            ById::new()
+        } else {
+            // without the list each agent is read alone
+            list_of(caller, AGENT).unwrap_or_default()
+        };
+        (agents, list_of(caller, SESSION)?)
+    };
+    for f in all_fleets {
         let fid = id_of(&f);
         if only.is_some_and(|o| o != fid) {
             continue;
@@ -2910,7 +2957,11 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
         let mut agents = Vec::new();
         let mut overdue = false;
         for aid in refs(&f, "agents") {
-            let Ok(a) = caller.get(&aid) else { continue };
+            let Some(a) = find(caller, &listed_agents, &aid) else {
+                continue;
+            };
+            let session = first_ref(&a, "session")
+                .and_then(|sid| Some((find(caller, &sessions, &sid)?, sid)));
             let text = |k: &str| {
                 let v = attr_str(&a, AGENT, k);
                 if v.is_empty() { Value::Null } else { json!(v) }
@@ -2934,9 +2985,9 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
             // the code); never a code or a token. The sponsor does not read the account itself,
             // so the reference stays hidden from them: its id comes from the copy on the session.
             let account = first_ref(&a, "account").or_else(|| {
-                first_ref(&a, "session")
-                    .and_then(|sid| caller.get(&sid).ok())
-                    .map(|s| attr_str(&s, SESSION, "accountId"))
+                session
+                    .as_ref()
+                    .map(|(s, _)| attr_str(s, SESSION, "accountId"))
                     .filter(|x| !x.is_empty())
             });
             if can_admin
@@ -2949,12 +3000,10 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
                     "attemptsAfterUse": info.get("attemptsAfterUse"), "lastUsed": info.get("lastUsed"),
                 });
             }
-            if let Some(sid) = first_ref(&a, "session")
-                && let Ok(s) = caller.get(&sid)
-            {
+            if let Some((s, sid)) = &session {
                 seen.insert(sid.clone());
-                session_entry(caller, own, &rights, &mut entry, &sid, &s, t);
-                overdue |= job_overdue(&s, t);
+                session_entry(caller, own, &rights, &mut entry, sid, s, t);
+                overdue |= job_overdue(s, t);
             }
             // the session may keep the id of an account that was deleted while the agent is being
             // removed: the agent says so by saying nothing of it
@@ -2983,20 +3032,17 @@ pub fn overview(caller: &dyn Host, p: &Value) -> Result<Value, String> {
     fleets.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     // sessions shared with the caller (pane profiles only) whose fleet it cannot see
     let mut shared = Vec::new();
-    if only.is_none() {
-        for s in query_all(caller, SESSION, json!({ "references": true, "limit": 100 }))? {
-            let sid = id_of(&s);
-            if seen.contains(&sid) {
-                continue;
-            }
-            // the agent may not be readable: the session stands in for it
-            let id = first_ref(&s, "agent").unwrap_or_else(|| sid.clone());
-            let mut entry = json!({ "id": id, "name": attr_str(&s, SESSION, "agentName"), "account": first_ref(&s, "account") });
-            session_entry(caller, own, &rights, &mut entry, &sid, &s, t);
-            shared.push(entry);
+    for (sid, s) in &sessions {
+        if seen.contains(sid) {
+            continue;
         }
-        shared.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        // the agent may not be readable: the session stands in for it
+        let id = first_ref(s, "agent").unwrap_or_else(|| sid.clone());
+        let mut entry = json!({ "id": id, "name": attr_str(s, SESSION, "agentName"), "account": first_ref(s, "account") });
+        session_entry(caller, own, &rights, &mut entry, sid, s, t);
+        shared.push(entry);
     }
+    shared.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     let health = if can_admin {
         health(caller)
     } else {
