@@ -242,6 +242,7 @@ impl State {
             self.k.w.borrow_mut().sweep_transactions();
             let _ = self.k.schedule();
             let _ = self.k.run_schedule("syncTasks");
+            let _ = self.k.run_schedule("endRights");
             // hourly at minute 30
             if (self.k.now() / 60_000) % 60 == 30 {
                 let _ = self.k.run_schedule("syncAccountTasks");

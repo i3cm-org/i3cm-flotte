@@ -241,6 +241,7 @@ pub const OPERATIONS: &[OpDef] = &[
     op("tick", false, false, false),
     op("syncTasks", false, false, false),
     op("syncAccountTasks", false, false, false),
+    op("endRights", false, false, false),
     OpDef {
         hook_only: true,
         ..op("migrate", false, false, false)
@@ -300,6 +301,7 @@ pub fn dispatch(
         "tick" => ops::tick(caller, p),
         "syncTasks" => tasks::sync_tasks(caller, p),
         "syncAccountTasks" => tasks::sync_account_tasks(caller, p),
+        "endRights" => ops::end_rights(caller, p),
         "migrate" => ops::migrate(caller, p),
         other => Err(error(
             "flotte.unknown_operation",

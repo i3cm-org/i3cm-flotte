@@ -561,8 +561,12 @@ fn displaced(
         .collect()
 }
 
-/// At the agent's room: `flotte:agent` of an account that is not the agent's.
+/// At the agent's room: `flotte:agent` of an account that is not the agent's; none while its removal
+/// waits, as they end with the room.
 fn displaced_accounts(rights: &[PaneRight], agent: &Value, session: &Value) -> Vec<Holder> {
+    if job::wipe(session).is_some() {
+        return Vec::new();
+    }
     let mut bound = refs(agent, "account");
     let copy = attr_str(session, SESSION, "accountId");
     if !copy.is_empty() {
@@ -2979,27 +2983,12 @@ pub fn guard(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, Stri
 /// switched off or on (`accountActive`), a sponsor who is no longer `linkedBy`
 /// (`sponsorChanged`, for accounts of another module, only while it reads the sponsor), and it
 /// drops a sealed code older than its code. It ends or removes nothing because of these.
-/// It ends the assignments the module made that its objects do not name: pane rights ([`strays`]),
-/// `flotte:agent` of another account than the agent's and `flotte:drone` of another drone than the
-/// fleet's ([`displaced`]); one query a run finds them.
 /// Each session is written with its agent, in a transaction of its own ([`crate::units`]).
 pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
     let mut run = Run::new(h, "tick", 60_000, p)?;
     let sessions = query_all(h, SESSION, json!({ "references": true, "limit": 500 }))?;
     let mut agents = query_all(h, AGENT, json!({ "references": true, "limit": 500 }))?;
-    let fleets = query_all(h, FLEET, json!({ "references": true, "limit": 500 }))?;
-    // read after the objects: a right given in between is only looked at again below, never ended.
-    // A slow kernel does without, and so does a run whose query fails: jobs come first
-    let mut rights_error = None;
-    let rights = if run.at_ease() {
-        let [o, w, v] = PANE_PROFILES;
-        rights_with(h, &[o, w, v, AGENT_PROFILE, DRONE]).unwrap_or_else(|e| {
-            rights_error = Some(error_id(&e));
-            Vec::new()
-        })
-    } else {
-        Vec::new()
-    };
+    let fleets = query_all(h, FLEET, json!({ "limit": 500 }))?;
     agents.sort_by_key(id_of);
     let mut sessions: std::collections::BTreeMap<String, Value> =
         sessions.into_iter().map(|s| (id_of(&s), s)).collect();
@@ -3010,7 +2999,6 @@ pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
             .map(id_of)
             .collect(),
         count: TickCount::default(),
-        rights: Vec::new(),
     };
     // each agent with its session, from another agent each run; then the sessions without one
     let at = first_look(run.n, agents.len());
@@ -3034,7 +3022,6 @@ pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
                 .and_then(|a| first_ref(a, "fleet"))
                 .unwrap_or_default(),
             silent: false,
-            stray: !unbound(&rights, s.as_ref(), a.as_ref()).is_empty(),
         };
         members.insert(u.id().to_string(), u.fleet.clone());
         // jobs age without a single read; only what changed at the account takes some
@@ -3049,7 +3036,7 @@ pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
             a.as_ref(),
             run.start,
         ) {
-            Ok(plan) if !plan.is_empty() || u.stray => {
+            Ok(plan) if !plan.is_empty() => {
                 u.silent = plan.silent;
                 waiting.push(u);
             }
@@ -3058,53 +3045,21 @@ pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
             Err(e) => run.error(u.id(), &u.fleet, &e),
         }
     }
-    for f in &fleets {
-        let id = id_of(f);
-        members.insert(id.clone(), id.clone());
-        if displaced_drones(&rights, f).is_empty() {
-            run.fine(&id);
-        } else {
-            waiting.push(TickUnit {
-                session: None,
-                agent: None,
-                fleet: id,
-                silent: false,
-                stray: true,
-            });
-        }
-    }
-    work.rights = rights;
     run.finish(&mut work, waiting, &Notes::new(&fleets, members))?;
     let c = &work.count;
     Ok(run.answer(json!({
         "changed": c.changed, "detached": c.detached, "wipesAdded": c.wipes,
-        "accountsGone": c.cleared, "agentsShown": c.shown, "rightsEnded": c.rights,
-        "rightsLeft": run.left, "rightsError": rights_error.or(run.left_error.clone()),
+        "accountsGone": c.cleared, "agentsShown": c.shown,
     })))
 }
 
-/// The rights the module made at an agent's room that neither its session nor the agent name: pane
-/// rights, and `flotte:agent` of an account that is not the agent's. None at an agent whose removal
-/// waits: they end with its room.
-fn unbound(rights: &[PaneRight], s: Option<&Value>, a: Option<&Value>) -> Vec<Holder> {
-    let Some(s) = s.filter(|s| job::wipe(s).is_none()) else {
-        return Vec::new();
-    };
-    let mut out = strays(rights, s, None);
-    out.extend(a.map_or(Vec::new(), |a| displaced_accounts(rights, a, s)));
-    out
-}
-
-/// A session with its agent, or one of them alone, or a fleet alone (neither of them): what `tick`
-/// writes in one transaction.
+/// A session with its agent, or one of them alone: what `tick` writes in one transaction.
 struct TickUnit {
     session: Option<String>,
     agent: Option<String>,
     fleet: String,
     /// a job the drone never took ends: the fleet's drone is silent since now
     silent: bool,
-    /// rights the module made that its objects do not name are to end here
-    stray: bool,
 }
 
 impl Unit for TickUnit {
@@ -3112,7 +3067,7 @@ impl Unit for TickUnit {
         self.session
             .as_deref()
             .or(self.agent.as_deref())
-            .unwrap_or(&self.fleet)
+            .unwrap_or_default()
     }
     fn fleet(&self) -> &str {
         &self.fleet
@@ -3127,15 +3082,12 @@ struct TickCount {
     wipes: usize,
     cleared: usize,
     shown: usize,
-    rights: usize,
 }
 
 struct TickWork {
     /// the fleets whose drone is marked silent, also by this run
     silent: std::collections::BTreeSet<String>,
     count: TickCount,
-    /// the assignments as the run read them
-    rights: Vec<PaneRight>,
 }
 
 impl Work for TickWork {
@@ -3146,8 +3098,7 @@ impl Work for TickWork {
     /// A later run would not set the mark, since it finds no open job any more.
     fn objects(&self, u: &TickUnit) -> Vec<String> {
         let mut ids: Vec<String> = u.session.iter().chain(&u.agent).cloned().collect();
-        let mark = u.silent && !u.fleet.is_empty() && !self.silent.contains(&u.fleet);
-        if mark || ids.is_empty() {
+        if u.silent && !u.fleet.is_empty() && !self.silent.contains(&u.fleet) {
             ids.push(u.fleet.clone());
         }
         ids
@@ -3163,27 +3114,6 @@ impl Work for TickWork {
         let get = |id: &Option<String>| id.as_ref().and_then(|id| now.get(id));
         let (s, a) = (get(&u.session), get(&u.agent));
         let mut plan = plan_unit(h, s, a, a, t)?;
-        // looked at again on the objects as they are now: a right given since then is named there
-        let mut ends = Vec::new();
-        if u.stray {
-            ends = unbound(&self.rights, s, a);
-        }
-        if u.stray
-            && u.id() == u.fleet
-            && let Some(f) = now.get(&u.fleet)
-        {
-            ends = displaced_drones(&self.rights, f);
-            if attr_str(f, FLEET, "state") == "retired" {
-                // the drone is free for another fleet again
-                plan.ops
-                    .push(json!({ "op": "unlink", "id": u.fleet, "end": "drone" }));
-                let none = json!({ "droneAssignment": null });
-                plan.ops.push(update(&u.fleet, FLEET, none));
-            }
-        }
-        let ends = end_assignments(h, &ends);
-        plan.count.rights += ends.len();
-        plan.ops.extend(ends);
         if plan.silent && !u.fleet.is_empty() && !self.silent.contains(&u.fleet) {
             match now.get(&u.fleet) {
                 Some(f) if attr(f, FLEET, "droneSilentSince").is_none() => plan.ops.push(update(
@@ -3207,17 +3137,6 @@ impl Work for TickWork {
         }))
     }
 
-    /// Without the end of rights: a lock on one of the assignments holds up no job.
-    fn lean(&self, u: &TickUnit) -> Option<TickUnit> {
-        u.stray.then(|| TickUnit {
-            session: u.session.clone(),
-            agent: u.agent.clone(),
-            fleet: u.fleet.clone(),
-            silent: u.silent,
-            stray: false,
-        })
-    }
-
     fn done(&mut self, u: &TickUnit, (c, silent): Self::Done, wrote: bool) {
         if !wrote {
             return;
@@ -3231,8 +3150,130 @@ impl Work for TickWork {
         sum.wipes += c.wipes;
         sum.cleared += c.cleared;
         sum.shown += c.shown;
-        sum.rights += c.rights;
     }
+}
+
+/// Every minute, as the module's carrier: ends the assignments the module made that its objects do
+/// not name. Versions before 0.8.0 could leave some. Pane rights are the session's ([`strays`]),
+/// `flotte:agent` of another account the agent's, `flotte:drone` of another drone the fleet's
+/// ([`displaced`]); a retired fleet also gives its drone free.
+///
+/// The kernel takes no change of assignments inside a transaction, and an order that fails outside of
+/// one takes the whole run with it. So this is a schedule of its own, apart from `tick`, and a run
+/// writes one object, in one order: the object first, in the version its rights were judged by, as
+/// every operation does that gives such a right. Which one, chance decides anew each minute, so that
+/// one that always fails holds up no other. After two failed runs in a row the next only looks: a
+/// third would let the kernel rest the schedule.
+pub fn end_rights(h: &dyn Host, p: &Value) -> Result<Value, String> {
+    if !crate::tasks::carrier_runs(h, "endRights") {
+        return Ok(json!({}));
+    }
+    let start = now(h)?;
+    let answer = |ended: usize, left: usize, e: Option<String>| {
+        Ok(json!({ "rightsEnded": ended, "objectsLeft": left, "rightsError": e }))
+    };
+    let (rights, found) = match left_behind(h) {
+        Ok(x) => x,
+        Err(e) => return answer(0, 0, Some(error_id(&e))),
+    };
+    let failures = crate::tasks::schedule_value(h, "endRights", "failures");
+    if found.is_empty() || failures.and_then(|f| f.as_u64()).unwrap_or(0) >= 2 {
+        return answer(0, found.len(), None);
+    }
+    // an order may wait five seconds for an object, and the kernel ends the run after ten
+    if now(h)? - start >= crate::units::UNIT_START_MS {
+        return answer(0, found.len(), Some("too_slow".into()));
+    }
+    let due = p.get("scheduled").and_then(Value::as_str);
+    let minute = due.and_then(time::parse).unwrap_or(start) / 60_000;
+    let (t, id) = &found[any_of(minute, found.len())];
+    // judged again on the object as it is now: a right given since then is named there
+    let Some(o) = crate::units::look(h, id)? else {
+        return answer(0, found.len() - 1, None);
+    };
+    let ends = match *t {
+        SESSION => session_strays(&rights, &o),
+        AGENT => match first_ref(&o, "session") {
+            Some(s) => crate::units::look(h, &s)?
+                .map_or(Vec::new(), |s| displaced_accounts(&rights, &o, &s)),
+            None => Vec::new(),
+        },
+        _ => displaced_drones(&rights, &o),
+    };
+    let ends = end_assignments(h, &ends);
+    if ends.is_empty() {
+        return answer(0, found.len() - 1, None);
+    }
+    // the same value again: the object gets a new version, so an operation that read it before and
+    // means to end the same assignments is told so
+    let key = match *t {
+        SESSION => "holders",
+        AGENT => "accountAssignment",
+        _ => "droneAssignment",
+    };
+    let mut ops = vec![update(id, t, json!({ key: attr(&o, t, key) }))];
+    if *t == FLEET && attr_str(&o, FLEET, "state") == "retired" {
+        ops = vec![
+            update(id, FLEET, json!({ "droneAssignment": null })),
+            json!({ "op": "unlink", "id": id, "end": "drone" }),
+        ];
+    }
+    let n = ends.len();
+    ops.extend(ends);
+    order_at(h, &o, &ops)?;
+    answer(n, found.len() - 1, None)
+}
+
+/// The assignments of the module's profiles, and the objects with some that they do not name, each
+/// with its type.
+type LeftBehind = (Vec<PaneRight>, Vec<(&'static str, String)>);
+
+fn left_behind(h: &dyn Host) -> Result<LeftBehind, String> {
+    let [o, w, v] = PANE_PROFILES;
+    // read before the objects: one given in between is not among them
+    let rights = rights_with(h, &[o, w, v, AGENT_PROFILE, DRONE])?;
+    let mut found = Vec::new();
+    if !rights.iter().any(PaneRight::ours) {
+        return Ok((rights, found));
+    }
+    let all = |t| query_all(h, t, json!({ "references": true, "limit": 500 }));
+    let sessions: std::collections::BTreeMap<String, Value> =
+        all(SESSION)?.into_iter().map(|s| (id_of(&s), s)).collect();
+    for (id, s) in &sessions {
+        if !session_strays(&rights, s).is_empty() {
+            found.push((SESSION, id.clone()));
+        }
+    }
+    for a in all(AGENT)? {
+        let s = first_ref(&a, "session").and_then(|s| sessions.get(&s));
+        if s.is_some_and(|s| !displaced_accounts(&rights, &a, s).is_empty()) {
+            found.push((AGENT, id_of(&a)));
+        }
+    }
+    for f in all(FLEET)? {
+        if !displaced_drones(&rights, &f).is_empty() {
+            found.push((FLEET, id_of(&f)));
+        }
+    }
+    Ok((rights, found))
+}
+
+/// The pane rights at the session that `holders` does not name; none while the agent's removal waits,
+/// as they end with its room.
+fn session_strays(rights: &[PaneRight], s: &Value) -> Vec<Holder> {
+    if job::wipe(s).is_some() {
+        return Vec::new();
+    }
+    strays(rights, s, None)
+}
+
+/// One of `len` places by chance (splitmix64 of `n`), the same for the same `n`: a fixed round could
+/// go in step with the runs that only look, and never reach some.
+fn any_of(n: i64, len: usize) -> usize {
+    let mut x = (n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    ((x ^ (x >> 31)) % len.max(1) as u64) as usize
 }
 
 /// What `tick` writes at one unit.

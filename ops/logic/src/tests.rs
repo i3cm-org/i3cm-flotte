@@ -6127,7 +6127,10 @@ fn the_overview_tells_fleet_administrators_the_state_of_the_schedules() {
         .iter()
         .map(|g| g["op"].as_str().unwrap())
         .collect();
-    assert_eq!(ops, vec!["syncAccountTasks", "syncTasks", "tick"]);
+    assert_eq!(
+        ops,
+        vec!["endRights", "syncAccountTasks", "syncTasks", "tick"]
+    );
     t.k.w
         .borrow_mut()
         .generators
@@ -9160,7 +9163,7 @@ fn a_busy_session_holds_up_no_other_fleet() {
     let r = ok(t.k.schedule());
     assert_eq!(t.order_count(), count, "at rest nothing is written");
     let zero = json!({ "changed": 0, "detached": 0, "wipesAdded": 0, "accountsGone": 0,
-        "agentsShown": 0, "rightsEnded": 0, "rightsLeft": 0, "rightsError": null, "deferred": 0, "failed": 0, "firstError": null,
+        "agentsShown": 0, "deferred": 0, "failed": 0, "firstError": null,
         "noteFailed": 0 });
     assert_eq!(r, zero);
 }
@@ -9951,7 +9954,11 @@ fn no_pane_right_escapes_two_operations_at_once() {
 
 /// What versions before 0.8.0 could leave: a right the module made that the session does not name.
 fn stray(t: &T, profile: &str, account: &str) -> String {
-    let id = t.k.assign(profile, account, &t.agent_room());
+    made(t, profile, account, &t.agent_room())
+}
+
+fn made(t: &T, profile: &str, account: &str, room: &str) -> String {
+    let id = t.k.assign(profile, account, room);
     let mut w = t.k.w.borrow_mut();
     let o = w.objs.get_mut(&id).unwrap();
     o.attrs.insert("origin".into(), json!(crate::ORIGIN));
@@ -9968,7 +9975,7 @@ fn strays_end_and_rights_given_by_hand_stay() {
         "unsharePane",
         "sharePane",
         "removeAgent",
-        "tick",
+        "endRights",
     ] {
         for profile in ["flotte:paneOwner", "flotte:paneWriter", "flotte:paneViewer"] {
             let t = T::new();
@@ -9981,10 +9988,18 @@ fn strays_end_and_rights_given_by_hand_stay() {
             let other = t.k.assign("flotte:operator", &lost, &t.agent_room());
             let hand = t.k.assign(profile, &admin, &t.agent_room());
             let what = format!("{op} {profile}");
-            if op == "tick" {
-                assert_eq!(ok(t.k.schedule())["rightsEnded"], json!(1), "{what}");
+            if op == "endRights" {
+                assert_eq!(
+                    ok(t.k.run_schedule("endRights"))["rightsEnded"],
+                    json!(1),
+                    "{what}"
+                );
                 let from = t.order_count();
-                assert_eq!(ok(t.k.schedule())["rightsEnded"], json!(0), "{what}");
+                assert_eq!(
+                    ok(t.k.run_schedule("endRights"))["rightsEnded"],
+                    json!(0),
+                    "{what}"
+                );
                 assert!(
                     t.orders_since(from).is_empty(),
                     "at rest nothing is written"
@@ -10056,103 +10071,168 @@ fn the_end_of_a_share_names_a_right_given_by_hand() {
     ok(t.keys(&t.op, "x"));
 }
 
-/// The schedule ends no share that was recorded after it had looked.
+/// Rights left behind end one object a minute, and one that cannot end holds up no other: neither
+/// one that somebody keeps for good, which the kernel does not count as a failure, nor one that
+/// some module refuses, for which every third run only looks. The schedule never rests.
 #[test]
-fn the_schedule_leaves_a_share_recorded_meanwhile() {
-    let t = T::new();
-    t.start(&t.op, REF1);
-    let friend = t.k.person("friend");
-    let id = stray(&t, "flotte:paneWriter", &friend);
-    let owner = t.part("flotte:Session")["holders"][0].clone();
-    let holders = json!({ "holders": [owner, format!("write:{friend}:{id}")] });
-    t.k.w.borrow_mut().meanwhile = Some((t.session.clone(), "flotte:Session", holders));
-    assert_eq!(ok(t.k.schedule())["rightsEnded"], json!(0));
-    assert!(t.k.w.borrow().objs.contains_key(&id));
+fn a_right_that_cannot_end_holds_up_no_other() {
+    for refused in [true, false] {
+        let t = T::new();
+        let lost = t.k.person("lost");
+        let mut gone = Vec::new();
+        for (_, sid) in fleets_with_starts(&t, 5) {
+            let room = t.k.w.borrow().objs[&sid].rooms[0].clone();
+            gone.push(made(&t, "flotte:paneWriter", &lost, &room));
+        }
+        let there = |id: &String| t.k.w.borrow().objs.contains_key(id);
+        for id in &gone[..2] {
+            let mut w = t.k.w.borrow_mut();
+            let set = match refused {
+                true => &mut w.undeletable,
+                false => &mut w.delete_locks,
+            };
+            set.insert(id.clone());
+        }
+        let mut most = 0;
+        for _ in 0..60 {
+            let before = gone.iter().filter(|id| there(id)).count();
+            let r = t.k.run_schedule("endRights");
+            let after = gone.iter().filter(|id| there(id)).count();
+            assert!(before - after <= 1, "one object a run");
+            if let Err(e) = r {
+                let e = error_id(&e);
+                assert_eq!(e, if refused { "some.hook" } else { "lock.held" });
+            }
+            let (state, failures) = t.k.generator("endRights");
+            assert_eq!(state, "active");
+            most = most.max(failures);
+            t.k.advance(60_000);
+        }
+        assert_eq!(most, if refused { 2 } else { 0 });
+        assert!(gone[..2].iter().all(there) && !gone[2..].iter().any(there));
+        // the jobs aged all the while
+        let r = ok(t.k.schedule());
+        assert_eq!((&r["changed"], &r["failed"]), (&json!(5), &json!(0)), "{r}");
+        t.k.w.borrow_mut().undeletable.clear();
+        t.k.w.borrow_mut().delete_locks.clear();
+        for _ in 0..10 {
+            t.k.advance(60_000);
+            ok(t.k.run_schedule("endRights"));
+        }
+        assert!(!gone.iter().any(there));
+    }
 }
 
-/// When the assignments cannot be read, or one of them must not be deleted, the jobs still age: the
-/// answer names the error, and a later run ends the right.
+/// When the assignments cannot be read, the run writes nothing and says why.
 #[test]
-fn rights_that_cannot_end_hold_up_no_job() {
+fn an_unreadable_list_ends_no_right() {
     let t = T::new();
-    let f = fleets_with_starts(&t, 2);
-    let lost = t.k.person("lost");
-    let gone: Vec<String> = f
-        .iter()
-        .map(|(_, sid)| {
-            let room = t.k.w.borrow().objs[sid].rooms[0].clone();
-            let id = t.k.assign("flotte:paneWriter", &lost, &room);
-            let mut w = t.k.w.borrow_mut();
-            let o = w.objs.get_mut(&id).unwrap();
-            o.attrs.insert("origin".into(), json!(crate::ORIGIN));
-            id
-        })
-        .collect();
-    let there = |id: &str| t.k.w.borrow().objs.contains_key(id);
-    let told = |r: &Value| {
-        let of = |k: &str| r[k].clone();
-        json!([
-            of("changed"),
-            of("rightsEnded"),
-            of("rightsLeft"),
-            of("rightsError")
-        ])
-    };
-    // the query fails
-    let query = |e: Option<&str>| {
-        let mut w = t.k.w.borrow_mut();
-        w.unreadable.clear();
-        if let Some(e) = e {
-            w.unreadable.insert("base:Assignment".into(), e.into());
-        }
-    };
-    t.k.advance(crate::rules::OPEN_TIMEOUT_MS + 1);
-    query(Some("query.failed"));
-    assert_eq!(told(&ok(t.k.schedule())), json!([2, 0, 0, "query.failed"]));
-    assert!(t.timed_out(&f[0]) && t.timed_out(&f[1]));
-    query(None);
-    // someone keeps the assignments; new jobs time out all the same
-    for (fleet, _) in &f {
-        let o = ok(t.k.call(
-            &t.admin,
-            "overview",
-            json!({ "fleet": fleet }),
-            Via::Request,
-        ));
-        let agent = o["fleets"][0]["agents"][0]["id"].clone();
-        let p = json!({ "agent": agent });
-        ok(t.k.call(&t.admin, "startSession", p, Via::Request));
+    t.start(&t.op, REF1);
+    let id = stray(&t, "flotte:paneWriter", &t.k.person("lost"));
+    for list in [
+        "base:Assignment",
+        "flotte:Session",
+        "flotte:Agent",
+        "flotte:Fleet",
+    ] {
+        t.k.w.borrow_mut().unreadable = [(list.to_string(), "query.failed".to_string())].into();
+        let r = ok(t.k.run_schedule("endRights"));
+        let none = json!({ "rightsEnded": 0, "objectsLeft": 0, "rightsError": "query.failed" });
+        assert_eq!(r, none, "{list}");
     }
-    assert!(gone.iter().all(|id| !there(id)), "a start ends them");
-    let gone: Vec<String> = f
-        .iter()
-        .map(|(_, sid)| {
-            let room = t.k.w.borrow().objs[sid].rooms[0].clone();
-            let id = t.k.assign("flotte:paneWriter", &lost, &room);
-            let mut w = t.k.w.borrow_mut();
-            let o = w.objs.get_mut(&id).unwrap();
-            o.attrs.insert("origin".into(), json!(crate::ORIGIN));
-            id
-        })
-        .collect();
-    t.k.w.borrow_mut().delete_locks = [gone[0].clone()].into();
-    t.k.advance(crate::rules::OPEN_TIMEOUT_MS + 1);
-    let r = ok(t.k.schedule());
-    assert_eq!(told(&r), json!([2, 1, 1, "lock.held"]), "{r}");
-    assert_eq!((&r["deferred"], &r["failed"]), (&json!(1), &json!(0)));
-    assert!(
-        f.iter()
-            .all(|x| t.job_attr(&x.1, "state") == json!("failed"))
+    t.k.w.borrow_mut().unreadable.clear();
+    // so slow that no order fits into the run any more
+    t.k.w.borrow_mut().read_delay = 900;
+    let r = ok(t.k.run_schedule("endRights"));
+    assert_eq!(
+        (&r["objectsLeft"], &r["rightsError"]),
+        (&json!(1), &json!("too_slow"))
     );
-    assert!(there(&gone[0]) && !there(&gone[1]));
-    // nothing else to do there: nothing is written
-    let version = || t.k.w.borrow().objs[&f[0].1].version;
-    let before = version();
-    assert_eq!(told(&ok(t.k.schedule())), json!([0, 0, 1, "lock.held"]));
-    assert_eq!(version(), before);
-    t.k.w.borrow_mut().delete_locks.clear();
-    assert_eq!(told(&ok(t.k.schedule())), json!([0, 1, 0, null]));
-    assert!(!there(&gone[0]));
+    t.k.w.borrow_mut().read_delay = 0;
+    // only the module's own account ends rights
+    let r = ok(t.k.call(&t.admin, "endRights", json!({}), Via::Request));
+    assert_eq!(r, json!({}));
+    assert!(t.k.w.borrow().objs.contains_key(&id));
+    assert_eq!(ok(t.k.run_schedule("endRights"))["rightsEnded"], json!(1));
+}
+
+/// The schedule and the operations that give rights, each overtaken by the other: whoever comes
+/// second is told so, no valid right ends, and what was left behind is gone in the end.
+#[test]
+fn the_end_of_rights_and_the_operations_leave_each_other_alone() {
+    for i in 0..5 {
+        for schedule_first in [true, false] {
+            let t = T::new();
+            t.start(&t.op, REF1);
+            let (lost, friend) = (t.k.person("lost"), t.k.person("friend"));
+            let (d, a) = (t.k.drone_account("d"), t.k.agent_account("a"));
+            let left = match i {
+                0..=2 => stray(&t, "flotte:paneWriter", &lost),
+                3 => made(&t, "flotte:drone", &t.k.drone_account("x"), &t.fleet_room),
+                _ => stray(&t, "flotte:agent", &t.k.agent_account("x")),
+            };
+            if i == 0 {
+                t.stop(&t.op);
+            }
+            let agent = json!({ "agent": t.agent });
+            let (who, op, p): Asked = match i {
+                0 => (t.op.clone(), "startSession", agent),
+                1 => (t.op.clone(), "stopSession", agent),
+                2 => {
+                    let p = json!({ "agent": t.agent, "to": friend, "mode": "read" });
+                    (t.op.clone(), "sharePane", p)
+                }
+                3 => {
+                    let p = json!({ "fleet": t.fleet, "drone": d });
+                    (t.admin.clone(), "bindDrone", p)
+                }
+                _ => {
+                    let p = json!({ "agent": t.agent, "account": a });
+                    (t.admin.clone(), "linkAccount", p)
+                }
+            };
+            let what = format!("{op}, schedule first: {schedule_first}");
+            if i == 0 {
+                // stopping has ended it already
+                stray(&t, "flotte:paneWriter", &lost);
+            }
+            let (w2, o2, p2) = (who.clone(), op, p.clone());
+            t.k.w.borrow_mut().between = Some(crate::sim::Between(std::sync::Arc::new(move |k| {
+                ok(match schedule_first {
+                    true => k.run_schedule("endRights"),
+                    false => k.call(&w2, o2, p2.clone(), Via::Request),
+                });
+            })));
+            let r = match schedule_first {
+                true => t.k.call(&who, op, p.clone(), Via::Request),
+                false => t.k.run_schedule("endRights"),
+            };
+            assert!(t.k.w.borrow().between.is_none(), "{what}");
+            assert_eq!(eid(r), "version.changed", "{what}");
+            assert_eq!(t.k.generator("endRights").1, 0, "{what}");
+            if schedule_first {
+                ok(t.k.call(&who, op, p, Via::Request));
+            }
+            for _ in 0..3 {
+                t.k.advance(60_000);
+                ok(t.k.run_schedule("endRights"));
+            }
+            assert!(!t.k.w.borrow().objs.contains_key(&left), "{what}");
+            all_recorded(&t, &what);
+            let bound = |at: &str, profile: &str, key: &str| {
+                let there = rights_at(&t, at, profile);
+                let of = if key == "droneAssignment" {
+                    &t.fleet
+                } else {
+                    &t.agent
+                };
+                assert_eq!(there.len(), 1, "{what}");
+                assert_eq!(json!(there[0].0), t.k.w.borrow().attr(of, key), "{what}");
+            };
+            bound(&t.fleet_room, "flotte:drone", "droneAssignment");
+            bound(&t.agent_room(), "flotte:agent", "accountAssignment");
+        }
+    }
 }
 
 /// The drone's assignment at a retired fleet that must not be deleted: the drone stays linked until
@@ -10164,10 +10244,10 @@ fn a_retired_fleet_waits_whole_for_a_locked_assignment() {
     t.k.w.borrow_mut().objs.get_mut(&t.fleet).unwrap().attrs["state"] = json!("retired");
     t.k.w.borrow_mut().delete_locks = [asg.clone()].into();
     let before = t.k.w.borrow().objs[&t.fleet].version;
-    assert_eq!(ok(t.k.schedule())["rightsLeft"], json!(1));
+    assert_eq!(eid(t.k.run_schedule("endRights")), "lock.held");
     assert_eq!(t.k.w.borrow().objs[&t.fleet].version, before);
     t.k.w.borrow_mut().delete_locks.clear();
-    assert_eq!(ok(t.k.schedule())["rightsEnded"], json!(1));
+    assert_eq!(ok(t.k.run_schedule("endRights"))["rightsEnded"], json!(1));
     assert!(!t.k.w.borrow().objs.contains_key(&asg));
 }
 
@@ -10190,7 +10270,10 @@ fn an_assignment_of_an_unreadable_account_is_judged_by_its_id() {
         w.unseen.extend([hidden, t.account.clone()]);
         drop(w);
         let ended = usize::from(bound);
-        assert_eq!(ok(t.k.schedule())["rightsEnded"], json!(ended));
+        assert_eq!(
+            ok(t.k.run_schedule("endRights"))["rightsEnded"],
+            json!(ended)
+        );
         assert_eq!(t.k.w.borrow().objs.contains_key(&id), !bound);
     }
 }
@@ -10408,10 +10491,18 @@ fn the_schedule_ends_the_rights_of_displaced_drones_and_accounts() {
         id
     };
     let there = |id: &str| t.k.w.borrow().objs.contains_key(id);
+    // as many runs as it takes, one object each
     let ended = || {
-        let r = ok(t.k.schedule());
-        assert_eq!(r["failed"], json!(0), "{r}");
-        r["rightsEnded"].clone()
+        let mut n = 0;
+        loop {
+            t.k.advance(60_000);
+            let r = ok(t.k.run_schedule("endRights"));
+            assert_eq!(r["rightsError"], Value::Null, "{r}");
+            n += r["rightsEnded"].as_u64().unwrap();
+            if r["objectsLeft"] == json!(0) {
+                return json!(n);
+            }
+        }
     };
     assert_eq!(ended(), json!(0));
     let bound = [

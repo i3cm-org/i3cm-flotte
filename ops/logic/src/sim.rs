@@ -624,6 +624,8 @@ pub struct World {
     pub busy_ends: BTreeSet<String>,
     /// tests: objects under a delete lock of someone else: neither they nor what they end with goes
     pub delete_locks: BTreeSet<String>,
+    /// tests: objects some module's hook refuses to have deleted
+    pub undeletable: BTreeSet<String>,
     /// tests: `transaction-lock` too answers `object.not_found` for what the caller cannot read, as
     /// orders do
     pub lock_not_found: bool,
@@ -799,6 +801,7 @@ impl World {
             ("tick", "FREQ=MINUTELY"),
             ("syncTasks", "FREQ=MINUTELY"),
             ("syncAccountTasks", "FREQ=HOURLY;BYMINUTE=30"),
+            ("endRights", "FREQ=MINUTELY"),
         ] {
             let id = w.id();
             w.generators.insert(
@@ -1242,6 +1245,7 @@ impl World {
             let from = self.resolve(&s("from"));
             self.check_lock(account, if kind == "link" { &from } else { &id })?;
             match kind.as_str() {
+                "delete" if self.undeletable.contains(&id) => return Err(err("some.hook", 422)),
                 "delete" => self.check_delete_lock(&id)?,
                 "link" => self.check_link_target(&self.resolve(&s("to")))?,
                 _ => {}

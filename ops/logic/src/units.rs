@@ -62,11 +62,6 @@ pub trait Work {
         u: &Self::Unit,
         now: &Objects,
     ) -> Result<Option<Step<Self::Done>>, String>;
-    /// The unit without what it can go without, to be written in its place when the order with it
-    /// is refused. `None`: it has nothing of that kind.
-    fn lean(&self, _: &Self::Unit) -> Option<Self::Unit> {
-        None
-    }
     /// The unit is done; `wrote`: with an order, which is valid now.
     fn done(&mut self, u: &Self::Unit, done: Self::Done, wrote: bool);
 }
@@ -135,8 +130,6 @@ enum Tried<D> {
     Gone,
     Later,
     Failed(String),
-    /// the order itself, or the end of its transaction
-    Refused(String),
     /// not even a transaction
     NoBegin(String),
 }
@@ -166,9 +159,6 @@ pub struct Run<'a> {
     full: bool,
     /// notes at fleets that could not be written
     note_failed: usize,
-    /// units written without what they can go without, and the id of the first error that said so
-    pub left: usize,
-    pub left_error: Option<String>,
 }
 
 impl<'a> Run<'a> {
@@ -204,19 +194,12 @@ impl<'a> Run<'a> {
             worked: 0,
             full: false,
             note_failed: 0,
-            left: 0,
-            left_error: None,
         })
     }
 
     /// Milliseconds since the start; without a clock the time is up.
     fn elapsed(&self) -> i64 {
         self.h.now_ms().map_or(i64::MAX, |t| t - self.start)
-    }
-
-    /// Whether there is time for a list nothing else waits for.
-    pub fn at_ease(&self) -> bool {
-        self.elapsed() < READ_END_MS / 2
     }
 
     /// Whether there is time for the single reads an object needs.
@@ -271,37 +254,16 @@ impl<'a> Run<'a> {
                 continue;
             }
             self.begun += 1;
-            let mut tried = self.try_unit(work, &u);
-            // once more without the part that may be what was refused: the rest must not wait for it
-            let mut left = None;
-            if let Tried::Refused(e) = &tried
-                && class(e) != Class::Full
-                && self.elapsed() < UNIT_START_MS
-                && let Some(lean) = work.lean(&u)
-            {
-                left = Some(e.clone());
-                tried = self.try_unit(work, &lean);
-            }
-            match tried {
+            match self.try_unit(work, &u) {
                 Tried::Done(d, wrote) => {
-                    match left {
-                        None => {
-                            self.worked += 1;
-                            self.fine(u.id());
-                        }
-                        Some(e) => {
-                            self.worked += usize::from(wrote);
-                            self.left += 1;
-                            self.left_error.get_or_insert_with(|| error_id(&e));
-                            self.error(u.id(), u.fleet(), &e);
-                        }
-                    }
+                    self.worked += 1;
+                    self.fine(u.id());
                     work.done(&u, d, wrote);
                 }
                 // no failure, and no sign that writing works either
                 Tried::Gone => self.fine(u.id()),
                 Tried::Later => self.later(u.id()),
-                Tried::Failed(e) | Tried::Refused(e) => {
+                Tried::Failed(e) => {
                     self.full = class(&e) == Class::Full;
                     self.error(u.id(), u.fleet(), &e);
                 }
@@ -431,7 +393,6 @@ fn in_transaction<D>(
         Ok(t) => crate::id_of(&t),
         Err(e) => return Tried::NoBegin(e),
     };
-    let mut ordered = false;
     let r = plan(&tx).and_then(|step| {
         let Step { ops, done } = match step {
             Planned::Order(s) => s,
@@ -441,15 +402,11 @@ fn in_transaction<D>(
         if ops.is_empty() {
             return Ok(Tried::Done(done, false));
         }
-        ordered = true;
         h.order_in(&tx, &json!(ops))?;
         h.end_transaction(&tx, &json!({}))?;
         Ok(Tried::Done(done, true))
     });
-    let r = r.unwrap_or_else(|e| match ordered {
-        true => Tried::Refused(e),
-        false => Tried::Failed(e),
-    });
+    let r = r.unwrap_or_else(Tried::Failed);
     if !matches!(r, Tried::Done(_, true)) {
         // an end that ran into a lock leaves the transaction open, and so do a lock and an order; one
         // an error has ended already refuses this, and nothing is left to do then

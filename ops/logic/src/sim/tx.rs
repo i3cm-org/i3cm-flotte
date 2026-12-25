@@ -24,8 +24,10 @@
 //! Not modelled: operations that run inside a transaction (`tx.in_use`), module code inside an end
 //! (`tx.nested_end`; an end during which it made a side request throws the transaction away also
 //! after `order.retry`), unique values reserved by a transaction (`value.reserved`), the limit of objects
-//! (`tx.too_large`), and rooms and assignments inside a transaction, which the kernel partly refuses
-//! (`tx.unsupported`).
+//! (`tx.too_large`).
+//!
+//! What the kernel keeps in derived tables without versions cannot be written in a transaction
+//! (`tx.unsupported`, [`DERIVED`]): rooms, assignments, memberships, tokens and hiding.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -46,6 +48,20 @@ pub const SLOT_WAIT_MS: i64 = 2_000;
 pub const ROW_WAIT_MS: i64 = 5_000;
 /// Errors that refuse one order of a transaction and leave the transaction open.
 pub const TRANSIENT: &[&str] = &["lock.held", "value.reserved", "order.retry", "tenant.busy"];
+
+/// The types whose objects no transaction makes, changes or ends, directly or with another object
+/// (an account takes its assignments with it, a room those that lie in it). The kernel derives tables
+/// without versions from them (`room_anc`, `room_grant`, `person_room`, `token_hash`), and these
+/// refuse every write in a transaction, as does `object_hidden`. The other tables of that kind
+/// (`module_room`, `module_carrier`, `module_version`, `module_active`) change with an installation
+/// only, never by an order.
+pub const DERIVED: &[&str] = &[
+    "base:Room",
+    "base:Assignment",
+    "base:GroupMembership",
+    "base:Token",
+    "base:Invitation",
+];
 
 /// Who a transaction belongs to: the account, and the module whose code opened it (none for a
 /// client).
@@ -625,6 +641,20 @@ impl World {
         let base = self.committed();
         let gone = base.objs.keys().filter(|id| !w.objs.contains_key(*id));
         let written: BTreeSet<String> = w.touched.iter().chain(gone).cloned().collect();
+        let derived = |id: &String| {
+            [w.objs.get(id), base.objs.get(id)]
+                .into_iter()
+                .flatten()
+                .find_map(|o| o.types.iter().find(|t| DERIVED.contains(&t.as_str())))
+        };
+        let hides = ["hide", "unhide"];
+        let hides = ops
+            .iter()
+            .find_map(|op| hides.iter().find(|k| op["op"] == **k));
+        let what = hides.map(|k| k.to_string());
+        if let Some(t) = what.or_else(|| written.iter().find_map(derived).cloned()) {
+            return Err(refused("tx.unsupported", 400, json!({ "detail": t })));
+        }
         for id in written {
             let there = base.objs.contains_key(&id);
             match w.objs.get(&id) {

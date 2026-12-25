@@ -226,19 +226,21 @@ drone's or the pane host's trouble and then say "Try again".
 
 ## Schedules
 
-The module runs three schedules as its own account. The kernel lists them as generators named
+The module runs four schedules as its own account. The kernel lists them as generators named
 `schedule:<operation>`.
 
 | Schedule | When | Does |
 |---|---|---|
-| `tick` | every minute | ages jobs, closes what the drone never took or never reported, takes ended jobs off after a day, sees to it that every agent being removed has its removal waiting for the drone, keeps the account marks on agents, ends rights an earlier version left behind |
+| `tick` | every minute | ages jobs, closes what the drone never took or never reported, takes ended jobs off after a day, sees to it that every agent being removed has its removal waiting for the drone, keeps the account marks on agents |
 | `syncTasks` | every minute | attaches, updates and takes off the tasks, from what the module itself keeps |
 | `syncAccountTasks` | every hour at minute 30 | the same for agents whose account the module made, with the account's state from the kernel (code tried again, tokens) |
+| `endRights` | every minute | ends rights an earlier version left behind, those of one session, agent or fleet a run; with none left it only reads |
 
 The two task schedules are apart from `tick` on purpose: when the tasks module refuses a write,
 only that one task waits. (Where a task already hangs at an agent or fleet, the
 kernel asks the tasks module about the fleet's own writes there too; a tasks module that refuses
-those holds them up.) Each session, agent and fleet is
+those holds them up.) `endRights` is apart because the kernel ends assignments only in an order of
+their own. Each session, agent and fleet is
 written by itself: one that somebody holds this moment waits for the next run, and one that fails
 holds up no other.
 
@@ -248,8 +250,10 @@ everyone who sees the fleet; it goes when the write works again. `The schedule o
 behind` means that a job should have ended at least five minutes ago: the schedule rests, or it cannot
 write that session. A tenant administrator finds the answers of the last runs in
 `GET /v1/generators/<id>` (`created.result`): `deferred` (waits for the next run), `failed`,
-`firstError` (the first error id) and `noteFailed` (a fleet that could not be marked); that of `tick` also
-`rightsLeft` and `rightsError`: rights left behind that it could not end, and why.
+`firstError` (the first error id) and `noteFailed` (a fleet that could not be marked). `endRights` answers `rightsEnded`,
+`objectsLeft` (how many sessions, agents and fleets still have such rights) and `rightsError` (why it could
+not read them); a right it cannot end shows as a failed run with the error, for example `lock.held`,
+and is tried again. This does not put the schedule to rest and holds up no other right.
 
 **A resting schedule.** After three failed runs in a row the kernel lets a schedule rest. A run fails
 as a whole when it can begin nothing (`flotte.schedule_slow`: reading takes too long), or when nothing

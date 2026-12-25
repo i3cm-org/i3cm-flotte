@@ -687,3 +687,35 @@ fn an_expired_work_lock_is_counted_once_no_transaction_holds_the_object() {
     f.k.advance(60_000);
     assert!(settle());
 }
+
+/// What the kernel derives tables without versions from is refused in a transaction, made or ended,
+/// also with the object that takes it along; outside of one the same order goes through.
+#[test]
+fn derived_tables_refuse_every_write_in_a_transaction() {
+    let f = f();
+    let room = f.k.w.borrow().flotte.clone();
+    let d = f.k.drone_account("d");
+    let asg = f.k.assign("flotte:drone", &d, &room);
+    let below =
+        f.k.w
+            .borrow_mut()
+            .add("base:Room", json!({ "name": "x" }), &[&room]);
+    let ops = [
+        json!({ "op": "delete", "id": asg }),
+        json!({ "op": "delete", "id": below }),
+        json!({ "op": "create", "ref": "r", "room": room, "types": { "base:Room": { "name": "y" } } }),
+    ];
+    for op in &ops {
+        let r = f.code(|s| {
+            let tx = id(&s.begin_transaction(&json!({}))?);
+            let r = s.order_in(&tx, &json!([op]));
+            assert_eq!(eid(r), "tx.unsupported", "{op}");
+            // the transaction is gone with it
+            s.end_transaction(&tx, &json!({}))
+        });
+        assert_eq!(eid(r), "tx.not_open", "{op}");
+    }
+    for op in &ops {
+        f.code(|s| s.order(&json!([op]))).unwrap();
+    }
+}

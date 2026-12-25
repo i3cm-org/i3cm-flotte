@@ -446,21 +446,33 @@ stays.
 
 Versions before 0.8.0 could leave such an assignment. `startSession`, `stopSession` and
 `removeAgent`, and `unsharePane` and `sharePane` for the person they name, therefore look at the
-assignments themselves, and so does the schedule `tick` every minute. They end those of
+assignments themselves, and so does the schedule `endRights` every minute. They end those of
 `paneOwner`, `paneWriter` and `paneViewer` that lie at the agent's room, carry
 `origin: module:flotte` and are not in the list. The kernel alone writes `origin`; an assignment made
 by hand carries none of this module and is never ended here.
 
-`tick` does the same for the two other profiles the module binds: `flotte:drone` at a fleet's room for
+`endRights` does the same for the two other profiles the module binds: `flotte:drone` at a fleet's room for
 another drone than the fleet's (at a retired fleet for every one; it then also unlinks the drone,
 which may be bound elsewhere again), and `flotte:agent` at an agent's room for another account than the
 agent's. It deletes no account and ends no token. An assignment whose account the carrier cannot read is
 judged by its id alone, and stays when the agent or fleet names none.
 
-A right that cannot end holds up nothing else: when the kernel refuses the order, `tick` writes the
-session, agent or fleet once more without it (`rightsLeft` in its answer counts these), and when the
-assignments cannot be read, the run goes on without them. `rightsError` names the first such error. The next
-run tries again.
+`endRights` is a schedule of its own because the kernel changes no assignment inside a transaction
+(`tx.unsupported`), and an order that fails outside of one takes the whole run with it. So a run
+
+- reads the assignments first, then the sessions, agents and fleets, and writes nothing when each
+  right is named: that is the usual run;
+- otherwise writes one object, in one plain order with `expectVersions`, read again just before:
+  the object first, which gives it a new version, then the deletions. The operations that give rights
+  write the same object with the version they read, so one of the two gets `409 version.changed` and
+  nothing of it stays; no valid right ends;
+- takes one by chance, anew each minute, so that one that always fails holds up no other. After two
+  failed runs in a row the next only looks: a third would let the kernel rest the schedule.
+  `lock.held`, `version.changed` and the like do not count as failures there.
+
+Its answer: `rightsEnded`, `objectsLeft` (sessions, agents and fleets that still have such rights) and
+`rightsError`: why the assignments or objects could not be read (nothing is written then), or
+`too_slow` when reading left no time for an order.
 
 ## Filters and schedules
 
@@ -482,8 +494,9 @@ these events, also without a right on the job parts: when a job opens, never wha
 | `tick` | `FREQ=MINUTELY` | ages jobs and keeps the marks on agents (below) |
 | `syncTasks` | `FREQ=MINUTELY` | the module's tasks, from its own attributes ([Tasks](#tasks)) |
 | `syncAccountTasks` | `FREQ=HOURLY;BYMINUTE=30` | the tasks of agents whose account the module made, with `account-info` ([Tasks](#tasks)) |
+| `endRights` | `FREQ=MINUTELY` | ends rights the module made that its objects do not name, one object a run ([Pane rights](#pane-rights-of-a-run)) |
 
-**How a schedule runs.** Every session, agent or fleet a schedule writes is a unit of its own, in an
+**How a schedule runs.** (`endRights` runs differently, see there.) Every session, agent or fleet a schedule writes is a unit of its own, in an
 explicit transaction of its own: begin, lock, read again, plan from that, one order, end. A unit
 that fails or is held by someone else is counted and costs nobody else anything. The kernel gives
 a run ten seconds; the code is `ops/logic/src/units.rs`, with its times in one place:
@@ -538,8 +551,7 @@ stop displaced the start and was never reported); every end of a `keys` job empt
 an ended part is taken off its session a day after it ended; an agent `removing` whose session
 carries no `flotte:WipeJob` gets it (`wipesAdded` in the answer), and a session that carries it is
 left alone; an active agent whose account was deleted outside the module loses the
-copy of the account's id on its session and the id of its assignment; and a right the module made
-that its objects do not name ends (`rightsEnded`; [Pane rights](#pane-rights-of-a-run)).
+copy of the account's id on its session and the id of its assignment.
 
 For jobs `enroll` and the account attributes of active agents it also does this, writing an agent
 only on a change:

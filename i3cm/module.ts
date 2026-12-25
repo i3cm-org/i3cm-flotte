@@ -170,6 +170,10 @@ export const operations: Op[] = [
    * accounts the module made. They act only when the module's carrier runs them. */
   { name: "syncTasks" },
   { name: "syncAccountTasks" },
+  /** Schedule: ends the assignments the module made that its objects do not name, one object a run.
+   * Apart from `tick`: the kernel takes no change of assignments inside a transaction. Acts only
+   * when the module's carrier runs it. */
+  { name: "endRights" },
   /** Upgrade hook (runs as the module's carrier): deletes the jobs of versions before 0.5.0 and
    * settles what they left; ends the references of versions before 0.6.0 that only noted who
    * started a session or asked for a job, and keeps the account's id as a text. */
@@ -200,6 +204,7 @@ export const schedules: ScheduleDef[] = [
   { op: "tick", rrule: "FREQ=MINUTELY" },
   { op: "syncTasks", rrule: "FREQ=MINUTELY" },
   { op: "syncAccountTasks", rrule: "FREQ=HOURLY;BYMINUTE=30" },
+  { op: "endRights", rrule: "FREQ=MINUTELY" },
 ];
 
 /** Pages of the module, listed in the order declared here. `main` for whoever holds a profile of
