@@ -180,6 +180,18 @@ jobs:
           node .i3cm-kernel/tools/typecat/typecat.mjs .i3cm-kernel/types --module "$f" --module . --out "$RUNNER_TEMP/catalog.json"
           node tests/catalog/check.mjs "$RUNNER_TEMP/catalog.json"
 
+  version:
+    # The version in the operator pages, the compose example and the manifests is the package's
+    # (tests/version/test_version.py).
+    name: version
+    # public repository: GitHub-hosted runners only, never the self-hosted ones
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: One version throughout
+        run: python3 -I -B tests/version/test_version.py -v
+
   package:
     # The package as the release packs it carries nothing of the test modules under tests/, every
     # file of its browser code is loaded by a page and every element defined there, it names the
@@ -224,7 +236,7 @@ jobs:
 
   release:
     # only for a version tag, and only once every check of the run has passed
-    needs: [kernel, ci, ui, typecat, features, catalog, package, notes]
+    needs: [kernel, ci, ui, typecat, features, catalog, version, package, notes]
     if: github.ref_type == 'tag' && github.event_name == 'push'
     uses: i3cm-org/.github/.github/workflows/release.yml@b52aea1ae3a13e04781df6f322322d20a4ed99de
     permissions:
