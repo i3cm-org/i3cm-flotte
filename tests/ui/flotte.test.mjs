@@ -409,7 +409,7 @@ test("manage fleets: a missing right or any other refusal shows no way out", asy
   globalThis.confirm = () => true;
   for (const [op, status, body] of [
     ["removeAgent", 404, { error_id: "rights.denied", description: "no right for this", hint: "Ask for the profile." }],
-    ["removeAgent", 409, { error_id: "version.changed", description: "changed meanwhile", hint: "" }],
+    ["removeAgent", 409, { error_id: "tenant.busy", description: "too much at once", hint: "" }],
     ["linkAccount", 404, { error_id: "rights.denied", description: "no right for this", hint: "" }],
     ["linkAccount", 422, { error_id: "flotte.bad_account", description: "cannot be the agent's account", hint: "" }],
   ]) {
@@ -1000,7 +1000,7 @@ const opCalls = (api, op) => api.calls.filter((c) => c.path === `/v1/modules/flo
 const held = (error_id = "lock.held", status = 409) => ({ status, body: { error_id, description: "raw" } });
 
 test("an operation that meets a held object is repeated with the same key, three times, a second apart", async () => {
-  for (const id of ["lock.held", "order.retry"]) {
+  for (const id of ["lock.held", "order.retry", "version.changed"]) {
     let left = 3;
     const at = [];
     const { p, api } = page({
@@ -1046,12 +1046,26 @@ test("after three repeats the page says that the agent is being updated", async 
   assert.match(readFileSync("i3cm/i18n/en.ftl", "utf8"), /^flotte-ui-error-lock-held = The agent is being updated right now\. Try again in a moment\.$/m);
 });
 
+test("a removal that meets a change in between is repeated, and shows no way out after the last repeat", async () => {
+  globalThis.confirm = () => true;
+  const { p, api } = fleetsPage({
+    "POST /v1/modules/flotte/ops/overview": { body: { ...overview(agent()), canAdmin: true } },
+    "POST /v1/modules/flotte/ops/removeAgent": held("version.changed"),
+  });
+  await settle(); await settle();
+  click(find(p, "data-do", "remove"));
+  await wait(3400);
+  assert.equal(opCalls(api, "removeAgent").length, 4);
+  assert.match(p.querySelector(".flotte-note").textContent, /flotte-ui-error-lock-held/);
+  assert.equal(p.querySelector(".flotte-way-out"), null);
+});
+
 test("nothing is repeated when it is open whether the call took effect, nor after any other refusal", async () => {
   const lost = () => { throw new TypeError("fetch failed"); };
   const timeout = () => { throw new DOMException("timed out", "TimeoutError"); };
   for (const [name, answer] of [
     ["network", lost], ["timeout", timeout], ["502", held("gateway.lost", 502)], ["503", held("lock.held", 503)],
-    ["504", held("module.timeout", 504)], ["other", held("flotte.job_pending")], ["busy", held("server.busy")],
+    ["504", held("module.timeout", 504)], ["500", held("version.changed", 500)], ["other", held("flotte.job_pending")], ["busy", held("server.busy")],
   ]) {
     const { p, api } = page({
       "POST /v1/modules/flotte/ops/overview": { body: overview(withSession("stopped")) },

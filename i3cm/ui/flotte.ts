@@ -415,8 +415,10 @@ export function pause(ms: number): Promise<void> {
 }
 
 /** The refusals of a moment: someone else holds the object, most often a run of the module's own
- * schedules. Nothing was done, and the kernel keeps no refusal for an `Idempotency-Key`. */
-const HELD_ERRORS = ["lock.held", "order.retry"];
+ * schedules, or wrote it between the operation's reading and its order (`version.changed`; the
+ * repeat reads it anew). The kernel runs an operation in one order and answers so only before that
+ * is committed: nothing was done, and it keeps no refusal for an `Idempotency-Key`. */
+const HELD_ERRORS = ["lock.held", "order.retry", "version.changed"];
 /** How often, and after what pause, the page repeats a call refused so. */
 export const HELD_TIMES = 3;
 export const HELD_MS = 1_000;

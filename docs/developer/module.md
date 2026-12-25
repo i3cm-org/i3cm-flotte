@@ -406,7 +406,7 @@ Errors of the pane routes (the kernel's):
 | `operation.pane_only` | 409 | `showPane` or `sendKeys` called past the pane routes | a build error |
 | `module.upgrade_pending` | 409 | the module does not take part in the tenant yet (a failed sync or upgrade) | the module is not ready yet |
 | `module.no_runtime` | 404 | the server runs without module code | the pane cannot be reached on this server |
-| `lock.held`, `order.retry` | 409 | someone else holds the session this moment, most often a run of the module's own schedules | repeats a snapshot by itself, then: the agent is being updated |
+| `lock.held`, `order.retry`, `version.changed` | 409 | someone else holds the session this moment, most often a run of the module's own schedules, or wrote it in between | repeats a snapshot by itself, then: the agent is being updated |
 | `flotte.own_pane` | 422 | the session's own agent account types into its pane (the module's) | an agent does not type into its own pane |
 
 For input the kernel checks, in this order: a token of the caller's own, module code on the server, the length, the pane
@@ -414,13 +414,16 @@ object (`pane.no_provider`, `pane.ambiguous`), `write`, and only then the `Idemp
 `operation.human_only` (409) belongs to the operations for people (`sharePane` and the others
 marked *person*), not to the pane routes; the page explains it too.
 
-**When input meets a held session** the answer is `409 lock.held`, as the kernel gives it: nothing was
+**When input meets a held session** the answer is `409 lock.held` or `409 order.retry`, and when
+someone wrote the session in between `409 version.changed`, as the kernel gives it: nothing was
 typed and no job was made, and nobody repeats the input by itself. The caller may repeat it with the
 same `Idempotency-Key`; the kernel keeps no refusal for a key. After any answer that leaves the outcome
 open (a lost connection, a timeout, a 5xx) look into the pane first: a repeat could type twice.
 
-**The page repeats its own calls** after `409 lock.held` and `409 order.retry`, up to three times, a
-second apart, with the same `Idempotency-Key`; the snapshot, a plain `GET`, likewise. Then it says
+**The page repeats its own calls** after `409 lock.held`, `409 order.retry` and `409 version.changed`,
+up to three times, a second apart, with the same `Idempotency-Key`; the snapshot, a plain `GET`,
+likewise. The kernel runs an operation in one order and gives these answers only before it commits, so
+nothing of the call has taken effect. Then it says
 that the agent is being updated. After a lost connection, a timeout or a 5xx it repeats nothing.
 
 **Snapshots** are plain text with SGR sequences only: at most 50 lines of 1,000 visible
