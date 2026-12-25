@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """One version throughout: every number of this version in the files below is the module's, the one
-of the package (i3cm/module.ts). A number left behind when the version is raised fails here.
+of the package (i3cm/module.ts). A number left behind when the version is raised fails here. In the
+run of a tag, the tag must be `v` and that version, and its release notes must not say "In preparation".
 
     python3 -I -B tests/version/test_version.py
 """
 
+import os
 import pathlib
 import re
 import unittest
@@ -15,6 +17,14 @@ PANEHOST, DRONE = rf"localhost/i3cm-flotte-panehost:{V}(?![0-9A-Za-z.-])", rf"lo
 CARGO, INIT = rf'(?m)^version = "{V}"$', rf'(?m)^__version__ = "{V}"$'
 # file: patterns whose group is the version, each with how often it stands there at least
 PLACES = {
+    "README.md": {rf"The module `flotte` \({V}, before 1\.0\)": 1, rf"This tree is version {V}(?![0-9A-Za-z-])": 1,
+                  rf"docs/release-notes/{V}\.md": 2},
+    # the package of the version before, the way back, stands in the same page and is no place
+    "docs/operator/module-install.md": {rf"(?m)^flotte {V} needs": 1, rf"does with flotte {V} \|": 1,
+                                        rf"module check /check/flotte-{V}\.tar\.gz": 1,
+                                        rf"(?m)^   i3cm-server module install flotte-{V}\.tar\.gz$": 1,
+                                        rf"leaves flotte {V} in": 1, rf"and flotte {V} is not loaded": 1,
+                                        rf"recorded for the module, {V}, is newer": 1},
     "docs/operator/drone.md": {rf"\*\*Version {V}, before 1\.0": 1, rf"--branch v{V}(?![0-9A-Za-z.-])": 1,
                                PANEHOST: 1, DRONE: 2},
     "docs/operator/panehost.md": {rf"version `{V}`": 1, PANEHOST: 1},
@@ -44,7 +54,39 @@ def problems(name: str, text: str, version: str) -> list:
     return found
 
 
+
+def notes_of(version: str):
+    path = ROOT / "docs" / "release-notes" / f"{version}.md"
+    return path.read_text(encoding="utf-8") if path.is_file() else None
+
+
+def tag_problems(ref_type: str, ref_name: str, version: str, notes) -> list:
+    """What speaks against this tag; nothing on a branch. `notes`: None when there are none."""
+    if ref_type != "tag":
+        return []
+    found = [] if ref_name == f"v{version}" else [f"tag {ref_name}, but the package is version {version}"]
+    if notes is None:
+        found.append(f"no release notes {version}.md")
+    elif re.search(r"in\s+preparation", notes, re.IGNORECASE):
+        found.append(f"the release notes {version}.md still say: in preparation")
+    return found
+
+
 class Version(unittest.TestCase):
+    def test_a_tag_is_the_version_of_the_package_and_its_notes_are_ready(self):
+        version = package_version()
+        env = os.environ
+        self.assertEqual(tag_problems(env.get("GITHUB_REF_TYPE", ""), env.get("GITHUB_REF_NAME", ""), version, notes_of(version)), [])
+
+    def test_a_tag_that_does_not_fit_is_found(self):
+        draft = "# flotte 1.2.3\n\n> **In preparation,** not released.\n"
+        for ref, notes, least in (("v1.2.3", "# flotte 1.2.3\n", 0), ("v1.2.4", "# flotte 1.2.3\n", 1), ("1.2.3", "", 1),
+                                  ("v1.2.3-alpha.1", "", 1), ("v1.2.3", draft, 1), ("v1.2.3", "still in\npreparation", 1),
+                                  ("v1.2.3", None, 1), ("v1.2.4", draft, 2)):
+            with self.subTest(ref=ref, notes=notes):
+                self.assertEqual(len(tag_problems("tag", ref, "1.2.3", notes)), least)
+        self.assertEqual(tag_problems("branch", "main", "1.2.3", draft), [])
+
     def test_every_place_names_the_version_of_the_package(self):
         self.assertEqual([p for name in PLACES for p in problems(name, read(name), package_version())], [])
 

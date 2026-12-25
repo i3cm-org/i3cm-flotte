@@ -181,7 +181,8 @@ jobs:
           node tests/catalog/check.mjs "$RUNNER_TEMP/catalog.json"
 
   version:
-    # The version in the operator pages, the compose example and the manifests is the package's
+    # The version in the README, the operator pages, the compose example and the manifests is the
+    # package's; a tag is that version, and its release notes are not in preparation any more
     # (tests/version/test_version.py).
     name: version
     # public repository: GitHub-hosted runners only, never the self-hosted ones
