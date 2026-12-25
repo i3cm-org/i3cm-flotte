@@ -3133,7 +3133,8 @@ pub fn guard(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, Stri
 /// (`sponsorChanged`, for accounts of another module, only while it reads the sponsor), and it
 /// drops a sealed code older than its code. It ends or removes nothing because of these.
 /// Each session is written with its agent, in a transaction of its own ([`crate::units`]); an agent
-/// whose session has a removal waiting alone, so that the drone's lock and the schedule's never meet.
+/// whose session has a removal waiting alone, so that the drone's lock and the schedule's never
+/// meet at the session.
 pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
     let mut run = Run::new(h, "tick", 60_000, p)?;
     let sessions = query_all(h, SESSION, json!({ "references": true, "limit": 500 }))?;
