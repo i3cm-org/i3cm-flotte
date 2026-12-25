@@ -26,8 +26,8 @@
 //! asks `write` on every type the object carries, `write@ns:Type` only on that one. Filters name
 //! part attributes by their bare name: the object's own attribute wins, a name two attachable
 //! types declare is `path.ambiguous`. The tasks module is modelled as far as the module meets it
-//! (`tasks:Task` as a part, its reserved status and role, its ends, the read probe on `role`), and
-//! a detached part's values come back when it is attached again. Schedules count their failures
+//! (`tasks:Task` as a part, its reserved status and role, its ends, the read probe on `role`). A
+//! type attached again starts empty, as on its first attach. Schedules count their failures
 //! as the kernel does (three in a row: `resting`), and `generator {"action": "list"}` lists them.
 //!
 //! Failed attempts are counted as in kernel 0.13: a lock by a filter on a processing type
@@ -400,8 +400,6 @@ pub struct Obj {
     pub attrs: Map<String, Value>,
     /// the attributes of each attached type
     pub parts: BTreeMap<String, Map<String, Value>>,
-    /// the values of a detached part, which come back when it is attached again (kernel 0.12.8)
-    pub ghosts: BTreeMap<String, Map<String, Value>>,
     pub rooms: Vec<String>,
     pub version: u64,
     pub texts: BTreeMap<String, String>,
@@ -545,6 +543,9 @@ pub struct World {
     /// tests: the kernel refuses the next assignment to an account of another module with this
     /// `reason` of `grant.agent_reserved`, whatever the conditions
     pub refuse_grant: Option<String>,
+    /// the open order was started by an agent a person invited: also as the carrier it gives and
+    /// ends no rights (`grant.reserved`)
+    delegated: bool,
     /// tests: the carrier does not see the reference `sponsor` of an agent account
     pub hide_sponsor: bool,
     /// tests: references protect their target, as announced for kernel 0.13: deleting an account
@@ -597,6 +598,8 @@ pub struct World {
     pub vanish: Option<(String, bool)>,
     /// tests: objects another order is writing; a side request waits for them in vain
     pub busy_rows: BTreeSet<String>,
+    /// tests: the same, but only the end of a transaction meets the other order
+    pub busy_ends: BTreeSet<String>,
     /// tests: no slot for side requests of module code comes free
     pub no_slot: bool,
     /// tests: milliseconds each side request of module code takes
@@ -1244,6 +1247,9 @@ impl World {
                                 json!({ "attribute": "profile" }),
                             ));
                         };
+                        if self.delegated {
+                            return Err(delegated_refusal(&t));
+                        }
                         self.check_grant(account, profile, &room)?;
                     }
                     let mut a = attrs.as_object().cloned().unwrap_or_default();
@@ -1277,19 +1283,9 @@ impl World {
                     }
                     self.touch(&id);
                     let o = self.objs.get_mut(&id).unwrap();
-                    // the values of an earlier part come back (kernel 0.12.8); the tasks module
-                    // empties a description the attach does not name
-                    let mut values = o.ghosts.remove(&t).unwrap_or_default();
-                    if t == "tasks:Task" {
-                        values.remove("description");
-                    }
-                    for (k, v) in op["values"].as_object().cloned().unwrap_or_default() {
-                        if v.is_null() {
-                            values.remove(&k);
-                        } else {
-                            values.insert(k, v);
-                        }
-                    }
+                    // only what is given: nothing of an earlier part of the type comes back
+                    let mut values = op["values"].as_object().cloned().unwrap_or_default();
+                    values.retain(|_, v| !v.is_null());
                     o.types.push(t.clone());
                     o.parts.insert(t, values);
                 }
@@ -1319,8 +1315,7 @@ impl World {
                     self.attempts.remove(&(id.clone(), t.clone()));
                     self.touch(&id);
                     let o = self.objs.get_mut(&id).unwrap();
-                    let values = o.parts.remove(&t).unwrap_or_default();
-                    o.ghosts.insert(t.clone(), values);
+                    o.parts.remove(&t);
                     o.types.retain(|x| *x != t);
                 }
                 "update" => {
@@ -1432,6 +1427,9 @@ impl World {
                     let mut ends = vec![id.clone()];
                     if self.is(&id, "base:Room") {
                         ends.extend(self.room_ends(account, &id)?);
+                    }
+                    if self.delegated && ends.iter().any(|x| self.is(x, "base:Assignment")) {
+                        return Err(delegated_refusal("base:Assignment"));
                     }
                     self.touch(&id);
                     for x in &ends {
@@ -1624,7 +1622,6 @@ impl World {
                     "message": report["message"], "tool": report["tool"], "toolVersion": report["toolVersion"],
                     "failedAt": crate::time::iso(self.clock), "attempts": count, "final": is_final,
                     "processingType": t, "context": context,
-                    "resolution": null, "resolvedAt": null, "resolvedBy": null,
                 } }]),
             );
             self.locks = held;
@@ -2090,6 +2087,9 @@ impl World {
         if me != self.carrier {
             return Err(err("module.not_carrier", 400));
         }
+        if self.delegated {
+            return Err(delegated_refusal("token"));
+        }
         if self.fail_revoke {
             return Err(err("kernel.unavailable", 503));
         }
@@ -2430,6 +2430,22 @@ impl Host for Handle<'_> {
     }
 }
 
+/// Whether a failure is still to be resolved: one that names a resolution is in no list.
+fn open_failure(f: &Map<String, Value>) -> bool {
+    f.get("resolution").is_none_or(Value::is_null)
+}
+
+/// The refusal of an order that would give or end rights, or end tokens, for an invited agent.
+fn delegated_refusal(t: &str) -> String {
+    error(
+        "grant.reserved",
+        404,
+        "an order of an agent a person invited creates or ends no assignment, membership or token, also not through module code",
+        "",
+        json!({ "type": t, "reason": "delegated" }),
+    )
+}
+
 /// The kernel's rights for each operation of an order of `caller`.
 fn allowed(w: &World, caller: &str, list: &[Value]) -> Result<(), String> {
     for op in list {
@@ -2645,6 +2661,7 @@ impl Kernel {
             let mut w = self.w.borrow_mut();
             // side requests write there too: what they did outlives a failure of the operation
             w.base = Some(Box::new(w.clone()));
+            w.delegated = w.attr(caller, "delegated") == json!(true);
             w.request = request;
             w.secret_op = def.secret_result;
         }
@@ -2685,6 +2702,7 @@ impl Kernel {
         }
         let mut w = self.w.borrow_mut();
         w.clock += spent;
+        w.delegated = false;
         w.request = None;
         w.secret_op = false;
         r
@@ -3138,7 +3156,7 @@ impl Kernel {
             }
             let w = self.w.borrow();
             for (id, o) in &w.objs {
-                if let Some(f) = o.of(&failure_type(t)) {
+                if let Some(f) = o.of(&failure_type(t)).filter(|f| open_failure(f)) {
                     out.push(json!({
                         "id": id, "processingType": t, "context": context, "message": f.get("message"),
                         "attempts": f.get("attempts"), "readable": w.reads(caller, id),
@@ -3163,7 +3181,12 @@ impl Kernel {
             return Err(err("rights.denied", 404));
         }
         let ft = failure_type(t);
-        if !self.w.borrow().is(id, &ft) {
+        let open = {
+            let w = self.w.borrow();
+            let f = w.objs.get(id).and_then(|o| o.of(&ft));
+            f.is_some_and(open_failure)
+        };
+        if !open {
             return Err(err("failure.not_found", 404));
         }
         let saved = self.w.borrow().clone();

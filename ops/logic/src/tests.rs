@@ -7143,6 +7143,45 @@ fn a_part_of_another_module_blocks_typing_and_the_overview_says_so() {
     assert_eq!(ov["fleets"][0]["agents"][0]["canWrite"], json!(false));
 }
 
+/// An agent a person invited gives and ends no rights, also not through the module. A start gives
+/// the starter a pane profile, and a stop ends it: the kernel refuses both, and nothing stays.
+#[test]
+fn an_invited_account_neither_starts_nor_stops_a_session() {
+    let t = T::new();
+    let invited = t.k.delegated_agent_account("invited");
+    t.k.assign("flotte:operator", &invited, &t.fleet_room);
+    let call = |op: &str| {
+        let agent = json!({ "agent": t.agent });
+        let e = t.k.call(&invited, op, agent, Via::Request).unwrap_err();
+        assert_eq!(error_id(&e), "grant.reserved", "{op}");
+        assert_eq!(params(&e)["reason"], json!("delegated"));
+    };
+    let version = t.version(&t.session);
+    call("startSession");
+    assert_eq!(t.version(&t.session), version);
+    t.start(&t.op, REF1);
+    let version = t.version(&t.session);
+    call("stopSession");
+    assert_eq!(t.version(&t.session), version);
+    assert!(
+        t.k.w
+            .borrow()
+            .holds_at(&t.op, "flotte:paneOwner", &t.agent_room())
+    );
+    // nor does it end a token
+    let r = t.k.module_code(&invited, |_, s| {
+        s.revoke_tokens(&t.account).map(|n| json!(n))
+    });
+    assert_eq!(eid(r), "grant.reserved");
+    // the person who starts and stops is not affected
+    ok(t.k.call(
+        &t.op,
+        "stopSession",
+        json!({ "agent": t.agent }),
+        Via::Request,
+    ));
+}
+
 #[test]
 fn an_invited_account_is_refused_by_the_route_though_it_may_write() {
     let t = T::new();
@@ -7969,6 +8008,26 @@ fn a_failed_removal_is_tried_again_and_never_discarded() {
     assert!(t.k.w.borrow().is(&t.session, WIPE));
     ok(t.k.resolve_failure(&admin, &t.session, WIPE, false));
     assert!(lock_wipe(&t.k, &t.drone).is_some(), "the drone finds it");
+}
+
+/// Every failure of a removal is open again, whatever became of the ones before: the list names it,
+/// and "Try again" works as often as the removal fails.
+#[test]
+fn a_removal_is_tried_again_as_often_as_it_fails() {
+    let t = T::new();
+    t.remove();
+    let admin = t.failure_admin();
+    for n in 1..=4 {
+        t.wipe_fails(true);
+        let listed = t.k.failures(&admin);
+        assert_eq!(listed.len(), 1, "failure {n}: {listed:?}");
+        assert_eq!(t.part(FAILURE)["resolution"], Value::Null);
+        ok(t.k.resolve_failure(&admin, &t.session, WIPE, false));
+        assert!(t.k.failures(&admin).is_empty());
+    }
+    let (lock, session) = lock_wipe(&t.k, &t.drone).unwrap();
+    ok(report_wipe(&t.k, &t.drone, &lock, &session));
+    assert!(!t.k.w.borrow().objs.contains_key(&t.agent));
 }
 
 /// The exception of `guard`: an update that names the failure type alone passes at every type of
