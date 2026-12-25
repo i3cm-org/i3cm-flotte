@@ -29,8 +29,8 @@ permissions:
   contents: read
 
 env:
-  # The one place that names the kernel: the commit of the tag v0.13.0-alpha.3.
-  KERNEL_REF: 84fb7e2da2e00e71e6172c0568eddb350678e448
+  # The one place that names the kernel: the commit of the tag v0.13.0-alpha.4.
+  KERNEL_REF: 1af1628f38b4e9085e711ab5187ccf94bbf1e083
 
 jobs:
   kernel:
