@@ -4,11 +4,11 @@ This page is for the operator of the i3cm kernel: what to check before a package
 `flotte` is installed, what the kernel refuses by itself, and the way back. How the kernel
 installs packages, and whom it trusts, is in the kernel's own operator guide.
 
-flotte 0.8.0 needs **kernel 0.13.0-alpha.2 or later** with the features `module-transactions` and
+flotte 0.8.1 needs **kernel 0.13.0-alpha.2 or later** with the features `module-transactions` and
 `pane-typed`. The package says so (`minKernel`, `kernelFeatures`), and the kernel checks it before
 it writes anything. Install v0.13.0-alpha.3 or later: for the tag v0.13.0-alpha.2 no image was published.
 
-| Kernel | What `module install` does with flotte 0.8.0 |
+| Kernel | What `module install` does with flotte 0.8.1 |
 |---|---|
 | 0.13.0-alpha.2 or later | installs it. A kernel that lacks a feature refuses it: `module.kernel_feature_missing`, with the name of the feature. Code that does not fit the kernel is refused with `module.code_mismatch` |
 | a build between 0.13.0-alpha.1 and 0.13.0-alpha.2 that already reads pre-releases | refuses it: `module.kernel_too_old`. Such a build still calls itself 0.13.0-alpha.1, so it is too old even when `features` names both features. An earlier build answers as the next row says |
@@ -33,7 +33,7 @@ A refused installation changes nothing: the version installed before goes on run
    ```sh
    podman run --rm --network none --read-only --cap-drop=ALL --user 10001:10001 --tmpfs /tmp \
        -v "$PWD:/check:ro" ghcr.io/i3cm-org/i3cm-kernel:<version> \
-       module check /check/flotte-0.8.0.tar.gz /check/tasks-<version>.tar.gz
+       module check /check/flotte-0.8.1.tar.gz /check/tasks-<version>.tar.gz
    ```
 
    | Answer | Meaning |
@@ -48,17 +48,17 @@ A refused installation changes nothing: the version installed before goes on run
    - The check looks neither at the signature nor at the database.
 
 3. **Have the package of the version that runs now at hand**, with its signature:
-   `flotte-0.7.0.tar.gz` and `flotte-0.7.0.tar.gz.sig`. It is the way back.
+   `flotte-0.8.0.tar.gz` and `flotte-0.8.0.tar.gz.sig`. It is the way back.
 
 4. **Install, and restart the kernel at once**, not at some later time:
 
    ```sh
-   i3cm-server module install flotte-0.8.0.tar.gz
+   i3cm-server module install flotte-0.8.1.tar.gz
    ```
 
 ## When the module is not loaded
 
-Whoever goes back to an older kernel leaves flotte 0.8.0 in the modules directory. A kernel from
+Whoever goes back to an older kernel leaves flotte 0.8.1 in the modules directory. A kernel from
 0.12.2 on then starts without the module, and without any module that requires it. The log says so,
 and `GET /v1/modules` lists it with `"loaded": false` and a `loadError`:
 
@@ -71,7 +71,7 @@ and `GET /v1/modules` lists it with `"loaded": false` and a `loadError`:
 The data stay. Go back to the newer kernel, or install a version of the module made for this one, and
 restart the kernel.
 
-**Back to kernel 0.13.0-alpha.1:** the kernel starts, and flotte 0.8.0 is not loaded
+**Back to kernel 0.13.0-alpha.1:** the kernel starts, and flotte 0.8.1 is not loaded
 (`module.bad_part`). flotte 0.7.0 can be installed there again, in the running server's container:
 
 ```sh
@@ -79,7 +79,7 @@ i3cm-server module install flotte-0.7.0.tar.gz
 ```
 
 After a restart of the kernel flotte 0.7.0 runs with the data of before. The kernel's log says that the
-version recorded for the module, 0.8.0, is newer than the one installed, and it runs no lifecycle hook.
+version recorded for the module, 0.8.1, is newer than the one installed, and it runs no lifecycle hook.
 That is expected.
 
 A kernel before 0.12.2 does not start. The last line of its output names the module and what the

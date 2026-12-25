@@ -1,8 +1,8 @@
 # The fleet drone (manual start)
 
-> **Version 0.8.0, before 1.0.** The drone needs kernel 0.13.0 or later and the module `flotte`
+> **Version 0.8.1, before 1.0.** The drone needs kernel 0.13.0 or later and the module `flotte`
 > 0.7.0 or later; the module takes drones from 0.7.0 on. Upgrade the kernel, then the module, then
-> the drone ([../release-notes/0.8.0.md](../release-notes/0.8.0.md#upgrade-from-07)).
+> the drone ([from 0.8.0](../release-notes/0.8.1.md#upgrade-from-080), [from 0.7](../release-notes/0.8.0.md#upgrade-from-07)).
 > The drone is tested in CI between the kernel mock
 > (`tests/mock-kernel/`) and a real pane host.
 
@@ -55,10 +55,10 @@ with Docker Compose.
    several minutes:
 
    ```sh
-   git clone --depth 1 --branch v0.8.0 https://github.com/i3cm-org/i3cm-flotte.git
+   git clone --depth 1 --branch v0.8.1 https://github.com/i3cm-org/i3cm-flotte.git
    cd i3cm-flotte
-   docker build -f image/Dockerfile.test -t localhost/i3cm-flotte-panehost:0.8.0 .
-   docker build -f image/Dockerfile.drone -t localhost/i3cm-flotte-drone:0.8.0 .
+   docker build -f image/Dockerfile.test -t localhost/i3cm-flotte-panehost:0.8.1 .
+   docker build -f image/Dockerfile.drone -t localhost/i3cm-flotte-drone:0.8.1 .
    ```
 
    The compose file of the same source names these two images. The name `localhost/` keeps Docker
@@ -277,7 +277,7 @@ ages in the kernel, and the pane host's enrolment tool still runs to its end (at
 (drone, pane host with real tmux, kernel mock) in the build, and only then the runtime stage:
 
 ```sh
-docker build -f image/Dockerfile.drone -t localhost/i3cm-flotte-drone:0.8.0 .   # tests, then the runtime image
+docker build -f image/Dockerfile.drone -t localhost/i3cm-flotte-drone:0.8.1 .   # tests, then the runtime image
 docker build -f image/Dockerfile.drone --target test .                          # tests only
 docker build -f image/Dockerfile.drone --target lint .                          # format and clippy, as in the CI
 ```
