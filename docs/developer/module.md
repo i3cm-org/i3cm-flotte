@@ -1,6 +1,6 @@
 # The module `flotte`: types, operations, profiles
 
-> **Version 0.8.1, before 1.0.** The module needs kernel 0.13.0-alpha.2 or later (`minKernel`, and `kernelFeatures` for the two features named here: an older kernel [refuses to install it](../operator/module-install.md); processing
+> **Version 0.8.2, before 1.0.** The module needs kernel 0.13.0-alpha.2 or later (`minKernel`, and `kernelFeatures` for the two features named here: an older kernel [refuses to install it](../operator/module-install.md); processing
 > types whose failures the kernel counts, `@noFreeze`; WIT `i3cm:module@0.13.0`: transactions, the kernel's feature `module-transactions`; an input route that asks `write` on the pane type alone, the feature `pane-typed`; pane routes, `directOnly`, `humanOnly`, `secretResult`, agent accounts of
 > a module that its carrier can delete; part types with `@requires`; the frame that opens pages by
 > level; the command line `i3cm op`) and the module `tasks` 0.7.0-alpha.11 or newer (`requires:
@@ -8,6 +8,7 @@
 > part and the pages are tested against `tests/mock-kernel/`, a small stand-in for the kernel's
 > HTTP API. The mock does not answer `module.upgrade_pending` or `module.no_runtime`. Names and
 > formats may still change before 1.0. What changed, and how to upgrade:
+> [../release-notes/0.8.2.md](../release-notes/0.8.2.md) (from 0.8.1),
 > [../release-notes/0.8.1.md](../release-notes/0.8.1.md) (from 0.8.0),
 > [../release-notes/0.8.0.md](../release-notes/0.8.0.md) (from 0.7).
 
