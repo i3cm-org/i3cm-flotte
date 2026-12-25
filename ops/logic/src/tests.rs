@@ -4277,18 +4277,6 @@ fn one_place_deletes_an_account() {
         ),
         (
             "ops.rs",
-            "link_account",
-            "asg",
-            "the new assignment, taken back (taken over)",
-        ),
-        (
-            "ops.rs",
-            "link_account",
-            "asg",
-            "the new assignment, taken back (new binding)",
-        ),
-        (
-            "ops.rs",
             "remove_agent",
             "a",
             "every assignment of the agent's profile at its room",

@@ -38,6 +38,17 @@
 //! the kernel attaches, changes or takes off a failure type (`failure.kernel_only`). A write lock
 //! stops every writer who does not present it (`lock.held`), the module's carrier included.
 //!
+//! One operation is one order, without savepoints: the first `order` (or writing function for agent
+//! accounts) of module code that fails aborts it, one refused before it ran included, also when the
+//! module catches the error and goes on. Reads go on after it and see what the failed order did
+//! before its error; at the end everything goes back, and the caller gets that first error even
+//! though the module answered with success (an error of its own reaches the caller). What fails
+//! beside the open order aborts nothing: `account-info` and the other reads, and every request of
+//! an explicit transaction. Here a write after the failure is refused with the same error. The
+//! kernel is less strict: it runs such a write and throws it away with the rest. It is stricter
+//! where the database itself refused the order (a deadlock, a value of its own index): then reads
+//! fail too, which is not modelled.
+//!
 //! Explicit transactions, for module code and for clients, are in [`tx`].
 //!
 //! It knows only what the module uses, and decides rights the way the kernel's rules describe
@@ -53,6 +64,8 @@ use serde_json::{Map, Value, json};
 
 use crate::{Host, OpDef, dispatch, error, op_def};
 
+#[cfg(test)]
+mod tests;
 pub mod tx;
 
 use tx::{Held, Owner, Tx};
@@ -557,6 +570,8 @@ pub struct World {
     pub request: Option<(String, bool)>,
     /// whether the open operation is marked `secretResult`
     pub secret_op: bool,
+    /// the first write of module code that failed in the open operation: it aborted the whole order
+    failed: Option<String>,
     /// redemption codes and tokens by the hashes of their secrets
     pub codes: BTreeMap<String, Code>,
     pub tokens: BTreeMap<String, Token>,
@@ -1581,6 +1596,10 @@ impl World {
 
     /// The end of an order: one new version per written object, filter events, local names end.
     pub fn commit(&mut self) {
+        // the end of a transaction is not the end of the open order beside it
+        if self.base.is_none() {
+            self.failed = None;
+        }
         self.local.clear();
         self.dangling.clear();
         let t = crate::time::iso(self.clock);
@@ -2517,6 +2536,19 @@ impl Handle<'_> {
         })
     }
 
+    /// A write in the open order: a failure aborts the whole order, and nothing is written after
+    /// one. A handle that only reads refuses it, which is such a failure too.
+    fn write<R>(&self, f: impl FnOnce(&mut World) -> Result<R, String>) -> Result<R, String> {
+        if let Some(e) = &self.w.borrow().failed {
+            return Err(e.clone());
+        }
+        let r = self.writable().and_then(|()| f(&mut self.w.borrow_mut()));
+        if let Err(e) = &r {
+            self.w.borrow_mut().failed = Some(e.clone());
+        }
+        r
+    }
+
     fn writable(&self) -> Result<(), String> {
         if self.read_only {
             Err(err("module.read_only", 400))
@@ -2527,6 +2559,9 @@ impl Handle<'_> {
 
     /// Runs the operation of [`World::between`], if one waits, in a kernel of its own.
     fn others_first(&self) {
+        if self.read_only || self.w.borrow().failed.is_some() {
+            return;
+        }
         let Some(Between(f)) = self.w.borrow_mut().between.take() else {
             return;
         };
@@ -2575,19 +2610,19 @@ impl Host for Handle<'_> {
         self.read(|v| v.ends(id, end, offset, limit))
     }
     fn order(&self, ops: &Value) -> Result<Value, String> {
-        self.writable()?;
         self.others_first();
-        let mut w = self.w.borrow_mut();
-        if let Some(id) = w.race.take()
-            && let Some(o) = w.objs.get_mut(&id)
-        {
-            o.version += 1;
-        }
-        if let Some(theirs) = w.other_call.take() {
-            let carrier = w.carrier.clone();
-            w.apply(&carrier, &theirs).expect("the other call's order");
-        }
-        w.apply(&self.me, ops)
+        self.write(|w| {
+            if let Some(id) = w.race.take()
+                && let Some(o) = w.objs.get_mut(&id)
+            {
+                o.version += 1;
+            }
+            if let Some(theirs) = w.other_call.take() {
+                let carrier = w.carrier.clone();
+                w.apply(&carrier, &theirs).expect("the other call's order");
+            }
+            w.apply(&self.me, ops)
+        })
     }
     fn text(&self, id: &str, text_type: &str) -> Result<String, String> {
         self.read(|v| v.text(id, text_type))
@@ -2602,23 +2637,17 @@ impl Host for Handle<'_> {
         self.read(|v| v.now_ms())
     }
     fn create_agent_account(&self, name: &str, room: &str) -> Result<String, String> {
-        self.writable()?;
         self.others_first();
-        self.w
-            .borrow_mut()
-            .create_agent_account(&self.me, name, room)
+        self.write(|w| w.create_agent_account(&self.me, name, room))
     }
     fn issue_redeem_code(&self, account: &str, ttl: u32) -> Result<Value, String> {
-        self.writable()?;
-        self.w.borrow_mut().issue_code(&self.me, account, ttl)
+        self.write(|w| w.issue_code(&self.me, account, ttl))
     }
     fn revoke_tokens(&self, account: &str) -> Result<u32, String> {
-        self.writable()?;
-        self.w.borrow_mut().revoke_tokens(&self.me, account)
+        self.write(|w| w.revoke_tokens(&self.me, account))
     }
     fn deactivate_account(&self, account: &str) -> Result<(), String> {
-        self.writable()?;
-        self.w.borrow_mut().deactivate_account(&self.me, account)
+        self.write(|w| w.deactivate_account(&self.me, account))
     }
     fn account_info(&self, account: &str) -> Result<Value, String> {
         self.read(|v| v.account_info(account))
@@ -2890,6 +2919,7 @@ impl Kernel {
         let carrier = self.w.borrow().carrier.clone();
         {
             let mut w = self.w.borrow_mut();
+            w.failed = None;
             // side requests write there too: what they did outlives a failure of the operation
             w.base = Some(Box::new(w.clone()));
             w.delegated = w.attr(caller, "delegated") == json!(true);
@@ -2906,9 +2936,18 @@ impl Kernel {
             me: carrier,
             read_only: def.data_source,
         };
-        let r = code(&c, &s)
-            .map_err(|e| module_status(&e))
-            .and_then(|v| self.w.borrow().end_state().map(|_| v));
+        let r = code(&c, &s);
+        let failed = self.w.borrow_mut().failed.take();
+        let r = match (r, failed) {
+            (Ok(v), None) => self.w.borrow().end_state().map(|_| v),
+            // the module caught the error and went on: the order is aborted all the same
+            (Ok(_), Some(f)) => Err(module_status(&f)),
+            // the module passed the error on: the caller gets it as the kernel gave it
+            (Err(e), Some(f)) if crate::error_id(&e) == crate::error_id(&f) => {
+                Err(module_status(&f))
+            }
+            (Err(e), _) => Err(module_status(&e)),
+        };
         // the time the operation's reads took; past the kernel's limit the whole run is lost
         let spent = self.w.borrow().lag.replace(0);
         let r = if spent > OP_LIMIT_MS {

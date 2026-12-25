@@ -172,7 +172,8 @@ fn assignment_ops(local: &str, profile: &str, holder: &str, room: &str) -> Vec<V
     ]
 }
 
-/// Creates one assignment in its own order and answers its id.
+/// Creates one assignment and answers its id. It belongs to the operation's open order: a refusal
+/// aborts the whole operation, and an error later takes the assignment back with everything else.
 fn assign(sys: &dyn Host, profile: &str, holder: &str, room: &str) -> Result<String, String> {
     let r = sys.order(&json!(assignment_ops("asg", profile, holder, room)))?;
     r.get("asg")
@@ -1436,8 +1437,8 @@ fn kernel_refusal(e: &str) -> Option<(String, String)> {
     }
 }
 
-/// Assigns `flotte:agent` to `account` at the agent's room in an order of its own, the first
-/// write of `linkAccount`: a refusal of the kernel leaves everything as it was.
+/// Assigns `flotte:agent` to `account` at the agent's room, the first write of `linkAccount`. A
+/// refusal of the kernel aborts the operation: everything stays as it was.
 fn assign_agent_profile(sys: &dyn Host, ctx: &Ctx, account: &str) -> Result<String, String> {
     assign(sys, AGENT_PROFILE, account, &ctx.agent_room).map_err(|e| match kernel_refusal(&e) {
         Some((id, reason)) => bad_account(account, &reason, Some(&id)),
@@ -1582,10 +1583,7 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
         mark_waker(&ctx, &mut attrs);
         // the agent first, in the version read
         ops.insert(0, update(agent_id, AGENT, attrs));
-        if let Err(e) = order_at(sys, &ctx.agent, &ops) {
-            let _ = sys.order(&json!([{ "op": "delete", "id": asg }]));
-            return Err(e);
-        }
+        order_at(sys, &ctx.agent, &ops)?;
         let mut r = answer(&asg);
         r["relinked"] = json!(true);
         return Ok(r);
@@ -1653,10 +1651,7 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     if enrolment.is_some() {
         expect[ctx.session_id.as_str()] = json!(version_of(&ctx.session));
     }
-    if let Err(e) = sys.order(&json!({ "ops": ops, "expectVersions": expect })) {
-        let _ = sys.order(&json!([{ "op": "delete", "id": asg }]));
-        return Err(e);
-    }
+    sys.order(&json!({ "ops": ops, "expectVersions": expect }))?;
     // last, an old account the module made ends its tokens and is deleted (or kept, switched off),
     // once the new one is bound. The operation is one order: when ending the tokens or deleting fails, the kernel
     // aborts the whole order, the binding above included, so nothing is left half done and a
