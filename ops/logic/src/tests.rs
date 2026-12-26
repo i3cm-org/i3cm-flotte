@@ -9,6 +9,7 @@ use crate::job::Part;
 use crate::sim::{Handle, Kernel, Via};
 use crate::{Host, OPERATIONS, error_id, job, screen};
 
+mod clone;
 mod foreign_types;
 mod overview;
 mod references;

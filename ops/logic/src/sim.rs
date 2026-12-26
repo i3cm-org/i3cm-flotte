@@ -637,8 +637,8 @@ pub struct World {
     dangling: Vec<Link>,
     /// what was deleted, as it last was: whether somebody could read it
     gone: BTreeMap<String, Obj>,
-    /// tests: an end is read of this module's types first ([`World::read_reference`]), as the kernels
-    /// after 0.13.0-alpha.4 are to do it for module code
+    /// tests: an end is read of this module's types first ([`World::read_reference`]), as kernel
+    /// 0.13.0-beta.1 does it for module code
     pub own_first: bool,
     /// tests: modules switched off in the tenant: their types show to nobody, but their ends count
     pub inactive: BTreeSet<String>,
@@ -786,6 +786,12 @@ fn reverse(reference: &str) -> &'static str {
 /// The type that declares a reference.
 fn ref_type(reference: &str) -> &str {
     reference.rsplit_once('.').map(|(t, _)| t).unwrap_or("")
+}
+
+/// Of several references with one end name the one module code means: its own, else the base's.
+fn near(found: &[&'static str]) -> Option<&'static str> {
+    let of = |ns: &str| found.iter().copied().filter(|r| r.starts_with(ns)).min();
+    of("flotte:").or_else(|| of("base:"))
 }
 
 /// Every reference the simulation knows, for finding the one an end of an object belongs to.
@@ -991,8 +997,10 @@ impl World {
             .filter(|r| named.is_none_or(|n| n == **r))
             .copied()
             .collect();
+        let nearer = if self.own_first { near(&found) } else { None };
         match found[..] {
             [one] => Ok(one),
+            _ if nearer.is_some() => Ok(nearer.unwrap_or_default()),
             [] if named.is_some() => Err(err("reference.wrong_end", 400)),
             [] => Err(err("reference.unknown_end", 400)),
             _ => Err(err("path.ambiguous", 400)),
@@ -1001,14 +1009,22 @@ impl World {
 
     /// The reference an end is read of. As kernel 0.13.0-alpha.4 does it: of all the object's types
     /// give, also one of a module that is switched off, the first by name. With [`World::own_first`]
-    /// one of this module comes before any other.
+    /// as kernel 0.13.0-beta.1 does it for module code: one of this module, else one of the base, else
+    /// the only one there is. Of several of other modules none: the end is left out.
     fn read_reference(&self, id: &str, end: &str) -> Option<&'static str> {
         let o = self.objs.get(id)?;
         let given = REFERENCES.iter().copied().filter(|r| {
             (forward(r) == end && o.carries(ref_type(r)))
                 || (reverse(r) == end && far_type(r).is_none_or(|t| o.carries(t)))
         });
-        given.min_by_key(|r| (self.own_first && !r.starts_with("flotte:"), *r))
+        if !self.own_first {
+            return given.min();
+        }
+        let given: Vec<&'static str> = given.collect();
+        match given[..] {
+            [one] => Some(one),
+            _ => near(&given),
+        }
     }
 
     /// What module code and callers read at an end ([`World::read_reference`]).
@@ -1346,6 +1362,12 @@ impl World {
             if account != KERNEL {
                 let (from, to) = (self.resolve(&s("from")), self.resolve(&s("to")));
                 self.check_visible(account, op, [&id, &from, &to])?;
+            }
+            if kind == "clone" {
+                let clone = self.clone_object(account, &id, &self.resolve(&s("room")))?;
+                self.local.insert(s("ref"), clone.clone());
+                created.insert(s("ref"), json!(clone));
+                continue;
             }
             // the types the operation writes: the hook of each runs
             let written: Vec<String> = match kind.as_str() {
@@ -2129,6 +2151,85 @@ impl World {
             }
         };
         self.run_hook(account, &params)
+    }
+
+    /// `clone` of kernel 0.13.0-beta.1, as far as the module's objects need it: the object and the
+    /// subtasks below it, each with the types the caller reads, their values, texts and own links.
+    /// Work still to do (the job parts, a failure, a deadline) is left out. The hooks on `create` of every type
+    /// taken over run for all of them first, then the right `create` is asked, then it is written.
+    fn clone_object(&mut self, account: &str, id: &str, room: &str) -> Result<String, String> {
+        if !self.is(room, "base:Room") {
+            return Err(err("room.unknown", 404));
+        }
+        let mut all = vec![id.to_string()];
+        let mut at = 0;
+        while at < all.len() {
+            for l in &self.links {
+                let part = l.reference == "tasks:Task.parent" && l.to == all[at];
+                if part && !all.contains(&l.from) && self.reads(account, &l.from) {
+                    all.push(l.from.clone());
+                }
+            }
+            at += 1;
+        }
+        let mut copies: Vec<(String, Obj)> = Vec::new();
+        for source in &all {
+            let mut o = self.objs[source].clone();
+            if o.types.iter().any(|t| t.starts_with("base:")) {
+                return Err(err("object.no_clone", 409));
+            }
+            o.types.retain(|t| {
+                let work = SESSION_PARTS.iter().any(|(p, _)| p == t);
+                let off = t
+                    .split(':')
+                    .next()
+                    .is_some_and(|m| self.inactive.contains(m));
+                let reads = account == self.carrier || self.right(account, "read", t, &o.rooms);
+                reads && !off && !work && failure_of(t).is_none() && t != DEADLINE
+            });
+            o.parts.retain(|t, _| o.types.contains(t));
+            o.rooms = vec![room.to_string()];
+            copies.push((source.clone(), o));
+        }
+        if account != self.carrier {
+            for (source, o) in &copies {
+                let types: Map<String, Value> = o
+                    .types
+                    .iter()
+                    .map(|t| (t.clone(), json!(o.of(t))))
+                    .collect();
+                for t in o.types.iter().filter(|t| t.starts_with("flotte:")) {
+                    self.run_hook(account, &json!({
+                        "phase": "before", "on": "create", "type": t, "id": null, "clonedFrom": source,
+                        "op": { "op": "create", "types": types, "room": room, "clonedFrom": source },
+                    }))?;
+                }
+            }
+            for t in copies.iter().flat_map(|(_, o)| &o.types) {
+                if !self.right(account, "create", t, &[room.to_string()]) {
+                    return Err(self.denied_at(account, room));
+                }
+            }
+        }
+        let mut made = BTreeMap::new();
+        for (source, o) in copies {
+            let clone = self.id();
+            self.touched.insert(clone.clone());
+            self.before
+                .insert(clone.clone(), (Vec::new(), o.rooms.clone()));
+            self.objs.insert(clone.clone(), Obj { version: 1, ..o });
+            made.insert(source, clone);
+        }
+        for l in self.links.clone() {
+            let Some(from) = made.get(&l.from) else {
+                continue;
+            };
+            if self.objs[from].carries(ref_type(&l.reference)) {
+                let to = made.get(&l.to).unwrap_or(&l.to);
+                self.link_by(&l.reference, from, to, account);
+            }
+        }
+        Ok(made[id].clone())
     }
 
     fn run_hook(&self, account: &str, params: &Value) -> Result<(), String> {
@@ -3001,6 +3102,8 @@ fn allowed(w: &World, caller: &str, list: &[Value]) -> Result<(), String> {
             "unlink" => w
                 .end_reference(s("id"), s("end"), op["reference"].as_str())
                 .is_ok_and(|r| w.may(caller, s("id"), &format!("write@{}", ref_type(r)))),
+            // asked by the clone itself, after the hooks
+            "clone" => w.reads(caller, s("id")),
             "delete" if w.one_type_deletes => w.objs.get(s("id")).is_some_and(|o| {
                 o.types
                     .iter()

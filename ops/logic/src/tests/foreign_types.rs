@@ -69,6 +69,24 @@ fn the_first_type_by_name_gives_the_end() {
     }
 }
 
+/// With two types of other modules and none of this one at an object, a kernel that reads the module's own ends
+/// first says nothing of the end; one that goes by the name gives the first.
+#[test]
+fn an_end_of_two_other_modules_is_left_out() {
+    for own_first in [false, true] {
+        let t = T::new();
+        t.k.w.borrow_mut().own_first = own_first;
+        for ty in TWINS {
+            put(&t, &t.fleet, ty);
+            let mut w = t.k.w.borrow_mut();
+            w.link(&format!("{ty}.account"), &t.fleet, &t.account);
+        }
+        let w = t.k.w.borrow();
+        let read = crate::refs(&w.view(&w.carrier, &t.fleet).unwrap(), "account");
+        assert_eq!(read.is_empty(), own_first);
+    }
+}
+
 /// Nobody attaches a type of another module to an object of the module, but tasks at agents and fleets;
 /// what the kernel attaches itself and the module's own types pass.
 #[test]
