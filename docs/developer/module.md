@@ -845,6 +845,7 @@ that pass through the module keep theirs (`403 agent.token_required`, for exampl
 | `tests/e2e/` | drone, pane host and kernel mock together |
 | `tests/ui/` | component tests of the pages under `node --test`, against the browser code as the package carries it |
 | `tests/seal.py`, `tests/vectors/seal.json` | sealing a code as the page does, and the shared test vector of the format |
+| `tests/imports/check.sh` | the built component imports no function that the kernel before the one it is built with lacks (workflow `module`, job `imports`) |
 | `tests/package/check.mjs` | checks of the package: nothing of the test modules in it, every file of the browser code loaded by a page, the kernel it needs (`minKernel`, `kernelFeatures`), and the rights of `flotte:agent` |
 | `tests/version/test_version.py` | the version in the operator pages, the compose example and the manifests is the package's |
 | `tests/catalog/check.mjs` | the module's writes of `tasks:Task` against the pinned catalog of `tasks` |

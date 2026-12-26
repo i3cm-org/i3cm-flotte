@@ -8,8 +8,10 @@
 # The module needs kernel 0.13.0-alpha.2 and the module tasks 0.7.0-alpha.11 or newer (the part type
 # tasks:Task with `role`). The component uses the transactions of WIT i3cm:module@0.13.0,
 # which kernel v0.13.0-alpha.1 does not have; v0.13.0-alpha.2 is the first tag that has them.
-# Every job uses the kernel named in `KERNEL_REF` below; the job `kernel` checks that
-# ops/wit/module.wit is that kernel's. typecat runs with the tasks package
+# The component is built with the kernel named in `KERNEL_REF` below; the job `kernel` checks that
+# ops/wit/module.wit is that kernel's, and the job `imports` that the component imports nothing the
+# kernel before it (`KERNEL_BEFORE`) lacks. The jobs ui, typecat, features, catalog and package run with
+# both kernels, each with the tasks package of its time. typecat runs with the tasks package
 # (`module-deps`, pinned by its sha256). The shared workflow fails on any error but does not compare warnings, so
 # the job `typecat` below stays: it allows only the errors listed in
 # tests/typecat/expected-errors.txt (none) and only the warnings listed in
@@ -29,8 +31,10 @@ permissions:
   contents: read
 
 env:
-  # The one place that names the kernel: the commit of the tag v0.13.0-alpha.4.
-  KERNEL_REF: 1af1628f38b4e9085e711ab5187ccf94bbf1e083
+  # The kernel the module is built with: the commit of the tag v0.13.0-beta.1.
+  KERNEL_REF: b331ed393f59414ad431afbaf63e63691a972e31
+  # The kernel before it, which the module still runs on: the commit of the tag v0.13.0-alpha.4.
+  KERNEL_BEFORE: 1af1628f38b4e9085e711ab5187ccf94bbf1e083
 
 jobs:
   kernel:
@@ -77,15 +81,17 @@ jobs:
       typecat: true
       # the kernel whose WIT the component is built with
       kernel-ref: ${{ needs.kernel.outputs.ref }}
-      # the required module tasks, the same package as in the jobs typecat and catalog below
+      # the required module tasks, the same package as beside this kernel in the jobs below
       module-deps: |
-        https://github.com/i3cm-org/i3cm-tasks/releases/download/v0.7.0-alpha.11/tasks-0.7.0-alpha.11.tar.gz 1dbbc0d0c70160b684bdf82280664aa1dcfd272a7f1182db43db2c8b2c94126a
+        https://github.com/i3cm-org/i3cm-tasks/releases/download/v0.8.0-alpha.3/tasks-0.8.0-alpha.3.tar.gz 8ac35ffa7008070bb9ebfa6971aa59b7c1b97349b4658a9541a7354fbafe025e
       test-command: cargo test --locked -p flotte-logic
       clippy-args: -p flotte-logic --all-targets -- -D warnings
 
-  ui:
-    # Component tests of the pages under node --test, with the kernel's UI library.
-    name: ui
+  imports:
+    # What the built component imports from the kernel is in the WIT of the kernel before, too: a
+    # function only the newer one has would keep the module from loading on the older one.
+    name: imports
+    needs: kernel
     # public repository: GitHub-hosted runners only, never the self-hosted ones
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -94,15 +100,49 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: i3cm-org/i3cm-base
-          ref: ${{ env.KERNEL_REF }}
+          ref: ${{ env.KERNEL_BEFORE }}
+          path: .i3cm-kernel
+      - name: Build the component
+        env:
+          RUST: ${{ needs.kernel.outputs.rust }}
+        run: |
+          rustup toolchain install "$RUST" --profile minimal --target wasm32-wasip2
+          cd ops && cargo "+$RUST" build --release --locked -p flotte-ops --target wasm32-wasip2
+      - name: It imports no function the older WIT lacks
+        run: sh tests/imports/check.sh ops/target/wasm32-wasip2/release/flotte_ops.wasm ops/wit/module.wit .i3cm-kernel/wit/module.wit
+
+  ui:
+    # Component tests of the pages under node --test, with the kernel's UI library.
+    name: ui (kernel ${{ matrix.kernel }})
+    # public repository: GitHub-hosted runners only, never the self-hosted ones
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kernel: 0.13.0-beta.1
+            ref: KERNEL_REF
+            tasks: 0.8.0-alpha.3
+            tasks-sha256: 8ac35ffa7008070bb9ebfa6971aa59b7c1b97349b4658a9541a7354fbafe025e
+          - kernel: 0.13.0-alpha.4
+            ref: KERNEL_BEFORE
+            tasks: 0.7.0-alpha.11
+            tasks-sha256: 1dbbc0d0c70160b684bdf82280664aa1dcfd272a7f1182db43db2c8b2c94126a
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: i3cm-org/i3cm-base
+          ref: ${{ env[matrix.ref] }}
           path: .i3cm-kernel
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
       - name: Component tests, against the browser code as the package carries it
         env:
-          TASKS_URL: https://github.com/i3cm-org/i3cm-tasks/releases/download/v0.7.0-alpha.11/tasks-0.7.0-alpha.11.tar.gz
-          TASKS_SHA256: 1dbbc0d0c70160b684bdf82280664aa1dcfd272a7f1182db43db2c8b2c94126a
+          TASKS_URL: https://github.com/i3cm-org/i3cm-tasks/releases/download/v${{ matrix.tasks }}/tasks-${{ matrix.tasks }}.tar.gz
+          TASKS_SHA256: ${{ matrix.tasks-sha256 }}
         run: |
           (cd .i3cm-kernel/tools/typecat && npm ci --no-audit --no-fund)
           f="$RUNNER_TEMP/$(basename "$TASKS_URL")"
@@ -111,27 +151,39 @@ jobs:
           node tests/ui/run.mjs .i3cm-kernel "$f"
 
   typecat:
-    # typecat against the kernel of KERNEL_REF, with the tasks package. Errors listed in tests/typecat/expected-errors.txt
+    # typecat against both kernels, each with its tasks package. Errors listed in tests/typecat/expected-errors.txt
     # (kernel parts the module is built ahead of) are allowed on branches; any other error, or a
     # warning not in tests/typecat/expected-warnings.txt, fails. A tag needs no error at all.
-    name: typecat
+    name: typecat (kernel ${{ matrix.kernel }})
     # public repository: GitHub-hosted runners only, never the self-hosted ones
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kernel: 0.13.0-beta.1
+            ref: KERNEL_REF
+            tasks: 0.8.0-alpha.3
+            tasks-sha256: 8ac35ffa7008070bb9ebfa6971aa59b7c1b97349b4658a9541a7354fbafe025e
+          - kernel: 0.13.0-alpha.4
+            ref: KERNEL_BEFORE
+            tasks: 0.7.0-alpha.11
+            tasks-sha256: 1dbbc0d0c70160b684bdf82280664aa1dcfd272a7f1182db43db2c8b2c94126a
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: i3cm-org/i3cm-base
-          ref: ${{ env.KERNEL_REF }}
+          ref: ${{ env[matrix.ref] }}
           path: .i3cm-kernel
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
       - name: typecat check against expected errors and warnings
         env:
-          TASKS_URL: https://github.com/i3cm-org/i3cm-tasks/releases/download/v0.7.0-alpha.11/tasks-0.7.0-alpha.11.tar.gz
-          TASKS_SHA256: 1dbbc0d0c70160b684bdf82280664aa1dcfd272a7f1182db43db2c8b2c94126a
+          TASKS_URL: https://github.com/i3cm-org/i3cm-tasks/releases/download/v${{ matrix.tasks }}/tasks-${{ matrix.tasks }}.tar.gz
+          TASKS_SHA256: ${{ matrix.tasks-sha256 }}
         run: |
           (cd .i3cm-kernel/tools/typecat && npm ci --no-audit --no-fund)
           f="$RUNNER_TEMP/$(basename "$TASKS_URL")"
@@ -143,16 +195,24 @@ jobs:
   features:
     # The features of `kernelFeatures` in i3cm/module.ts, as the kernel lists them in
     # GET /v1/version: a kernel that lacks one refuses to install the module.
-    name: kernel features
+    name: kernel features (kernel ${{ matrix.kernel }})
     # public repository: GitHub-hosted runners only, never the self-hosted ones
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kernel: 0.13.0-beta.1
+            ref: KERNEL_REF
+          - kernel: 0.13.0-alpha.4
+            ref: KERNEL_BEFORE
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: i3cm-org/i3cm-base
-          ref: ${{ env.KERNEL_REF }}
+          ref: ${{ env[matrix.ref] }}
           path: .i3cm-kernel
       - name: The kernel names the features the module needs
         run: |
@@ -166,24 +226,36 @@ jobs:
 
   catalog:
     # The module's writes of tasks:Task follow the pinned tasks catalog (tests/catalog/check.mjs).
-    name: catalog
+    name: catalog (kernel ${{ matrix.kernel }})
     # public repository: GitHub-hosted runners only, never the self-hosted ones
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kernel: 0.13.0-beta.1
+            ref: KERNEL_REF
+            tasks: 0.8.0-alpha.3
+            tasks-sha256: 8ac35ffa7008070bb9ebfa6971aa59b7c1b97349b4658a9541a7354fbafe025e
+          - kernel: 0.13.0-alpha.4
+            ref: KERNEL_BEFORE
+            tasks: 0.7.0-alpha.11
+            tasks-sha256: 1dbbc0d0c70160b684bdf82280664aa1dcfd272a7f1182db43db2c8b2c94126a
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: i3cm-org/i3cm-base
-          ref: ${{ env.KERNEL_REF }}
+          ref: ${{ env[matrix.ref] }}
           path: .i3cm-kernel
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
       - name: Catalog with tasks, and the module's task writes against it
         env:
-          TASKS_URL: https://github.com/i3cm-org/i3cm-tasks/releases/download/v0.7.0-alpha.11/tasks-0.7.0-alpha.11.tar.gz
-          TASKS_SHA256: 1dbbc0d0c70160b684bdf82280664aa1dcfd272a7f1182db43db2c8b2c94126a
+          TASKS_URL: https://github.com/i3cm-org/i3cm-tasks/releases/download/v${{ matrix.tasks }}/tasks-${{ matrix.tasks }}.tar.gz
+          TASKS_SHA256: ${{ matrix.tasks-sha256 }}
         run: |
           (cd .i3cm-kernel/tools/typecat && npm ci --no-audit --no-fund)
           f="$RUNNER_TEMP/$(basename "$TASKS_URL")"
@@ -233,24 +305,36 @@ jobs:
     # file of its browser code is loaded by a page and every element defined there, it names the
     # kernel and the features it needs, and the rights of the profile flotte:agent are exactly the
     # listed ones (tests/package/check.mjs).
-    name: package
+    name: package (kernel ${{ matrix.kernel }})
     # public repository: GitHub-hosted runners only, never the self-hosted ones
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kernel: 0.13.0-beta.1
+            ref: KERNEL_REF
+            tasks: 0.8.0-alpha.3
+            tasks-sha256: 8ac35ffa7008070bb9ebfa6971aa59b7c1b97349b4658a9541a7354fbafe025e
+          - kernel: 0.13.0-alpha.4
+            ref: KERNEL_BEFORE
+            tasks: 0.7.0-alpha.11
+            tasks-sha256: 1dbbc0d0c70160b684bdf82280664aa1dcfd272a7f1182db43db2c8b2c94126a
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: i3cm-org/i3cm-base
-          ref: ${{ env.KERNEL_REF }}
+          ref: ${{ env[matrix.ref] }}
           path: .i3cm-kernel
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
       - name: Package contents, browser code and agent rights
         env:
-          TASKS_URL: https://github.com/i3cm-org/i3cm-tasks/releases/download/v0.7.0-alpha.11/tasks-0.7.0-alpha.11.tar.gz
-          TASKS_SHA256: 1dbbc0d0c70160b684bdf82280664aa1dcfd272a7f1182db43db2c8b2c94126a
+          TASKS_URL: https://github.com/i3cm-org/i3cm-tasks/releases/download/v${{ matrix.tasks }}/tasks-${{ matrix.tasks }}.tar.gz
+          TASKS_SHA256: ${{ matrix.tasks-sha256 }}
         run: |
           (cd .i3cm-kernel/tools/typecat && npm ci --no-audit --no-fund)
           f="$RUNNER_TEMP/$(basename "$TASKS_URL")"
@@ -272,7 +356,7 @@ jobs:
 
   release:
     # only for a version tag, and only once every check of the run and the other workflows have passed
-    needs: [kernel, ci, ui, typecat, features, catalog, version, others, package, notes]
+    needs: [kernel, ci, imports, ui, typecat, features, catalog, version, others, package, notes]
     if: github.ref_type == 'tag' && github.event_name == 'push'
     uses: i3cm-org/.github/.github/workflows/release.yml@b52aea1ae3a13e04781df6f322322d20a4ed99de
     permissions:
