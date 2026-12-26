@@ -18,7 +18,8 @@
 //!   code of an agent account of the module, once, for a token of 90 days.
 //! - `GET /v1/filters/{ns:name}/events?after=&wait=`: filter events with long-poll; an old cursor
 //!   gets `410 events.gone`; without `after` the poll starts at the head and waits like with it;
-//!   a `wait` over 60 s gets `400 events.wait_too_long`, as the kernel answers.
+//!   a `wait` over 60 s gets `400 events.wait_too_long`, as the kernel answers; an account without
+//!   any assignment, such as a drone taken off its fleet, gets `404 filter.unknown`.
 //! - `GET /v1/agents/{account}/pane` and `POST /v1/agents/{account}/pane/keys`: the pane routes.
 //!   They call `showPane` with `{agent, object}` and `sendKeys` with `{agent, object, keys,
 //!   enter}` (`agent` the account, `object` the session), with the rights check of the table
@@ -1051,6 +1052,9 @@ fn events(shared: &Shared, req: &Request, name: &str) -> Response {
                     }),
                     replay: false,
                 };
+            }
+            if s.k.w.borrow().assignments(&who).is_empty() {
+                return refuse(404, "filter.unknown", "no such filter");
             }
             if s.streams_full {
                 return refuse(

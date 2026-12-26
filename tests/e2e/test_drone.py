@@ -754,6 +754,26 @@ class JobProtocolTests(World):
         time.sleep(5)
         self.assertEqual(len(self.ops_log("registerDrone")), 2)
 
+    def test_a_drone_taken_off_and_bound_again_goes_on_without_a_restart(self):
+        """`unbindDrone` while a session runs: the session shows as exited, its program runs on, and the
+        drone says so once. Bound again, the same drone registers and reports the session as running."""
+        p, r = self.started()
+        s = r["session"]
+        v = self.ok(self.admin, "unbindDrone", {"fleet": self.fleet})
+        self.assertEqual((v["drone"], v["sessionsExited"], v["passedOver"]), (self.drone["id"], [s], []), v)
+        self.assertEqual(self.session_state(self.op, s).get("state"), "exited")
+        said = lambda: self.output(p).count("filter.unknown")
+        self.assertTrue(wait_for(lambda: said() == 2, timeout=30), self.output(p))
+        time.sleep(8)
+        self.assertEqual(said(), 2, "once for the jobs and once for the snapshots")
+        self.assertIsNone(p.poll(), "the drone runs on")
+        self.ok(self.admin, "bindDrone", {"fleet": self.fleet, "drone": self.drone["id"]})
+        self.assertTrue(wait_for(lambda: len(self.ops_log("registerDrone")) == 2, timeout=40), self.output(p))
+        self.wait_state(self.op, s, "running", timeout=40)
+        # and it takes jobs as quickly as before
+        v = self.keys("after-the-return")
+        self.assertTrue(wait_for(lambda: self.job_done(s, v["seq"]), timeout=10), self.output(p))
+
     def test_a_removal_the_pane_host_cannot_carry_out_is_the_kernels_to_repeat(self):
         p = self.running_drone(reconcile_s=1)
         r = self.add_agent("omega", "shell")
@@ -1108,7 +1128,8 @@ class RegistrationTests(World):
             {"op": "attach", "id": self.fleet, "type": "tasks:Task", "values": {"subject": "theirs", "status": "open"}},
             {"op": "link", "reference": "tasks:Task.assignees", "from": self.fleet, "to": acct}]})
         status, v = self.call(self.admin, "removeAgent", {"agent": r["agent"]})
-        self.assertEqual((status, v["error_id"]), (409, "object.referenced"), v)
+        self.assertEqual((status, v["error_id"]), (409, "flotte.account_referenced"), v)
+        self.assertEqual([b["object"] for b in v["params"]["blockers"]], [self.fleet], v)
         self.assertTrue(self.valid(token), "nothing changed: the token stays valid")
         v = self.ok(self.admin, "removeAgent", {"agent": r["agent"], "account": "keep"})
         self.assertEqual((v["accountKept"], v["foreignAssignments"]), (acct, []), v)
