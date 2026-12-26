@@ -724,24 +724,19 @@ abstract class FlottePage extends I3cmElement {
   }
 
   /** The kernel deletes nothing another object still points to: offers to keep the account, where the
-   * references are to it, and names the objects as far as the caller reads them. The offer stands above
-   * the list, and the list is short and scrolls by itself: the note stays at the top of the window, and
-   * what does not fit there is out of reach. */
+   * references are to it, and names the objects as far as the caller reads them. */
   private referenced(e: ApiError, deletes: Deletes): HTMLElement {
     const { named, total, hidden } = blockersOf(e);
     const about = hidden || total > named.length || named.some((b) => !b.target || b.target.toLowerCase() === deletes.account.toLowerCase());
     const other = kernelReason(e);
-    const box = el("div", { class: "flotte-way-out" }, el("p", {}, this.t(other ? "flotte-ui-unchanged" : "flotte-ui-referenced")));
-    if (about) box.append(el("p", {}, this.t(other ? "flotte-ui-other-keep" : "flotte-ui-referenced-keep")), this.keepInstead(deletes));
-    return this.listed(e, box);
+    return this.listed(e, "flotte-ui-referenced",
+      about ? [el("p", {}, this.t(other ? "flotte-ui-other-keep" : "flotte-ui-referenced-keep")), this.keepInstead(deletes)] : []);
   }
 
   /** Something still points to the agent, so nothing was removed. The way out is where the references are,
    * or to remove the agent's home all the same; the agent then stays "being removed" until they are ended. */
   private agentReferenced(e: ApiError, anyway?: (at: HTMLElement) => void): HTMLElement {
-    const box = el("div", { class: "flotte-way-out" }, el("p", {}, this.t(kernelReason(e) ? "flotte-ui-unchanged" : "flotte-ui-agent-referenced")));
-    if (anyway) box.append(...this.removeAnyway("flotte-ui-agent-referenced-anyway", anyway));
-    return this.listed(e, box);
+    return this.listed(e, "flotte-ui-agent-referenced", anyway ? this.removeAnyway("flotte-ui-agent-referenced-anyway", anyway) : []);
   }
 
   /** The kernel could not tell what stands in the way, most often because somebody holds an object: the way
@@ -773,15 +768,15 @@ abstract class FlottePage extends I3cmElement {
     return el("details", { class: "flotte-technical" }, el("summary", {}, this.t("flotte-ui-technical")), el("code", {}, ids.join(", ")));
   }
 
-  /** Adds to a refusal what stands in the way, as far as the answer names it, and what the kernel gave as
-   * its reason where that is something else. */
-  private listed(e: ApiError, box: HTMLElement): HTMLElement {
+  /** A refusal in the order it is read: `text`, or that nothing was changed and the kernel's reason in words,
+   * where that is something else than a reference; then what stands in the way, as far as the answer names it;
+   * then the ways out, which speak of both. The list is short and scrolls by itself, and so does the whole: the
+   * note stays at the top of the window, and what does not fit there would be out of reach. */
+  private listed(e: ApiError, text: string, waysOut: HTMLElement[]): HTMLElement {
     const { named, total, capped, hidden, settings } = blockersOf(e);
     const reason = kernelReason(e);
-    if (reason) {
-      box.append(el("p", { "data-notice": "kernel-error" }, this.t(`flotte-ui-reason-${reasonText(reason)}`)), this.technical(reason));
-      if (!named.length) return box;
-    }
+    const box = el("div", { class: "flotte-way-out", style: "max-height:70vh;overflow:auto" }, el("p", {}, this.t(reason ? "flotte-ui-unchanged" : text)));
+    if (reason) box.append(el("p", { "data-notice": "kernel-error" }, this.t(`flotte-ui-reason-${reasonText(reason)}`)));
     if (named.length) {
       const shown = named.slice(0, BLOCKERS_SHOWN);
       box.append(el("ul", { style: "max-height:30vh;overflow:auto" }, ...shown.map((b) => el("li", { "data-blocker": b.object }, link(b.object, b.object), ` (${b.type}.${b.field})`,
@@ -791,8 +786,12 @@ abstract class FlottePage extends I3cmElement {
     if (named.length && (rest > 0 || capped)) {
       box.append(el("p", { "data-notice": "rest" }, this.t("flotte-ui-referenced-rest", { count: `${rest}${capped ? "+" : ""}` })));
     }
-    if (hidden) box.append(el("p", { "data-notice": "more-blockers" }, this.t(named.length ? "flotte-ui-referenced-more" : "flotte-ui-referenced-hidden")));
-    if (settings) box.append(el("p", { "data-notice": "settings" }, this.t("flotte-ui-referenced-settings")));
+    // a reason without a list has said all there is
+    const list = named.length > 0 || !reason;
+    if (hidden && list) box.append(el("p", { "data-notice": "more-blockers" }, this.t(named.length ? "flotte-ui-referenced-more" : "flotte-ui-referenced-hidden")));
+    if (settings && list) box.append(el("p", { "data-notice": "settings" }, this.t("flotte-ui-referenced-settings")));
+    box.append(...waysOut);
+    if (reason) box.append(this.technical(reason));
     return box;
   }
 

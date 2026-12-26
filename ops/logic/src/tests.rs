@@ -7153,8 +7153,13 @@ fn a_fleet_that_never_started() {
         json!({ "fleet": fleet, "drone": drone }),
         Via::Request,
     ));
-    t.set(&fleet, hours(25));
+    // it has a day from the binding on, however old the fleet is
+    t.set(&fleet, hours(1000));
     t.sync();
+    assert!(t.task(&fleet).is_none(), "just bound");
+    t.k.advance(25 * 3_600_000);
+    t.sync();
+    assert!(t.subject(&fleet).contains(": not started since "));
     assert_eq!(t.assignees(&fleet), vec![t.admin.clone()]);
     ok(t.k.call(
         &drone,

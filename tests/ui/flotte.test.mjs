@@ -835,6 +835,14 @@ test("manage fleets: a refusal by another module names its reason and the way ou
   for (const lang of ["en", "de"]) assert.match(fs.readFileSync(`i3cm/i18n/${lang}.ftl`, "utf8"), /^flotte-ui-delete-account-refused = /m);
 });
 
+/** Whether `a` stands before `b` in the way-out box of the note, going by the parts of the box. */
+function inOrder(note, a, b) {
+  const parts = [...note.querySelector(".flotte-way-out").children];
+  const at = (x) => parts.findIndex((part) => { for (let n = x; n; n = n.parentNode) if (n === part) return true; return false; });
+  assert.ok(at(a) >= 0 && at(b) >= 0, "both stand in the box");
+  return at(a) < at(b);
+}
+
 test("manage fleets: what points to the account is named, and it can be kept instead", async () => {
   const NEW = "00000000-0000-4000-8000-00000000acc2";
   const [T1, T2] = ["00000000-0000-4000-8000-0000000000c1", "00000000-0000-4000-8000-0000000000c2"];
@@ -881,14 +889,16 @@ test("manage fleets: what points to the account is named, and it can be kept ins
       for (const n of ["more-blockers", "settings"]) assert.equal(!!find(note, "data-notice", n), notices.includes(n), n);
       const button = find(note, "data-do", "keep-instead");
       assert.equal(!!button, keep);
+      if (keep) for (const n of notices) assert.ok(inOrder(note, find(note, "data-notice", n), button), `${n} comes before the way out`);
       if (!keep) continue;
       assert.equal(button.textContent, `flotte-ui-${name}-keep`);
-      // the note stays at the top of the window: the button stands above the list, and the list is limited
+      // what is in the way first, then the way out; the note stays at the top of the window, so both scroll
       const order = [...find(p, "data-do", "keep-instead").parentNode.parentNode.children];
       const list = order.findIndex((x) => x.querySelector?.("li"));
       assert.equal(list === -1, listed.length === 0);
       if (listed.length) {
-        assert.ok(order.indexOf(button.parentNode) < list, "the button comes first");
+        assert.ok(list < order.indexOf(button.parentNode), "the list comes first");
+        assert.match(button.parentNode.parentNode.getAttribute("style"), /max-height:70vh;overflow:auto/);
         assert.match(order[list].getAttribute("style"), /max-height:30vh;overflow:auto/);
       }
       click(button);
@@ -938,6 +948,11 @@ test("manage fleets: something points to the agent: nothing is removed, and remo
     assert.equal(find(note, "data-notice", "kernel-error")?.textContent, reason && `flotte-ui-reason-${reason}`, "in words");
     assert.equal(note.querySelector("details")?.querySelector("code").textContent, params.kernelError, "the id is folded away");
     assert.equal(opCalls(api, "removeAgent").length, 1, "never by itself");
+    // the reason and the list, then the way out that speaks of them, then the id
+    const offer = find(note, "data-do", "remove-anyway");
+    for (const n of notices) assert.ok(inOrder(note, find(note, "data-notice", n), offer), `${n} comes before the way out`);
+    if (listed.length) assert.ok(inOrder(note, note.querySelector("li"), offer), "the list comes before the way out");
+    if (reason) assert.ok(inOrder(note, offer, note.querySelector("details")), "the id comes last");
     // a question of its own first, which can be left
     for (const answer of ["cancel", "yes"]) {
       click(find(note, "data-do", "remove-anyway"));

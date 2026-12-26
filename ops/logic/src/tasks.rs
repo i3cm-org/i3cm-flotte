@@ -270,9 +270,12 @@ pub fn fleet_pieces(fleet: &Value, now: i64) -> Vec<String> {
     match attr_str(fleet, FLEET, "state").as_str() {
         "retired" => Vec::new(),
         "requested" => {
-            let at = attr_time(fleet, FLEET, "requestedAt");
-            match at {
+            // a drone taken off, or bound since: from then on, not from when the fleet was created
+            let since = attr_time(fleet, FLEET, "waitsSince");
+            let unbound = since.is_some() && first_ref(fleet, "drone").is_none();
+            match since.or_else(|| attr_time(fleet, FLEET, "requestedAt")) {
                 Some(a) if now - a <= NEVER_STARTED_MS => Vec::new(),
+                Some(a) if unbound => vec![format!("no drone bound since {}", minute(a))],
                 Some(a) => vec![format!("not started since {}", minute(a))],
                 None => vec!["not started".into()],
             }

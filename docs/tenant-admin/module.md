@@ -159,7 +159,8 @@ Fleet build: the drone does not answer since 2026-12-20T10:15Z
 | agent being removed | `removal waiting since <time>` | the drone has not removed the agent's home for 30 minutes, and no failure says why: it does not run, is paused, does not reach the kernel, or ends during each removal ([../operator/drone.md](../operator/drone.md#removing-an-agents-home)) | the agent is gone, or the removal stands in the failure list ([Failed removals](#failed-removals)) |
 | agent being removed | `the order to remove it is missing, an administrator must check the agent` | nothing tells the drone to remove the agent, and the module cannot add it: the agent's session is gone or the module does not read it any more, or the schedule `tick` rests | the order is there again, or the agent is gone ([Failed removals](#failed-removals)) |
 | fleet | `the drone does not answer since <time>` | a job of the fleet timed out because the drone never took it | the drone's next call |
-| fleet | `not started since <time>` (or `not started`) | the fleet was created more than 24 hours ago and its drone never registered | the drone registers, or the fleet is retired |
+| fleet | `not started since <time>` (or `not started`) | the drone was bound more than 24 hours ago and has not registered since, or the fleet was created so long ago and no drone was ever bound; the time is that of the binding or the creation | the drone registers, another is bound, or the fleet is retired |
+| fleet | `no drone bound since <time>` | the drone was unbound more than 24 hours ago and none was bound since: a reminder, as nothing of the fleet can start | a drone is bound, or the fleet is retired |
 
 `code retried`, `no token` and `token ends` exist only for accounts the module made
 (`createAccount`): the kernel answers an account's state only to the module that made it. A code
@@ -180,7 +181,7 @@ is attached:
 |---|---|
 | an agent, while a reason of its session holds (prompt, sign-in, ended program, failed start, pane not registered) | whoever started the session, if that is a person whose account still exists, is not switched off and can be read by the module; otherwise as in the next line |
 | an agent, otherwise | the sponsor of the agent's account; if the module cannot read the sponsor or the sponsor is switched off, whoever linked the account; if that account is gone or switched off too, nobody (the role alone) |
-| a fleet | whoever bound the drone (`bindDrone`), while that account is switched on; none for a fleet bound before 0.5.0, until the drone is bound again |
+| a fleet | whoever bound the drone (`bindDrone`), while that account is switched on; none for a fleet bound before 0.5.0, until the drone is bound again, and none while no drone is bound |
 
 A task has one assignee for all its reasons: while a trust prompt is open, "account off" goes to
 the starter too. When the wished assignee changes (a session reason comes or goes, the sponsor
@@ -578,7 +579,8 @@ more, not even in a session it started. Only a right somebody gave it by hand st
 
 **Unbinding a drone** (`unbindDrone`, "Unbind drone" on the page): the fleet and its agents stay, and nothing starts until a drone is bound again and runs. Stop the
 sessions first. One that still runs shows as "exited" afterwards, but **its program runs on** where the fleet runs, with the agent's token, until somebody ends it there or the next
-drone takes over. A code on its way to an agent has failed; issue a new one. While an agent is being removed the drone cannot be unbound. To replace a drone, bind the new one: no unbinding is needed.
+drone takes over. A code on its way to an agent has failed; issue a new one. While an agent is being removed the drone cannot be unbound. To replace a drone, bind the new one: no unbinding is needed. When no drone is bound
+within a day, a task at the fleet says so ([Tasks](#tasks)).
 
 A deleted object is gone from the pages and lists. The kernel keeps it, with its earlier versions, until it is
 removed for good there.

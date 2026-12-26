@@ -33,8 +33,12 @@ export class Fleet {
   scheduleErrors?: string;
   /** The account (an id) whose call of `bindDrone` bound the drone; a text, never a reference. */
   boundBy?: string;
-  /** When the fleet was created; empty for fleets made before 0.5.0. */
+  /** When the fleet was created; empty for fleets made before 0.5.0. Never written again: the oldest
+   * fleet is found by it. */
   requestedAt?: DateTime;
+  /** Since when the fleet waits, where that is not since it was created: written by `unbindDrone`, and by
+   * `bindDrone` while the fleet is `requested`; emptied when the drone registers. */
+  waitsSince?: DateTime;
 }
 
 /** An agent of a fleet: a name, a slot, a fixed start profile, and the agent account its pane is

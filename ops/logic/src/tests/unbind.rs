@@ -309,6 +309,76 @@ fn a_drone_taken_off_by_mistake_is_bound_again() {
     t.start(&t.op, REF1);
 }
 
+/// The task of a fleet that waits counts from the unbinding, then from the binding, never from the day the
+/// fleet was created; and it says that no drone is bound, not that none ever started.
+#[test]
+fn a_fleet_whose_drone_was_taken_off_has_a_day_before_a_task_says_so() {
+    const HOUR: i64 = 3_600_000;
+    let t = T::new();
+    let created = json!(crate::time::iso(t.k.now() - 1000 * HOUR));
+    t.set(&t.fleet, json!({ "requestedAt": created }));
+    ok(register_drone(&t, &t.drone));
+    let piece = |what: &str, at: i64| {
+        let minute = crate::time::iso(at)[..16].to_string();
+        format!(": {what} since {minute}Z")
+    };
+    let off = t.k.now();
+    ok(unbind(&t));
+    t.sync();
+    assert!(t.task(&t.fleet).is_none(), "just taken off");
+    t.k.advance(23 * HOUR);
+    t.sync();
+    assert!(t.task(&t.fleet).is_none(), "23 hours");
+    t.k.advance(2 * HOUR);
+    t.sync();
+    let subject = t.subject(&t.fleet);
+    assert!(
+        subject.ends_with(&piece("no drone bound", off)),
+        "{subject}"
+    );
+    assert!(t.assignees(&t.fleet).is_empty(), "nobody bound a drone");
+    // unbinding once more does not begin the day anew
+    assert_eq!(ok(unbind(&t))["unchanged"], json!(true));
+    t.sync();
+    assert_eq!(t.subject(&t.fleet), subject);
+    // bound again, the drone has a day to register
+    let on = t.k.now();
+    let p = json!({ "fleet": t.fleet, "drone": t.drone });
+    ok(call(&t, "bindDrone", p));
+    t.sync();
+    assert!(t.task(&t.fleet).is_none(), "just bound again");
+    t.k.advance(25 * HOUR);
+    t.sync();
+    let subject = t.subject(&t.fleet);
+    assert!(subject.ends_with(&piece("not started", on)), "{subject}");
+    assert_eq!(t.assignees(&t.fleet), vec![t.admin.clone()]);
+    ok(register_drone(&t, &t.drone));
+    t.sync();
+    assert!(t.task(&t.fleet).is_none(), "registered");
+    assert_eq!(attr(&t, &t.fleet, "waitsSince"), Value::Null);
+    assert_eq!(attr(&t, &t.fleet, "requestedAt"), created);
+}
+
+/// An agent without an account waits for nothing: no task, however long. The next account has the time of
+/// its own code.
+#[test]
+fn an_agent_whose_account_was_unlinked_has_no_task_for_it() {
+    let t = T::new();
+    let (agent, _, _, _) = made_agent(&t);
+    t.k.advance(48 * 3_600_000);
+    ok(unlink(&t, &agent));
+    for _ in 0..2 {
+        t.sync();
+        t.sync_accounts();
+        assert!(t.task(&agent).is_none(), "{:?}", t.task(&agent));
+        t.k.advance(48 * 3_600_000);
+    }
+    ok(call(&t, "createAccount", json!({ "agent": agent })));
+    t.k.advance(-60_000);
+    t.sync();
+    assert!(t.task(&agent).is_none(), "just made");
+}
+
 /// A code sealed for the drone is for nobody any more.
 #[test]
 fn a_code_on_its_way_goes_with_the_drone() {

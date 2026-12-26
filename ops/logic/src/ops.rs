@@ -839,7 +839,12 @@ pub fn bind_drone(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value,
         return Err(bad());
     }
     // the fleet first, in the version read: another binding in between would leave its assignment
-    let mut ops = vec![update(fleet_id, FLEET, json!({ "boundBy": me }))];
+    let mut bound = json!({ "boundBy": me });
+    if attr_str(&fleet, FLEET, "state") == "requested" {
+        // this drone has its time to register from now on
+        bound["waitsSince"] = json!(time::iso(now(sys)?));
+    }
+    let mut ops = vec![update(fleet_id, FLEET, bound)];
     ops.extend(marks);
     let old = attr_str(&fleet, FLEET, "droneAssignment");
     if !old.is_empty() && sys.get(&old).is_ok() {
@@ -972,6 +977,7 @@ pub fn unbind_drone(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
         json!({
             "state": "requested", "droneAssignment": null, "droneVersion": null, "sealKey": null,
             "startedAt": null, "droneSilentSince": null, "boundBy": null,
+            "waitsSince": time::iso(t),
         }),
     )];
     all.extend(ends.iter().map(|a| json!({ "op": "delete", "id": a })));
@@ -1153,8 +1159,10 @@ pub fn register_drone(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Va
     }
     let t = now(sys)?;
     let mut f = json!({ "state": "running", "startedAt": time::iso(t), "profiles": profiles, "sealKey": seal_key, "droneVersion": version });
-    if attr(&fleet, FLEET, "droneSilentSince").is_some() {
-        f["droneSilentSince"] = Value::Null;
+    for k in ["droneSilentSince", "waitsSince"] {
+        if attr(&fleet, FLEET, k).is_some() {
+            f[k] = Value::Null;
+        }
     }
     let mut ops = vec![update(fleet_id, FLEET, f)];
     let (mut sessions, mut passed) = (Vec::new(), Vec::new());
