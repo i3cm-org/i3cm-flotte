@@ -261,8 +261,10 @@ nothing when they find something. The page names it as far as you may read it, a
 
 - **Something points to the agent,** its session, its snapshot or its room, or lies in its room (`flotte.agent_referenced`): for example a task
   elsewhere that concerns the agent. End that where it is, then remove the agent. A tenant administrator sees more of it than you may.
-- **Remove anyway:** the page offers it, on the command line it is `--param probe=false`. Use it when the home and its token must go now, or when
-  somebody holds up the removal on purpose. The home is removed, but the agent stays "being removed" and keeps its slot, until nothing points to it any more and
+- **It cannot be checked right now** (`flotte.probe_unavailable`): mostly somebody works on the agent at this moment. Try again shortly. When it stays so, a tenant administrator can look
+  for what is in the way.
+- **Remove anyway:** the page offers it and asks once more, on the command line it is `--param probe=false`. Use it when the home and its token must go now, or when
+  somebody holds up the removal on purpose. The home is gone for good, but the agent stays "being removed" and keeps its slot, until nothing points to it any more and
   someone says "Try again" ([Failed removals](#failed-removals)).
 - **Something points to the account** (`flotte.account_referenced`): end that first, or keep the account, switched off.
 
@@ -534,7 +536,7 @@ own rights.
   out. Some refusals come only at the end of the order, after the module's own check, and arrive as
   the kernel or the other module gives them, for example `integrity.violated` with
   `cardinality.violated` in `params.violations`. Nothing is changed then either. The page shows
-  the message, the hint and the error id as they came, and adds this way out only when the refusal is
+  the message and the hint as they came, with the error id under "Technical details", and adds this way out only when the refusal is
   about the account: it names the account, or an object of another module would lose a link it must
   have. Another module may give its own way out in its hint. A missing right of the caller (`rights.denied`) is
   shown as it is.
@@ -571,7 +573,8 @@ Whoever only started a session or asked for a job is never held: the module keep
 
 **Unlinking an agent's account** (`unlinkAccount`, "Unlink account" on the page "Manage fleets"): stop the session first. The agent stays, without an account, and
 can get a new one or be linked to another. An account the module made is deleted, or kept, switched off, if you say so. Any other account stays active, and **its token stays valid in the
-agent's home**: whoever the account belongs to ends the token, or you remove the agent, which removes its home.
+agent's home**: whoever the account belongs to ends the token, or you remove the agent, which removes its home. It neither sees nor types into the agent's pane any
+more, not even in a session it started. Only a right somebody gave it by hand stays: end that yourself.
 
 **Unbinding a drone** (`unbindDrone`, "Unbind drone" on the page): the fleet and its agents stay, and nothing starts until a drone is bound again and runs. Stop the
 sessions first. One that still runs shows as "exited" afterwards, but **its program runs on** where the fleet runs, with the agent's token, until somebody ends it there or the next

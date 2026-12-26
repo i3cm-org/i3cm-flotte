@@ -910,18 +910,25 @@ pub fn unbind_drone(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     let drone = first_ref(&fleet, "drone");
     drone_sure(sys, drone.as_deref(), fleet_id)?;
     let t = now(sys)?;
+    let needed = |agent: &Value, id: &str| {
+        if attr_str(agent, AGENT, "state") == "active" {
+            return Ok(());
+        }
+        Err(error(
+            "flotte.agent_removed",
+            409,
+            "an agent of the fleet is being removed, which needs the drone",
+            "Wait until the removal has finished, or see its error on the fleet page. To replace the drone, bind the new one with bindDrone.",
+            json!({ "agent": id, "fleet": fleet_id }),
+        ))
+    };
     let mut ops = Vec::new();
+    let mut expect = json!({ fleet_id: version_of(&fleet) });
+    // whether nothing of the agents is to be changed
+    let mut idle = true;
     let (mut exited, mut passed) = (Vec::new(), Vec::new());
     for id in all_ends(sys, fleet_id, "agents")? {
-        if attr_str(&part(sys, &id, AGENT)?, AGENT, "state") != "active" {
-            return Err(error(
-                "flotte.agent_removed",
-                409,
-                "an agent of the fleet is being removed, which needs the drone",
-                "Wait until the removal has finished, or see its error on the fleet page. To replace the drone, bind the new one with bindDrone.",
-                json!({ "agent": id, "fleet": fleet_id }),
-            ));
-        }
+        needed(&part(sys, &id, AGENT)?, &id)?;
         let ctx = match ctx_of_agent(sys, &id) {
             Ok(c) => c,
             Err(e) if error_id(&e) == "flotte.foreign_type" => {
@@ -930,14 +937,17 @@ pub fn unbind_drone(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
             }
             Err(e) => return Err(e),
         };
-        let left = left_alone(&ctx.session_id, &ctx.session, Some(&ctx.agent), t);
+        needed(&ctx.agent, &id)?;
+        let mut left = left_alone(&ctx.session_id, &ctx.session, Some(&ctx.agent), t);
         if left.exited {
             exited.push(ctx.session_id);
         }
+        idle &= left.ops.is_empty() && left.agent.is_empty();
         ops.extend(left.ops);
-        if !left.agent.is_empty() {
-            ops.push(update(&id, AGENT, Value::Object(left.agent)));
-        }
+        // every agent is written, in the version read: a removal that began in between is told
+        expect[id.as_str()] = json!(version_of(&ctx.agent));
+        left.agent.insert("state".into(), json!("active"));
+        ops.push(update(&id, AGENT, Value::Object(left.agent)));
     }
     // every assignment the module made for a drone here, also one whose id the fleet no longer keeps
     let kept = attr_str(&fleet, FLEET, "droneAssignment");
@@ -950,10 +960,7 @@ pub fn unbind_drone(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
         ends.push(kept);
     }
     let mut r = json!({ "fleet": fleet_id, "drone": drone, "state": "requested", "sessionsExited": exited, "passedOver": passed });
-    if drone.is_none()
-        && ops.is_empty()
-        && ends.is_empty()
-        && attr_str(&fleet, FLEET, "state") == "requested"
+    if drone.is_none() && idle && ends.is_empty() && attr_str(&fleet, FLEET, "state") == "requested"
     {
         r["unchanged"] = json!(true);
         return Ok(r);
@@ -970,7 +977,7 @@ pub fn unbind_drone(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     all.extend(ends.iter().map(|a| json!({ "op": "delete", "id": a })));
     all.push(unlink(fleet_id, "flotte:Fleet.drone"));
     all.extend(ops);
-    order_at(sys, &fleet, &all)?;
+    sys.order(&json!({ "ops": all, "expectVersions": expect }))?;
     Ok(r)
 }
 
@@ -1812,6 +1819,12 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
         .map(|x| json!({ "op": "delete", "id": x }))
         .collect();
     ops.extend(bind_account_ops(&ctx, account));
+    let (pane, left) = pane_ends(sys, &ctx, old.as_deref().filter(|_| !same))?;
+    if !pane.is_empty() {
+        let holders = json!({ "holders": holder_strings(&left) });
+        ops.push(update(&ctx.session_id, SESSION, holders));
+        ops.extend(end_assignments(sys, &pane));
+    }
     if enrolment.is_some() {
         let t = now(sys)?;
         ops.push(job::update(
@@ -1840,10 +1853,10 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     }
     mark_waker(&ctx, &mut attrs);
     // the agent first, in the version read: another binding in between would leave its assignment.
-    // An enrolment that is closed was read at the session
+    // An enrolment that is closed was read at the session, and so were the pane rights that end
     ops.insert(0, update(agent_id, AGENT, attrs));
     let mut expect = json!({ agent_id: version_of(&ctx.agent) });
-    if enrolment.is_some() {
+    if enrolment.is_some() || !pane.is_empty() {
         expect[ctx.session_id.as_str()] = json!(version_of(&ctx.session));
     }
     sys.order(&json!({ "ops": ops, "expectVersions": expect }))?;
@@ -1969,6 +1982,23 @@ fn account_ends(sys: &dyn Host, ctx: &Ctx) -> Result<Vec<String>, String> {
     Ok(ends)
 }
 
+/// The pane rights this module gave `account` for the agent's session, also one that `holders` does not
+/// name, and the holders that are left: whoever is no longer the agent's account neither sees its pane nor
+/// types into it. Rights at other agents, and those somebody made by hand, are not among them.
+fn pane_ends(
+    sys: &dyn Host,
+    ctx: &Ctx,
+    account: Option<&str>,
+) -> Result<(Vec<Holder>, Vec<Holder>), String> {
+    let all = holders(&ctx.session);
+    let Some(account) = account else {
+        return Ok((Vec::new(), all));
+    };
+    let (mut ends, left): (Vec<_>, Vec<_>) = all.into_iter().partition(|h| h.account == account);
+    ends.extend(strays(&pane_rights(sys)?, &ctx.session, Some(account)));
+    Ok((ends, left))
+}
+
 /// What an answer says of an agent's account another module made: it stays as it is, and that module
 /// ends it. `None` for any other.
 fn foreign_account(sys: &dyn Host, ctx: &Ctx, account: Option<&str>) -> Option<Value> {
@@ -1998,8 +2028,8 @@ fn account_free(
 }
 
 /// Unbinds the account of an agent and leaves the agent without one, as before `createAccount`: ends
-/// every assignment of `flotte:agent` at its room and the references of the agent and its session, and
-/// forgets what the two kept of the account. Refused while the session runs or starts, and while a code
+/// every assignment of `flotte:agent` at its room, the pane rights the account was given for the agent's
+/// session and the references of the agent and its session, and forgets what the two kept of the account. Refused while the session runs or starts, and while a code
 /// is being redeemed; one that still waits is closed. An account the module made ends its tokens and is
 /// deleted, or with `account: "keep"` kept, switched off. Any other stays as it is, and so does its token
 /// in the agent's home: that is for whoever the account belongs to.
@@ -2055,11 +2085,13 @@ pub fn unlink_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Va
     ops.extend(ends.iter().map(|a| json!({ "op": "delete", "id": a })));
     ops.push(unlink(agent_id, "flotte:Agent.account"));
     ops.push(unlink(&ctx.session_id, "flotte:Session.account"));
+    let (pane, left) = pane_ends(sys, &ctx, account.as_deref())?;
     ops.push(update(
         &ctx.session_id,
         SESSION,
-        json!({ "accountId": null }),
+        json!({ "accountId": null, "holders": holder_strings(&left) }),
     ));
+    ops.extend(end_assignments(sys, &pane));
     if enrolment.is_some() {
         let t = now(sys)?;
         ops.push(job::update(

@@ -796,14 +796,14 @@ test("manage fleets: a refusal by another module names its reason and the way ou
   for (const op of ["removeAgent", "linkAccount"]) {
     // caught by the module: its own error with the reason
     let n = await note(op, "delete", 409, { error_id: "flotte.account_not_deleted", description: "x", hint: "", params: { kernelError: "other.account_bound" } });
-    assert.match(n.querySelector(".flotte-way-out").textContent, /flotte-ui-delete-account-failed \(other\.account_bound\)\.$/);
+    assert.match(n.querySelector(".flotte-way-out").textContent, /flotte-ui-delete-account-failed flotte-ui-technicalother\.account_bound$/);
     // given at the end of the order: as it is, with the way out beside it
     for (const status of [400, 409, 422]) {
       n = await note(op, "delete", status, bound);
-      assert.match(n.querySelector(".flotte-way-out").textContent, /still in a team\. Release it there\. \(other\.account_bound\)\. flotte-ui-delete-account-refused/);
+      assert.match(n.querySelector(".flotte-way-out").textContent, /still in a team\. Release it there\. flotte-ui-delete-account-refused flotte-ui-technicalother\.account_bound$/);
     }
     n = await note(op, "delete", 409, integrity(short, short));
-    assert.match(n.querySelector(".flotte-way-out").textContent, /integrity rules \(integrity\.violated, cardinality\.violated\)\. flotte-ui-delete-account-refused/);
+    assert.match(n.querySelector(".flotte-way-out").textContent, /integrity rules\. flotte-ui-delete-account-refused flotte-ui-technicalintegrity\.violated, cardinality\.violated$/);
     // about something else: its text, its hint and its reason, and no way out
     for (const [body, ids] of [
       [{ ...bound, params: { hook: "other:check", module: "flotte", op, reason: "busy" } }, "other.account_bound"], [{ ...bound, params: undefined }, "other.account_bound"],
@@ -814,7 +814,8 @@ test("manage fleets: a refusal by another module names its reason and the way ou
       [{ ...bound, params: { violations: [short] } }, "other.account_bound, cardinality.violated"],
     ]) {
       n = await note(op, "delete", 409, body);
-      assert.ok(n.textContent.includes(`${body.description}. Release it there. (${ids}).`), n.textContent);
+      assert.ok(n.textContent.includes(`${body.description}. Release it there. flotte-ui-technical${ids}`), n.textContent);
+      assert.equal(n.querySelector("details").querySelector("code").textContent, ids, "the ids stand folded away only");
       assert.equal(n.querySelector(".flotte-way-out"), null, JSON.stringify(body));
     }
     // the account was kept, or the refusal is of another kind
@@ -908,11 +909,16 @@ test("manage fleets: what points to the account is named, and it can be kept ins
 test("manage fleets: something points to the agent: nothing is removed, and removing it anyway is a choice of its own", async () => {
   const T1 = "00000000-0000-4000-8000-0000000000c1";
   const blockers = [{ object: T1, type: "tasks:Task", field: "concerns", target: A1 }];
-  for (const [params, listed, notices] of [
+  for (const [params, listed, notices, reason] of [
     [{ agent: A1, blockers, total: 1, more_hidden: false }, [T1], []],
     [{ agent: A1, blockers: [], total: 0, more_hidden: true }, [], ["more-blockers"]],
     // another reason of the kernel, in place of a list
-    [{ agent: A1, blockers: [], total: 0, more_hidden: true, kernelError: "lock.held" }, [], ["kernel-error"]],
+    [{ agent: A1, blockers: [], total: 0, more_hidden: true, kernelError: "room.not_empty" }, [], ["kernel-error"], "room"],
+    [{ agent: A1, blockers: [], total: 0, more_hidden: true, kernelError: "object.frozen" }, [], ["kernel-error"], "frozen"],
+    [{ agent: A1, blockers: [], total: 0, more_hidden: true, kernelError: "rights.denied" }, [], ["kernel-error"], "rights"],
+    [{ agent: A1, blockers: [], total: 0, more_hidden: true, kernelError: "grant.beyond_own" }, [], ["kernel-error"], "rights"],
+    [{ agent: A1, blockers: [], total: 0, more_hidden: true, kernelError: "integrity.violated" }, [], ["kernel-error"], "integrity"],
+    [{ agent: A1, blockers: [], total: 0, more_hidden: true, kernelError: "some.thing_new" }, [], ["kernel-error"], "other"],
   ]) {
     let calls = 0;
     const { p, api } = fleetsPage({
@@ -920,23 +926,59 @@ test("manage fleets: something points to the agent: nothing is removed, and remo
       "POST /v1/modules/flotte/ops/removeAgent": () => (calls++ === 0
         ? { status: 409, body: { error_id: "flotte.agent_referenced", description: "raw text", hint: "raw hint", params } } : { body: { agent: A1 } }),
     });
-    p.t = (key, args) => (args?.reason ? `${key}=${args.reason};` : key);
     await settle(); await settle();
     click(find(p, "data-do", "remove"));
     click(find(p, "data-do", "remove-keep"));
     await settle(); await settle();
     const note = p.querySelector(".flotte-note");
-    assert.match(note.textContent, /flotte-ui-agent-referenced/);
+    assert.match(note.textContent, reason ? /flotte-ui-unchanged/ : /flotte-ui-agent-referenced/);
     assert.doesNotMatch(note.textContent, /raw|flotte-ui-referenced-keep/);
     assert.deepEqual([...note.querySelectorAll("li")].map((x) => x.getAttribute("data-blocker")), listed);
     for (const n of ["more-blockers", "kernel-error"]) assert.equal(!!find(note, "data-notice", n), notices.includes(n), n);
-    if (params.kernelError) assert.match(note.textContent, /flotte-ui-referenced-reason=lock\.held;/);
+    assert.equal(find(note, "data-notice", "kernel-error")?.textContent, reason && `flotte-ui-reason-${reason}`, "in words");
+    assert.equal(note.querySelector("details")?.querySelector("code").textContent, params.kernelError, "the id is folded away");
     assert.equal(opCalls(api, "removeAgent").length, 1, "never by itself");
-    click(find(note, "data-do", "remove-anyway"));
-    await settle(); await settle(); await settle();
+    // a question of its own first, which can be left
+    for (const answer of ["cancel", "yes"]) {
+      click(find(note, "data-do", "remove-anyway"));
+      await settle(); await settle();
+      assert.match(find(note, "data-question", "anyway").textContent, /flotte-ui-anyway-question/);
+      assert.equal(opCalls(api, "removeAgent").length, 1, "no call before the answer");
+      click(find(note, "data-do", `anyway-${answer}`));
+      await settle(); await settle(); await settle();
+    }
     // the choice about the account stays
     assert.deepEqual(opCalls(api, "removeAgent").map((c) => c.body), [{ agent: A1, account: "keep" }, { agent: A1, account: "keep", probe: false }]);
     assert.equal(find(p, "data-do", "remove-anyway"), null);
+  }
+});
+
+test("manage fleets: what cannot be checked right now is tried again first", async () => {
+  const again = { status: 409, body: { error_id: "flotte.probe_unavailable", description: "raw text", hint: "raw hint", params: { agent: A1, kernelError: "blockers.unavailable" } } };
+  const ofAccount = { ...again, body: { ...again.body, params: { ...again.body.params, account: ACC } } };
+  for (const [refusal, second, last] of [[again, "remove-anyway", null], [ofAccount, "keep-instead", { agent: A1, account: "keep" }]]) {
+    let calls = 0;
+    const { p, api } = fleetsPage({
+      "POST /v1/modules/flotte/ops/overview": { body: fleetWith(agent({ accountOrigin: "module:flotte" })) },
+      "POST /v1/modules/flotte/ops/removeAgent": () => (calls++ < 2 ? refusal : { body: { agent: A1 } }),
+    });
+    await settle(); await settle();
+    click(find(p, "data-do", "remove"));
+    click(find(p, "data-do", "remove-delete"));
+    await settle(); await settle();
+    const note = p.querySelector(".flotte-note");
+    assert.match(note.textContent, /flotte-ui-untold/);
+    assert.doesNotMatch(note.textContent, /raw|referenced/);
+    assert.deepEqual([...note.querySelectorAll("button")].map((b) => b.getAttribute("data-do")), ["try-again", second]);
+    assert.equal(note.querySelector("details").querySelector("code").textContent, "blockers.unavailable");
+    click(find(note, "data-do", "try-again"));
+    await settle(); await settle();
+    const same = { agent: A1, account: "delete" };
+    assert.deepEqual(opCalls(api, "removeAgent").map((c) => c.body), [same, same]);
+    click(find(note, "data-do", last ? second : "try-again"));
+    await settle(); await settle(); await settle();
+    assert.deepEqual(opCalls(api, "removeAgent").map((c) => c.body), [same, same, last ?? same]);
+    assert.equal(find(p, "data-do", "try-again"), null);
   }
 });
 
@@ -1024,6 +1066,7 @@ test("every text the pages name stands in both languages", async () => {
   const used = [...fs.readFileSync("i3cm/ui/flotte.ts", "utf8").matchAll(/"(flotte-ui-[\w-]+)"/g)].map((m) => m[1]);
   assert.deepEqual([...new Set(used)].filter((k) => !en.includes(k)), []);
   for (const k of ["-yes", "-delete", "-keep", "-question", "-question-maybe", "-question-foreign"]) assert.ok(en.includes(`flotte-ui-unlink${k}`));
+  for (const k of ["reason-room", "reason-frozen", "reason-rights", "reason-integrity", "reason-other", "anyway-yes"]) assert.ok(en.includes(`flotte-ui-${k}`));
 });
 
 test("a field for an account takes its id only: a login name calls nothing and says so", async () => {
@@ -1659,7 +1702,7 @@ test("manage fleets: the refusals of linkAccount are told per reason", async () 
   const ftl = Object.fromEntries(["en", "de"].map((l) => [l, fs.readFileSync(`i3cm/i18n/${l}.ftl`, "utf8")]));
   const cases = [
     ...BAD_ACCOUNT.map((reason) => [{ error_id: "flotte.bad_account", description: "raw", params: { reason } }, `flotte-ui-error-flotte-bad_account-${reason}`]),
-    [{ error_id: "flotte.bad_account", description: "raw", params: { reason: "somethingNew" } }, "flotte-ui-error-flotte-bad_account \\(somethingNew\\)"],
+    [{ error_id: "flotte.bad_account", description: "raw", params: { reason: "somethingNew" } }, "flotte-ui-error-flotte-bad_account flotte-ui-technicalsomethingNew"],
     [{ error_id: "flotte.bad_parameters", description: "raw", params: { reason: "memberTaken" } }, "flotte-ui-error-flotte-bad_parameters-memberTaken"],
   ];
   for (const [body, key] of cases) {

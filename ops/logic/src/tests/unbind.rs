@@ -170,6 +170,73 @@ fn an_unlinking_that_was_overtaken_changes_nothing() {
     }
 }
 
+/// An account that started the session of its own agent holds the pane by that. Once it is not the
+/// agent's any more it neither sees nor types there; what it holds at another agent, and what somebody
+/// gave by hand, stays.
+#[test]
+fn an_account_that_goes_leaves_no_right_to_the_pane() {
+    for op in ["unlinkAccount", "linkAccount"] {
+        for named in [true, false] {
+            let t = T::new();
+            let (second, _, _, _) = made_agent(&t);
+            let room = t.k.w.borrow().objs[&t.fleet].rooms[0].clone();
+            t.k.assign("flotte:operator", &t.account, &room);
+            t.start(&t.account, REF1);
+            let start = json!({ "agent": second });
+            ok(t.k.call(&t.account, "startSession", start, Via::Request));
+            let reader = t.k.person("reader");
+            t.k.assign("flotte:paneViewer", &reader, &t.agent_room());
+            let at = |room: &str| {
+                let w = t.k.w.borrow();
+                let of = |a: &str| w.assignments(a).iter().filter(|x| x.2 == room).count();
+                (of(&t.account), of(&reader))
+            };
+            // the agent profile and the pane
+            assert_eq!(at(&t.agent_room()), (2, 1));
+            if !named {
+                t.set(&t.session, json!({ "holders": [] }));
+            }
+            let held = t.k.w.borrow().assignments(&t.account).len();
+            let mut p = json!({ "agent": t.agent });
+            if op == "linkAccount" {
+                p["account"] = json!(t.k.agent_account("another"));
+            } else {
+                t.session_in("exited", 0);
+            }
+            ok(call(&t, op, p));
+            assert_eq!(at(&t.agent_room()), (0, 1), "{op} {named}");
+            assert_eq!(t.k.w.borrow().assignments(&t.account).len(), held - 2);
+            let holders = attr(&t, &t.session, "holders");
+            assert!(!holders.to_string().contains(&t.account), "{holders}");
+        }
+    }
+}
+
+/// The pane rights were read at the session: another share or start in between is told.
+#[test]
+fn linking_is_told_of_a_session_written_in_between() {
+    let t = T::new();
+    let room = t.k.w.borrow().objs[&t.fleet].rooms[0].clone();
+    t.k.assign("flotte:operator", &t.account, &room);
+    t.start(&t.account, REF1);
+    let other = t.k.agent_account("another");
+    t.k.w.borrow_mut().race = Some(t.session.clone());
+    let p = json!({ "agent": t.agent, "account": other });
+    assert_eq!(eid(call(&t, "linkAccount", p)), "version.changed");
+}
+
+/// A removal that begins between the reading and the order would wait for a drone that is gone: the
+/// version of every agent tells.
+#[test]
+fn a_removal_that_overtakes_the_unbinding_is_told() {
+    let t = T::new();
+    t.k.w.borrow_mut().race = Some(t.agent.clone());
+    let before = attr(&t, &t.fleet, "droneAssignment");
+    assert_eq!(eid(unbind(&t)), "version.changed");
+    assert_eq!(attr(&t, &t.fleet, "droneAssignment"), before);
+    ok(unbind(&t));
+}
+
 const OF_DRONE: [&str; 6] = [
     "droneAssignment",
     "droneVersion",

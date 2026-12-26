@@ -23,9 +23,16 @@ pub fn agent(caller: &dyn Host, sys: &dyn Host, ctx: &Ctx) -> Result<(), String>
     // in the order in which each is free of the one before
     ids.extend([&ctx.session_id, &ctx.agent_id, &ctx.agent_room].map(String::clone));
     let own = |b: &Value| ids.contains(&text(b, "object"));
-    let Some(mut found) = ask(caller, sys, &ids, own)? else {
+    // the deletion comes when the home is gone: what the kernel refuses for want of a right counts too
+    let Some(mut found) = ask(caller, sys, &ids, own, true)? else {
         return Ok(());
     };
+    if hidden_reason(&found) {
+        return Err(unavailable(
+            json!({ "agent": ctx.agent_id }),
+            "Try again in a moment: mostly somebody holds one of the objects. When it stays so, a tenant administrator can see more of what is in the way. Only then call again with `probe: false`: the agent's home is removed for good, and the agent itself stays `removing` until nothing is in the way.",
+        ));
+    }
     found["agent"] = json!(ctx.agent_id);
     Err(error(
         "flotte.agent_referenced",
@@ -54,9 +61,18 @@ pub fn account(
         text(b, "field") == "account"
             && of.contains(&(&text(b, "object"), text(b, "type").as_str()))
     };
-    let Some(mut found) = ask(caller, sys, &[account.to_string()], own)? else {
+    // the deletion is in the same order: a missing right is told there, and nothing is changed
+    let Some(mut found) = ask(caller, sys, &[account.to_string()], own, false)? else {
         return Ok(());
     };
+    if hidden_reason(&found) {
+        return Err(unavailable(
+            json!({ "agent": ctx.agent_id, "account": account }),
+            &format!(
+                "Try again in a moment: mostly somebody holds the account. When it stays so, a tenant administrator can see more of what is in the way, or keep the account, switched off: `{keep}: \"keep\"`."
+            ),
+        ));
+    }
     found["agent"] = json!(ctx.agent_id);
     found["account"] = json!(account);
     Err(error(
@@ -68,6 +84,27 @@ pub fn account(
         ),
         found,
     ))
+}
+
+/// The kernel's error when it does not say what is in the way: the reason concerns something the carrier
+/// does not read.
+const HIDDEN_REASON: &str = "blockers.unavailable";
+
+fn hidden_reason(found: &Value) -> bool {
+    text(found, "kernelError") == HIDDEN_REASON
+}
+
+/// It cannot be told whether something points to the objects. That is no reference: most often it
+/// passes, so the refusal does not speak of one.
+fn unavailable(mut params: Value, hint: &str) -> String {
+    params["kernelError"] = json!(HIDDEN_REASON);
+    error(
+        "flotte.probe_unavailable",
+        409,
+        "it cannot be told right now what stands in the way of the deletion, so nothing was changed",
+        hint,
+        params,
+    )
 }
 
 fn text(b: &Value, k: &str) -> String {
@@ -92,21 +129,21 @@ fn others(r: &Value, own: impl Fn(&Value) -> bool) -> (Vec<Value>, bool) {
 /// is in the way. `more_hidden`: there are, or may be, others the caller does not read.
 ///
 /// What passes by itself (somebody holds an object) is the operation's error: the same call goes
-/// through later. A question the kernel does not answer for want of a right or an object says nothing;
-/// the deletion itself then tells. Any other refusal is one the deletion would meet as well
-/// (`blockers.unavailable`: for a reason that would name what the carrier does not read).
+/// through later. An object that is not there says nothing; the deletion itself then tells. Any other
+/// refusal is one the deletion would meet as well, a missing right only where `rights` says that it counts.
 fn ask(
     caller: &dyn Host,
     sys: &dyn Host,
     ids: &[String],
     own: impl Fn(&Value) -> bool,
+    rights: bool,
 ) -> Result<Option<Value>, String> {
     let r = match sys.blockers(ids) {
         Ok(r) => r,
         Err(e) if passing(&e) => return Err(e),
         Err(e) => {
             let id = error_id(&e);
-            if id == "object.not_found" || id.starts_with("rights.") {
+            if id == "object.not_found" || (!rights && id.starts_with("rights.")) {
                 return Ok(None);
             }
             return Ok(Some(

@@ -465,7 +465,7 @@ vectors are in `tests/vectors/screen.json`.
 ### Pane rights of a run
 
 `Session.holders` names every pane right the module gave for a run, with the id of its assignment.
-`startSession`, `stopSession`, `sharePane`, `unsharePane` and `removeAgent` end the assignments and
+`startSession`, `stopSession`, `sharePane`, `unsharePane`, `removeAgent`, `unlinkAccount` and `linkAccount` (the last two those of the account that goes) end the assignments and
 write the list in one order, with the version of the session as read. So two of them at once leave no
 assignment that the list does not name: the later one gets `409 version.changed`, and nothing of it
 stays.
@@ -801,6 +801,7 @@ Errors carry `error_id`, `description`, `hint`, `params`. The module's own:
 | `flotte.drone_outdated` | 409 | the drone is older than the module's protocol: `registerDrone` with a `droneVersion` below 0.5.0 (`params.droneVersion`; `params.needs` is the oldest version taken), or `claimJob` or `reportJob` without `seq`. Nothing is written. The module's drone ends with exit code 5 on it |
 | `flotte.session_running`, `flotte.session_not_running`, `flotte.agent_removed` | 409 | the session or agent cannot do this now (`flotte.session_running` also from `issueCode` without `force` and from `unlinkAccount`; `flotte.agent_removed` also from `unbindDrone`, with `params.agent`) |
 | `flotte.agent_referenced`, `flotte.account_referenced` | 409 | something outside points to what the operation would delete ([References from outside](#references-from-outside)) |
+| `flotte.probe_unavailable` | 409 | it cannot be told right now what stands in the way of the deletion, mostly because somebody holds an object; nothing is changed, try again in a moment ([References from outside](#references-from-outside)) |
 | `flotte.job_pending` | 409 | another job of the session is under way, or an enrolment hovers: from `startSession`, `sendKeys`, `stopSession`, `deliverCode` ([Jobs](#jobs-parts-of-the-session)), and from `removeAgent` while a `start` is claimed. `params.job` (the session), `params.seq`, `params.kind` (the kind of the job that blocks) and `params.retryAfter` (seconds until it ends at the latest, at least 1); the hint names the time |
 | `flotte.input_pending` | 409 | `sendKeys` while an earlier input of the session is open (within 30 s) or claimed; `params.job` (the session), `params.seq` |
 | `flotte.session_busy` | 409 | `deliverCode` while the agent's session is not `stopped` or `exited` (`params.sessionState`) |
@@ -1016,6 +1017,10 @@ i3cm op flotte linkAccount --param agent=<agent> --param account=<new account> -
 and what the module kept of it (`accountOrigin`, `linkedBy`, the ids of the messaging module, the state of the enrolment, a sealed code)
 is forgotten. Every assignment of `flotte:agent` at the agent's room ends.
 
+**The pane rights the module gave the account for this agent's session end too:** an account that may start sessions, as one a tenant administrator made can be, holds
+`paneOwner` when it started the session of its own agent. `linkAccount` with another account does the same for the earlier one, also while the session runs. Its rights at other agents
+stay, and so does a right somebody gave by hand: a pane profile at the agent's room, or `operator` at the fleet, with which it could start a session there again.
+
 - **An account the module made** ends its tokens and is deleted, or with `account: "keep"` [kept](#keeping-the-account), switched off.
   When something else points to it, nothing is changed (`flotte.account_referenced`).
 - **Any other account** stays as it is, active and with its tokens; one of another module is named in `foreignAccount`. **Its token also
@@ -1039,7 +1044,9 @@ drone, `bindDrone` with the new one is enough.
   a retired fleet (`flotte.fleet_retired`), whose drone `retireFleet` took off.
 - **Agents with a type of another module** are left as they are and named (`passedOver`); `tick` settles their sessions once the type is off. It does
   the same with a session the old drone reported in the same moment.
-- **While somebody holds one of the sessions** the operation answers `409 lock.held` and changes nothing; call it again.
+- **A removal that begins at the same moment** is not left without its drone: every agent is written in the version read, so one of the two answers `409 version.changed`
+  and changes nothing. The page repeats the call by itself.
+- **While somebody holds one of the agents or sessions** the operation answers `409 lock.held` and changes nothing; call it again.
 - **The answer:** `{fleet, drone, state: "requested", sessionsExited, passedOver}`, `drone` being the account taken off. For a fleet that waits for a drone
   already it answers `unchanged: true`.
 
@@ -1135,11 +1142,16 @@ deletes nothing) what would stand in the way, after every check of the caller's 
   only that there is one.
 - **The errors** `409 flotte.agent_referenced` (`params.agent`) and `409 flotte.account_referenced` (`params.agent`, `params.account`) carry `blockers`, `total`,
   `more_hidden` and `hidden_settings` as the kernel's `object.referenced` does; `total` counts what is named. `params.kernelError` names another reason the kernel
-  gave, such as `room.not_empty` for something else that lies in the agent's room, or `blockers.unavailable`, when the reason would name something the module cannot read.
+  gave, such as `room.not_empty` for something else that lies in the agent's room, or `object.frozen`. The page tells it in words.
 - **`probe: false`** of `removeAgent` goes on all the same. Anybody who may write a task could otherwise hold up a removal by pointing to the agent. The home is
   removed then; the agent stays `removing` and keeps its slot until nothing points to it, and the removal ends in the failure list. The account has a way of its own: `account: "keep"`.
-- **An object that somebody holds** (`lock.held`) passes by itself: the operation answers with that error, and the same call goes through later.
-- **What the kernel does not answer** for want of a right or an object stops nothing: the deletion itself tells.
+- **An object that somebody holds** (`lock.held`) passes by itself: the operation answers with that error, and the same call goes through later. The kernel says so only when the
+  module's account may read what the error names, the holder's account among it. It reads the accounts of people, agents and drones (`read` at the root room).
+- **When the reason names something the module cannot read,** the kernel gives `blockers.unavailable` in its place, for a lock as for anything else. The module does not take that for a
+  reference: it answers `409 flotte.probe_unavailable` (`params.agent`, for the account `params.account` too, and `params.kernelError`), without a list. Try again in a moment first.
+  When it stays so, a tenant administrator may see more; `probe: false` and `account: "keep"` go on as above.
+- **A missing right** (`rights.*`) refuses the removal of the agent (`flotte.agent_referenced` with `kernelError`), since that deletion comes only when the home is gone. For the account it
+  stops nothing: the deletion is in the same order and tells itself. An object that is not there stops nothing either.
 - **A reference made after the question** still meets the kernel's refusal: `object.referenced` for the account, the failure list for the agent.
 
 ## Delivering a code

@@ -144,10 +144,11 @@ fn answers_that_are_no_list() {
     for (answer, refusal) in [
         ("lock.held", Some("lock.held")),
         ("order.retry", Some("order.retry")),
-        ("blockers.unavailable", Some("flotte.agent_referenced")),
+        ("blockers.unavailable", Some("flotte.probe_unavailable")),
         ("object.frozen", Some("flotte.agent_referenced")),
         ("object.not_found", None),
-        ("rights.denied", None),
+        // the deletion comes when the home is gone, so this is told now
+        ("rights.denied", Some("flotte.agent_referenced")),
     ] {
         let t = T::new();
         t.k.w.borrow_mut().refuse_blockers = Some(answer.into());
@@ -161,7 +162,8 @@ fn answers_that_are_no_list() {
         assert_eq!(t.order_count(), from);
         if refusal.starts_with("flotte.") {
             assert_eq!(params(&e)["kernelError"], json!(answer));
-            assert_eq!(params(&e)["more_hidden"], json!(true));
+            let list = refusal == "flotte.agent_referenced";
+            assert_eq!(params(&e).get("more_hidden").is_some(), list, "{e}");
         }
         ok(remove(&t, &t.admin, json!({ "probe": false })));
     }
@@ -173,6 +175,31 @@ fn answers_that_are_no_list() {
         .add(TASK, json!({ "subject": "lies here" }), &[&room]);
     let e = remove(&t, &t.admin, json!({})).unwrap_err();
     assert_eq!(params(&e)["kernelError"], json!("room.not_empty"));
+}
+
+/// For the account the deletion is in the same order: a missing right is told there. What the kernel does
+/// not say is no reference either.
+#[test]
+fn answers_about_an_account_that_are_no_list() {
+    for (answer, refusal) in [
+        ("blockers.unavailable", Some("flotte.probe_unavailable")),
+        ("object.frozen", Some("flotte.account_referenced")),
+        ("rights.denied", None),
+    ] {
+        let t = T::new();
+        let (agent, _, acc, _) = made_agent(&t);
+        t.k.w.borrow_mut().refuse_blockers = Some(answer.into());
+        let p = json!({ "agent": agent });
+        let r = t.k.call(&t.admin, "unlinkAccount", p, Via::Request);
+        let Some(refusal) = refusal else {
+            ok(r);
+            continue;
+        };
+        let e = r.unwrap_err();
+        assert_eq!(error_id(&e), refusal);
+        assert_eq!(params(&e)["account"], json!(acc));
+        assert_eq!(params(&e)["kernelError"], json!(answer));
+    }
 }
 
 /// The account is asked for only when it is to be deleted, and `probe: false` does not skip it: that

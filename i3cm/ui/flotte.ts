@@ -484,6 +484,22 @@ function refusalIds(e: ApiError): string[] {
   return [...new Set([e.error_id as string, ...ids])];
 }
 
+/** The kernel's reason against a deletion the module asked about, where it is something else than a
+ * reference (`params.kernelError`). */
+function kernelReason(e: ApiError): string | null {
+  const reason = (e.params as { kernelError?: unknown } | null | undefined)?.kernelError;
+  return typeof reason === "string" && reason ? reason : null;
+}
+
+/** Which text (`flotte-ui-reason-…`) tells such a reason in words. */
+function reasonText(id: string): "room" | "frozen" | "rights" | "integrity" | "other" {
+  if (id === "room.not_empty") return "room";
+  if (id === "object.frozen") return "frozen";
+  if (id.startsWith("rights.") || id.startsWith("grant.")) return "rights";
+  if (id === "integrity.violated" || id === "cardinality.violated") return "integrity";
+  return "other";
+}
+
 /** Whether such a refusal is about `account`, which the call was to delete: it names the account in
  * its `params`, or an object outside this module fell below the minimum of a reference. The kernel
  * names that object and the reference then, never the deleted object that the link was lost to. */
@@ -655,32 +671,35 @@ abstract class FlottePage extends I3cmElement {
   /** Shows an error. When the module could not delete an agent's account
    * (`flotte.account_not_deleted`, from `removeAgent` or `linkAccount`), the page says so in its
    * own words, with the reason and the way out. A refusal the kernel or another module gives only
-   * at the end of the order arrives as it is and is shown so, with its hint and its error id.
+   * at the end of the order arrives as it is and is shown so, with its hint. Error ids stand only under
+   * "Technical details".
    * `deletes`: the account the call was to delete; the way out stands beside such a refusal only
    * where it is about that account (`holdsAccount`). `object.referenced` lists what points to it.
-   * `anyway`: makes the call again without asking what points to the agent.
+   * `anyway`: asks, in the place it is given, whether to call again without asking what points to the
+   * agent. `retry`: makes the same call again.
    * `pane`: the error came from the pane route, whose `rights.denied` means no right to type into the pane. */
-  protected fail(e: unknown, pane = false, deletes: Deletes | null = null, anyway?: () => void): void {
+  protected fail(e: unknown, pane = false, deletes: Deletes | null = null, anyway?: (at: HTMLElement) => void, retry?: () => void): void {
     let text: HTMLElement | string = String(e);
     if (e instanceof SealError) {
       text = this.t(`flotte-ui-seal-error-${e.reason.replace("_", "-")}`);
     } else if (e instanceof ApiError) {
       const params = (e.params ?? {}) as Record<string, unknown>;
       const elsewhere = refusedElsewhere(e);
-      const said = [e.description && e.hint ? sentence(e.description) : e.description, e.hint,
-        elsewhere ? `(${refusalIds(e).join(", ")}).` : ""].filter((x) => !!x).join(" ");
+      const said = [e.description && e.hint ? sentence(e.description) : e.description, e.hint].filter((x) => !!x).join(" ");
       const reason = typeof params.reason === "string" ? params.reason
         : typeof params.kernelError === "string" ? params.kernelError : null;
       if (e.error_id === "flotte.account_not_deleted") {
-        text = el("span", { class: "flotte-way-out" }, this.t("flotte-ui-delete-account-failed"), reason ? ` (${reason}).` : "");
+        text = el("span", { class: "flotte-way-out" }, this.t("flotte-ui-delete-account-failed"), ...(reason ? [" ", this.technical(reason)] : []));
       } else if (heldOnly(e)) {
         text = this.t("flotte-ui-error-lock-held");
+      } else if (e.error_id === "flotte.probe_unavailable") {
+        text = this.untold(e, deletes, anyway, retry);
       } else if (e.error_id === "flotte.agent_referenced") {
         text = this.agentReferenced(e, anyway);
       } else if (deletes && (e.error_id === "object.referenced" || e.error_id === "flotte.account_referenced")) {
         text = this.referenced(e, deletes);
       } else if (deletes && elsewhere && holdsAccount(e, deletes.account)) {
-        text = el("span", { class: "flotte-way-out" }, said, " ", this.t("flotte-ui-delete-account-refused"));
+        text = el("span", { class: "flotte-way-out" }, sentence(said), " ", this.t("flotte-ui-delete-account-refused"), " ", this.technical(...refusalIds(e)));
       } else if (e.error_id === "flotte.agent_removed" && params.fleet) {
         text = this.t("flotte-ui-unbind-removing");
       } else if (e.error_id && MODULE_ERRORS.includes(e.error_id)) {
@@ -691,14 +710,14 @@ abstract class FlottePage extends I3cmElement {
           : `${this.t("flotte-ui-error-flotte-bad_parameters")}${typeof params.parameter === "string" ? ` (${params.parameter})` : ""}`;
       } else if (e.error_id === "flotte.bad_account") {
         if (reason && BAD_ACCOUNT_REASONS.includes(reason)) text = this.t(`flotte-ui-error-flotte-bad_account-${reason}`);
-        else if (reason) text = `${this.t("flotte-ui-error-flotte-bad_account")} (${reason})`;
+        else if (reason) text = el("span", {}, this.t("flotte-ui-error-flotte-bad_account"), " ", this.technical(reason));
         else text = this.t("flotte-ui-error-flotte-bad_account");
       } else if (e.error_id === "rights.denied" && !pane) {
         text = this.t("flotte-ui-error-no-right");
       } else {
         text = e.error_id && PANE_ERRORS.includes(e.error_id)
           ? this.t(`flotte-ui-error-${e.error_id.replace(".", "-")}`)
-          : said;
+          : elsewhere ? el("span", {}, sentence(said), " ", this.technical(...refusalIds(e))) : said;
       }
     }
     this.refused(text);
@@ -711,32 +730,56 @@ abstract class FlottePage extends I3cmElement {
   private referenced(e: ApiError, deletes: Deletes): HTMLElement {
     const { named, total, hidden } = blockersOf(e);
     const about = hidden || total > named.length || named.some((b) => !b.target || b.target.toLowerCase() === deletes.account.toLowerCase());
-    const box = el("div", { class: "flotte-way-out" }, el("p", {}, this.t("flotte-ui-referenced")));
-    if (about) {
-      box.append(el("p", {}, this.t("flotte-ui-referenced-keep")),
-        el("div", { class: "flotte-actions" }, el("button", { type: "button", "data-do": "keep-instead", onclick: deletes.again }, deletes.keep)));
-    }
+    const other = kernelReason(e);
+    const box = el("div", { class: "flotte-way-out" }, el("p", {}, this.t(other ? "flotte-ui-unchanged" : "flotte-ui-referenced")));
+    if (about) box.append(el("p", {}, this.t(other ? "flotte-ui-other-keep" : "flotte-ui-referenced-keep")), this.keepInstead(deletes));
     return this.listed(e, box);
   }
 
   /** Something still points to the agent, so nothing was removed. The way out is where the references are,
    * or to remove the agent's home all the same; the agent then stays "being removed" until they are ended. */
-  private agentReferenced(e: ApiError, anyway?: () => void): HTMLElement {
-    const box = el("div", { class: "flotte-way-out" }, el("p", {}, this.t("flotte-ui-agent-referenced")));
-    if (anyway) {
-      box.append(el("p", {}, this.t("flotte-ui-agent-referenced-anyway")),
-        el("div", { class: "flotte-actions" }, el("button", { type: "button", "data-do": "remove-anyway", onclick: anyway }, this.t("flotte-ui-remove-anyway"))));
-    }
+  private agentReferenced(e: ApiError, anyway?: (at: HTMLElement) => void): HTMLElement {
+    const box = el("div", { class: "flotte-way-out" }, el("p", {}, this.t(kernelReason(e) ? "flotte-ui-unchanged" : "flotte-ui-agent-referenced")));
+    if (anyway) box.append(...this.removeAnyway("flotte-ui-agent-referenced-anyway", anyway));
     return this.listed(e, box);
+  }
+
+  /** The kernel could not tell what stands in the way, most often because somebody holds an object: the way
+   * out is to try again. The others come after it, for a reason that does not pass. */
+  private untold(e: ApiError, deletes: Deletes | null, anyway?: (at: HTMLElement) => void, retry?: () => void): HTMLElement {
+    const box = el("div", { class: "flotte-way-out" }, el("p", {}, this.t("flotte-ui-untold")));
+    if (retry) box.append(el("div", { class: "flotte-actions" }, el("button", { type: "button", "data-do": "try-again", onclick: retry }, this.t("flotte-ui-try-again"))));
+    // the answer names the account where the question was about it
+    if ((e.params as { account?: unknown } | null | undefined)?.account) {
+      if (deletes) box.append(el("p", {}, this.t("flotte-ui-untold-keep")), this.keepInstead(deletes));
+    } else if (anyway) box.append(...this.removeAnyway("flotte-ui-untold-anyway", anyway));
+    box.append(this.technical(kernelReason(e) ?? ""));
+    return box;
+  }
+
+  private keepInstead(deletes: Deletes): HTMLElement {
+    return el("div", { class: "flotte-actions" }, el("button", { type: "button", "data-do": "keep-instead", onclick: deletes.again }, deletes.keep));
+  }
+
+  /** The offer to remove the agent all the same, with the place of the question that comes first. */
+  private removeAnyway(text: string, anyway: (at: HTMLElement) => void): HTMLElement[] {
+    const at = el("div", {});
+    return [el("p", {}, this.t(text)),
+      el("div", { class: "flotte-actions" }, el("button", { type: "button", "data-do": "remove-anyway", onclick: () => anyway(at) }, this.t("flotte-ui-remove-anyway"))), at];
+  }
+
+  /** Error ids, for whoever is asked for help: folded away, as they tell the reader nothing. */
+  private technical(...ids: string[]): HTMLElement {
+    return el("details", { class: "flotte-technical" }, el("summary", {}, this.t("flotte-ui-technical")), el("code", {}, ids.join(", ")));
   }
 
   /** Adds to a refusal what stands in the way, as far as the answer names it, and what the kernel gave as
    * its reason where that is something else. */
   private listed(e: ApiError, box: HTMLElement): HTMLElement {
     const { named, total, capped, hidden, settings } = blockersOf(e);
-    const reason = (e.params as { kernelError?: unknown } | null | undefined)?.kernelError;
-    if (typeof reason === "string") {
-      box.append(el("p", { "data-notice": "kernel-error" }, this.t("flotte-ui-referenced-reason", { reason })));
+    const reason = kernelReason(e);
+    if (reason) {
+      box.append(el("p", { "data-notice": "kernel-error" }, this.t(`flotte-ui-reason-${reasonText(reason)}`)), this.technical(reason));
       if (!named.length) return box;
     }
     if (named.length) {
@@ -770,7 +813,7 @@ abstract class FlottePage extends I3cmElement {
   /** Runs an operation and reads the overview again; `after` may put a notice from the answer into
    * the note. `deletes`: the account the operation is to delete, for its error. `again`: whether the
    * operation is called once more after this error. `anyway`: for `fail`. */
-  protected async act<T = unknown>(name: string, params: Record<string, unknown>, after?: (answer: T) => void, deletes: Deletes | null = null, again?: (e: unknown) => Promise<boolean>, anyway?: () => void): Promise<void> {
+  protected async act<T = unknown>(name: string, params: Record<string, unknown>, after?: (answer: T) => void, deletes: Deletes | null = null, again?: (e: unknown) => Promise<boolean>, anyway?: (at: HTMLElement) => void): Promise<void> {
     try {
       const answer = await this.op<T>(name, params).catch(async (e) => {
         if (!again || !(await again(e))) throw e;
@@ -784,7 +827,7 @@ abstract class FlottePage extends I3cmElement {
       await this.reload();
       after?.(answer);
     } catch (e) {
-      this.fail(e, false, deletes, anyway);
+      this.fail(e, false, deletes, anyway, () => void this.act(name, params, after, deletes, again, anyway));
     }
   }
 
@@ -1065,7 +1108,7 @@ export class FlotteMain extends FlottePage {
 export class FlotteFleets extends FlottePage {
   /** Asks in the place `at` of the agent's row, with a button per choice and one to do nothing. With
    * the choice `keep` stands when to take it. `run` gets the choice. */
-  private ask<C extends string>(at: HTMLElement, name: "remove" | "link" | "unlink", text: string, choices: C[], run: (choice: C) => void): void {
+  private ask<C extends string>(at: HTMLElement, name: "remove" | "link" | "unlink" | "anyway", text: string, choices: C[], run: (choice: C) => void): void {
     const close = () => { this.question?.replaceChildren(); this.question = null; };
     close();
     const choice = (what: C) =>
@@ -1099,7 +1142,8 @@ export class FlotteFleets extends FlottePage {
     const run = (more: { account?: string; probe?: boolean }): void => void this.act<RemoveAnswer>("removeAgent", { agent: a.id, ...more }, (r) => this.removed(r),
       more.account === "delete" && a.account
         ? { account: a.account, keep: this.t("flotte-ui-remove-keep"), again: () => run({ ...more, account: "keep" }) } : null,
-      (e) => this.stillThere(e, a.id), () => run({ ...more, probe: false }));
+      (e) => this.stillThere(e, a.id),
+      (place) => this.ask(place, "anyway", this.t("flotte-ui-anyway-question"), ["yes"], () => run({ ...more, probe: false })));
     if (ownAccount(a) === "no") {
       if (confirm(text)) run({});
     } else this.ask(at, "remove", text, ["delete", "keep"], (account) => run({ account }));
