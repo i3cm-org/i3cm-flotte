@@ -257,6 +257,24 @@ test("an open task of the module shows as a mark at the tile, the detail and the
   assert.equal(q.querySelector(".flotte-task"), null);
 });
 
+test("without a drone that reports the page does not say that a session exited", async () => {
+  for (const [fleetState, state, text, sign] of [
+    ["requested", "exited", "flotte-ui-session-untold", "idle"],
+    ["requested", "stopped", "flotte-Session-state-stopped", "idle"],
+    ["running", "exited", "flotte-Session-state-exited", "warning"],
+  ]) {
+    const ov = overview(agent({ session: { ...agent({}).session, state } }));
+    ov.fleets[0].state = fleetState;
+    const { p } = page({ "POST /v1/modules/flotte/ops/overview": { body: ov } });
+    await settle(); await settle();
+    const tile = find(p, "data-agent", A1);
+    assert.equal(find(tile, "class", `flotte-state flotte-signal-${sign}`)?.textContent, text);
+    assert.equal(tile.getAttribute("class"), `flotte-tile flotte-signal-${sign}`);
+  }
+  const fs = await import("node:fs");
+  for (const lang of ["en", "de"]) assert.match(fs.readFileSync(`i3cm/i18n/${lang}.ftl`, "utf8"), /^flotte-ui-session-untold = /m);
+});
+
 test("who may not type gets no command lines, and no part of the session is blamed", async () => {
   const { p } = page({
     "POST /v1/modules/flotte/ops/overview": { body: overview(agent({ canScreen: true, canWrite: false, writeBlockedBy: ["tasks:Task"] })) },

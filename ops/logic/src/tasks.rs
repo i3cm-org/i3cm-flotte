@@ -107,6 +107,15 @@ fn account_piece(p: &str) -> bool {
         })
 }
 
+/// The pieces that tell of an agent's session, by what they begin with.
+const SESSION_PIECES: [&str; 5] = [
+    "waits at a trust prompt since ",
+    "waits for a sign-in since ",
+    "program ended ",
+    "start failed ",
+    "pane not registered",
+];
+
 /// The last piece of an agent's subject; the pieces of the hourly run stand before it.
 const PROFILE_ENDED: &str = "profile ended";
 /// An agent being removed that has no removal the drone could find, and gets none by itself.
@@ -161,6 +170,10 @@ pub struct AgentFacts {
     pub removing: bool,
     pub session_state: String,
     pub state_since: Option<i64>,
+    /// no drone has told of the fleet's sessions yet: none is registered, or it registered just now
+    pub unheard: bool,
+    /// what the agent's own task says of its session
+    pub said: Vec<String>,
     /// the session's job part: kind, state, closed
     pub job: Option<(String, JobState, Option<i64>)>,
     /// the removal waiting at the session
@@ -200,13 +213,21 @@ pub fn agent_pieces(f: &AgentFacts, now: i64) -> (Vec<String>, bool) {
     }
     let settled = f.state_since.is_some_and(|s| now - s >= SETTLE_MS);
     let since = || f.state_since.map(minute).unwrap_or_default();
+    // `exited` is then what the module wrote when it lost the drone, and the program may run on: nothing
+    // new is said of the session, and what its task said before stands
+    let unknown = f.unheard && f.session_state == "exited";
+    if unknown {
+        out.extend(f.said.iter().cloned());
+    }
     match f.session_state.as_str() {
+        _ if unknown => {}
         "trust_prompt" if settled => out.push(format!("waits at a trust prompt since {}", since())),
         "auth_prompt" if settled => out.push(format!("waits for a sign-in since {}", since())),
         "exited" if settled => out.push(format!("program ended {}", since())),
         _ => {}
     }
     if let Some((kind, state, closed)) = &f.job
+        && !unknown
         && kind == "start"
         && matches!(state, JobState::Failed | JobState::Expired)
     {
@@ -681,15 +702,15 @@ fn agent_wish(
     (!pieces.is_empty()).then(|| subject(fleet, Some(&attr_str(agent, AGENT, "name")), &pieces))
 }
 
-/// The pieces of the hourly run in the subject of an agent's own task.
-fn kept_pieces(agent: &Value) -> Vec<String> {
+/// The pieces of the subject of an agent's own task that `which` picks.
+fn own_pieces(agent: &Value, which: impl Fn(&str) -> bool) -> Vec<String> {
     if !has_type(agent, TASK) || attr_str(agent, TASK, "role") != TASK_ROLE {
         return Vec::new();
     }
     pieces(&attr_str(agent, TASK, "subject"))
         .unwrap_or_default()
         .into_iter()
-        .filter(|p| account_piece(p))
+        .filter(|p| which(p))
         .collect()
 }
 
@@ -707,7 +728,7 @@ struct AgentWork {
 impl AgentWork {
     fn wish(&self, agent: &Value) -> Option<String> {
         let kept = if self.keep {
-            kept_pieces(agent)
+            own_pieces(agent, account_piece)
         } else {
             Vec::new()
         };
@@ -783,8 +804,8 @@ fn fresh_agent(h: &dyn Host, a: &Value, hourly: bool) -> Result<Plan, String> {
         None => Ok(None),
     };
     let session = read("session")?;
-    let fleet = read("fleet")?.map(|f| attr_str(&f, FLEET, "name"));
-    plan_agent(h, a, session, fleet.unwrap_or_default(), info, h.now_ms()?)?.full(h, a)
+    let fleet = read("fleet")?;
+    plan_agent(h, a, session, fleet.as_ref(), info, h.now_ms()?)?.full(h, a)
 }
 
 /// Minutely, as the module's carrier: the tasks of every fleet and agent from the module's own
@@ -798,7 +819,6 @@ pub fn sync_tasks(h: &dyn Host, p: &Value) -> Result<Value, String> {
     }
     let mut run = Run::new(h, "syncTasks", 60_000, p)?;
     let (fleets, sessions, mut agents) = lists(h)?;
-    let names = names(&fleets);
     let mut c = Counts::default();
     let mut waiting: Vec<Waiting> = Vec::new();
     let unsure = foreign::unsure(&fleets, sessions.values(), &agents);
@@ -822,7 +842,7 @@ pub fn sync_tasks(h: &dyn Host, p: &Value) -> Result<Value, String> {
             run.later(&id_of(a));
             continue;
         }
-        match plan_agent(h, a, session, fleet_name(a, &names), None, run.start) {
+        match plan_agent(h, a, session, fleet_of(a, &fleets), None, run.start) {
             Ok(work) => work.enlist(&mut run, a, false, &mut waiting, &mut c),
             Err(e) => run.error(&id_of(a), &first_ref(a, "fleet").unwrap_or_default(), &e),
         }
@@ -852,18 +872,17 @@ fn members(agents: &[Value]) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// The names of the fleets by their ids.
-fn names(fleets: &[Value]) -> BTreeMap<String, String> {
-    fleets
-        .iter()
-        .map(|f| (id_of(f), attr_str(f, FLEET, "name")))
-        .collect()
+/// The fleet of an agent among those read.
+fn fleet_of<'a>(agent: &Value, fleets: &'a [Value]) -> Option<&'a Value> {
+    let id = first_ref(agent, "fleet")?;
+    fleets.iter().find(|f| id_of(f) == id)
 }
 
-fn fleet_name(agent: &Value, names: &BTreeMap<String, String>) -> String {
-    first_ref(agent, "fleet")
-        .and_then(|f| names.get(&f).cloned())
-        .unwrap_or_default()
+/// Whether no drone can have told of the sessions of a fleet: none is registered, or it registered less
+/// than a minute ago.
+fn unheard(fleet: &Value, now: i64) -> bool {
+    attr_str(fleet, FLEET, "state") == "requested"
+        || attr_time(fleet, FLEET, "startedAt").is_some_and(|t| now - t < SETTLE_MS)
 }
 
 /// One fleet: puts it among those that wait for a write, if its task is not in step.
@@ -896,16 +915,20 @@ fn plan_agent(
     h: &dyn Host,
     a: &Value,
     session: Option<Value>,
-    fleet: String,
+    fleet: Option<&Value>,
     info: Option<Value>,
     now: i64,
 ) -> Result<AgentWork, String> {
     let keep = info.is_none() && own_account(a);
     let mut facts = agent_facts(h, a, session.as_ref(), now)?;
     facts.info = info;
+    facts.unheard = fleet.is_some_and(|f| unheard(f, now));
+    facts.said = own_pieces(a, |p| SESSION_PIECES.iter().any(|s| p.starts_with(s)));
     let (pieces, from_session) = agent_pieces(&facts, now);
     Ok(AgentWork {
-        fleet,
+        fleet: fleet
+            .map(|f| attr_str(f, FLEET, "name"))
+            .unwrap_or_default(),
         session,
         pieces,
         from_session,
@@ -935,7 +958,6 @@ pub fn sync_account_tasks(h: &dyn Host, p: &Value) -> Result<Value, String> {
     }
     let mut run = Run::new(h, "syncAccountTasks", 3_600_000, p)?;
     let (fleets, sessions, mut agents) = lists(h)?;
-    let names = names(&fleets);
     let unsure = foreign::unsure(&fleets, sessions.values(), &agents);
     agents.retain(|a| own_account(a) || unsure.contains(&id_of(a)));
     let mut c = Counts::default();
@@ -957,7 +979,7 @@ pub fn sync_account_tasks(h: &dyn Host, p: &Value) -> Result<Value, String> {
         let work = h
             .account_info(&first_ref(a, "account").unwrap_or_default())
             .and_then(|info| {
-                plan_agent(h, a, session, fleet_name(a, &names), Some(info), run.start)
+                plan_agent(h, a, session, fleet_of(a, &fleets), Some(info), run.start)
             });
         match work {
             Ok(work) => work.enlist(&mut run, a, true, &mut waiting, &mut c),

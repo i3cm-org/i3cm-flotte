@@ -402,6 +402,12 @@ export function signal(state: string): string {
   return "idle";
 }
 
+/** Whether nobody knows what a session does: the module set it to `exited` when it lost the drone, or it
+ * was so before, and no drone has registered since. */
+export function untoldState(fleetState: string | undefined, state: string): boolean {
+  return fleetState === "requested" && state === "exited";
+}
+
 /** Makes special characters of an input visible before it is sent. */
 export function visible(keys: string): string {
   return [...keys]
@@ -951,9 +957,11 @@ export class FlotteMain extends FlottePage {
   private tile(f: FleetView | null, a: AgentView, now: string): HTMLElement {
     const s = a.session;
     const st = s?.state ?? "stopped";
+    const untold = untoldState(f?.state, st);
+    const sign = untold ? "idle" : signal(st);
     const lines: (HTMLElement | string)[] = [
       el("strong", {}, a.name),
-      el("span", { class: `flotte-state flotte-signal-${signal(st)}` }, this.state("Session", st)),
+      el("span", { class: `flotte-state flotte-signal-${sign}` }, untold ? this.t("flotte-ui-session-untold") : this.state("Session", st)),
       el("span", { class: "flotte-since" }, `${this.t("flotte-ui-since")} ${since(s?.stateSince ?? null, now)}`),
     ];
     if (s?.mailSince) lines.push(el("span", { class: "flotte-mail" }, `${this.t("flotte-ui-mail-since")} ${since(s.mailSince, now)}`));
@@ -963,7 +971,7 @@ export class FlotteMain extends FlottePage {
     if (a.foreignTypes?.length) lines.push(el("span", { class: "flotte-foreign-types-mark" }, this.t("flotte-ui-foreign-types-short")));
     lines.push(...this.taskMark(a.task));
     return el("button", {
-      type: "button", role: "listitem", class: `flotte-tile flotte-signal-${signal(st)}`, "data-agent": a.id,
+      type: "button", role: "listitem", class: `flotte-tile flotte-signal-${sign}`, "data-agent": a.id,
       "aria-pressed": a.id === this.open ? "true" : "false",
       onclick: () => {
         this.open = a.id === this.open ? null : a.id;

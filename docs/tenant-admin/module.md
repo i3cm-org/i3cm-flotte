@@ -145,7 +145,7 @@ Fleet build: the drone does not answer since 2026-12-20T10:15Z
 |---|---|---|---|
 | agent | `waits at a trust prompt since <time>` | the session has waited at a trust prompt for 60 s | someone answers in the pane, or the session is stopped |
 | agent | `waits for a sign-in since <time>` | the session has waited for a sign-in for 60 s | as above |
-| agent | `program ended <time>` | the program in the pane ended 60 s ago | the session is started or stopped |
+| agent | `program ended <time>` | the program in the pane ended 60 s ago; not while the fleet has no registered drone, as nobody knows then ([Unbinding a drone](#deleting-an-account-that-flotte-uses)) | the session is started or stopped |
 | agent | `start failed <time>` | the last start failed or the drone never took it | the next job of the session, or a day later |
 | agent | `pane not registered` | the session has run for 10 minutes and the agent's account has not registered its pane | the agent registers (it needs its token and a new start), or the session stops |
 | agent | `account off` | the agent's account is switched off | it is switched on again, or another account is bound |
@@ -578,9 +578,10 @@ agent's home**: whoever the account belongs to ends the token, or you remove the
 more, not even in a session it started. Only a right somebody gave it by hand stays: end that yourself.
 
 **Unbinding a drone** (`unbindDrone`, "Unbind drone" on the page): the fleet and its agents stay, and nothing starts until a drone is bound again and runs. Stop the
-sessions first. One that still runs shows as "exited" afterwards, but **its program runs on** where the fleet runs, with the agent's token, until somebody ends it there or the next
+sessions first. The state of one that still runs is unknown afterwards, and the page "Fleets" says so (the kernel's object page shows "exited"): **its program runs on** where the fleet runs, with the agent's token, until somebody ends it there or the next
 drone takes over. A code on its way to an agent has failed; issue a new one. While an agent is being removed the drone cannot be unbound. To replace a drone, bind the new one: no unbinding is needed. When no drone is bound
-within a day, a task at the fleet says so ([Tasks](#tasks)).
+within a day, a task at the fleet says so ([Tasks](#tasks)). No agent gets a task "program ended" for it (one whose code was on its way gets "enrolment failed"), and the tasks they have stay. Once a drone is bound and has registered, it reports what is
+there: only a program it finds ended gets the task "program ended".
 
 A deleted object is gone from the pages and lists. The kernel keeps it, with its earlier versions, until it is
 removed for good there.

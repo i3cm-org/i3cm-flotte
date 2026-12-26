@@ -1038,6 +1038,11 @@ drone, `bindDrone` with the new one is enough.
 
 - **Sessions that count as running become `exited`** in the same order (`sessionsExited`), and every job that waits is ended: the module hears
   no more of them. **Their programs run on** in the pane host. A drone bound later finds them and reports them.
+- **No task says "program ended" for that.** While the fleet is `requested`, and in the first minute after a drone has registered, the task schedules say nothing new of a session that is
+  `exited` (no "program ended", no "start failed"); what the agent's task said of the session before stands, and so do all other reasons. After that minute the state counts as usual. When the
+  drone finds the program ended, the piece comes with the time the module lost it, not the time it ended. When the pane host knows nothing of the program any more, the drone reports `stopped`,
+  and there is no task. The page "Fleets" shows such a session as "State unknown (no drone reports)", also one that had exited before. The kernel's object page, and the list
+  of shared sessions for those who do not read the fleet, still show `exited`.
 - **An open or claimed enrolment** ends as `failed`: with `stale_key`, as no other drone can open the code, or with `outcome_unknown` when the drone
   had taken it.
 - **Refused** while an agent of the fleet is being removed (`flotte.agent_removed`, `params.agent`): only the drone can remove the home. And for

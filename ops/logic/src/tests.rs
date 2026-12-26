@@ -6126,6 +6126,8 @@ fn every_state_of_a_session_has_its_piece() {
         ("stopped", None),
     ] {
         let t = T::new();
+        // the drone has had its minute to tell
+        t.k.advance(61_000);
         t.session_in(state, 61_000);
         t.sync();
         match piece {

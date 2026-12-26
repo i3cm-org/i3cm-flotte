@@ -359,6 +359,94 @@ fn a_fleet_whose_drone_was_taken_off_has_a_day_before_a_task_says_so() {
     assert_eq!(attr(&t, &t.fleet, "requestedAt"), created);
 }
 
+/// Where the module only lost the drone it does not say that a program ended: that comes when a drone has
+/// had its minute to tell, and only if the program is gone. What a task said before stays.
+#[test]
+fn a_program_that_runs_on_without_a_drone_has_not_ended() {
+    let report = |t: &T, state: &str| {
+        let p = json!({ "session": t.session, "state": state, "paneRef": REF1 });
+        ok(t.k.call(&t.drone, "reportState", p, Via::Request))
+    };
+    for (before, after, off) in [
+        ("running", "running", false),
+        ("running", "exited", false),
+        ("running", "exited", true),
+        ("trust_prompt", "running", false),
+        ("starting", "running", false),
+    ] {
+        let case = format!("{before} {after} {off}");
+        let t = T::new();
+        ok(register_drone(&t, &t.drone));
+        if before == "starting" {
+            let p = json!({ "agent": t.agent });
+            ok(t.k.call(&t.op, "startSession", p, Via::Request));
+        } else {
+            t.start(&t.op, REF1);
+        }
+        if before == "trust_prompt" {
+            report(&t, before);
+        }
+        if off {
+            t.set(&t.agent, json!({ "accountActive": false }));
+        }
+        let (second, session, _, _) = made_agent(&t);
+        let ended = crate::time::iso(t.k.now() - 10 * 60_000);
+        t.set(&session, json!({ "state": "exited", "stateSince": ended }));
+        // a start waits thirty seconds at most
+        if before != "starting" {
+            t.k.advance(2 * 60_000);
+            t.sync();
+        }
+        let said = |id: &str| t.task(id).map(|_| t.subject(id));
+        let earlier = said(&t.agent);
+        assert_eq!(
+            earlier.is_some(),
+            off || before == "trust_prompt",
+            "{case}: {earlier:?}"
+        );
+        let truly = (before != "starting").then(|| said(&second).unwrap());
+        assert!(truly.iter().all(|x| x.contains(": program ended ")));
+        let names = t.assignees(&t.agent);
+        ok(unbind(&t));
+        assert_eq!(t.state(), "exited");
+        let same = |when: &str| {
+            t.sync();
+            assert_eq!(said(&t.agent), earlier, "{case} {when}");
+            assert_eq!(t.assignees(&t.agent), names, "{case} {when}");
+            if truly.is_some() {
+                assert_eq!(said(&second), truly, "{case} {when}");
+            }
+        };
+        same("at once");
+        t.k.advance(25 * 3_600_000);
+        same("a day later");
+        assert!(t.subject(&t.fleet).contains(": no drone bound since "));
+        ok(call(
+            &t,
+            "bindDrone",
+            json!({ "fleet": t.fleet, "drone": t.drone }),
+        ));
+        t.k.advance(5 * 60_000);
+        same("bound");
+        t.next_minute();
+        t.k.advance(30_000);
+        ok(register_drone(&t, &t.drone));
+        same("registered just now");
+        report(&t, after);
+        assert_eq!(t.state(), after);
+        t.k.advance(2 * 60_000);
+        t.sync();
+        let now = said(&t.agent).unwrap_or_default();
+        assert_eq!(
+            now.contains("program ended "),
+            after == "exited",
+            "{case}: {now}"
+        );
+        assert_eq!(now.contains("account off"), off, "{case}: {now}");
+        assert!(!now.contains("trust prompt"), "{case}: {now}");
+    }
+}
+
 /// An agent without an account waits for nothing: no task, however long. The next account has the time of
 /// its own code.
 #[test]
