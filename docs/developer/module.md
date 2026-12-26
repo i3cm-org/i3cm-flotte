@@ -1062,7 +1062,8 @@ either. Against this, and against a type of a module that is switched off, only 
 schedules may take a drone or a task for missing.
 
 When the end of such a type is named like one of the module's and really holds a reference, `guard` refuses to end that reference too (`flotte.managed`), and
-the type cannot be detached (`integrity.violated`). Such a reference could not be made through the API, as `guard` refuses the link as well.
+the type cannot be detached (`integrity.violated`). Up to kernel 0.13.0-alpha.4 such a reference could not be made through the API, as `guard` refuses the link as well. On 0.13.0-beta.1 it can,
+without effect, as the operations refuse; there `unlink` and `detach` go together in one order.
 
 ## References from outside
 
@@ -1168,7 +1169,7 @@ shows an account, so normally none.
    as its host, and the kernel would report the old objects as unmet for good. On kernel 0.13.0-beta.1
    this step fails with `rights.denied`, and nothing is changed: a type with `@requires` does not count for the right to delete an
    object, and these carry no other. So 0.4 is upgraded before the kernel
-   ([release notes](../release-notes/0.8.4.md#from-04-on-kernel-0130-beta1); read in the kernel's code, not measured).
+   ([release notes](../release-notes/0.8.4.md#from-04-on-kernel-0130-beta1)).
 2. What the old jobs leave is settled as the schedule would have settled it, only where the
    session carries no job part yet: a session `starting` is set `stopped`; an agent at
    `enroll: delivered` becomes `failed` with

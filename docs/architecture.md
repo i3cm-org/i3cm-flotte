@@ -169,7 +169,7 @@ hashes of the screen before and after.
 > design of the `flotte` module of i3cm. Nothing in it is part of `fleetd` 0.3.0, and names
 > and details may change. The module has releases of its own
 > ([release notes](release-notes/0.8.4.md)). Its automatic tests run against a kernel mock; 0.8.4 was
-> also tested on a real kernel v0.13.0-alpha.4
+> also tested on real kernels v0.13.0-alpha.4 and v0.13.0-beta.1
 > ([what exactly, and what not](release-notes/0.8.4.md)). Built so far, for kernel 0.13.0-alpha.2 or later:
 > the module's pane host (one tmux server per agent, every pane call bound to the
 > exact pane the caller saw, still without a uid per agent;

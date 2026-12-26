@@ -9,7 +9,7 @@ flotte 0.8.4 needs **kernel 0.13.0-alpha.2 or later** with the features `module-
 it writes anything. Install v0.13.0-alpha.3 or later: for the tag v0.13.0-alpha.2 no image was published.
 
 **Coming from flotte 0.4,** take kernel 0.13.0-alpha.4 first, then flotte 0.8.4, and only then kernel 0.13.0-beta.1. On that kernel the
-upgrade from 0.4 fails ([why, and what to do then](../release-notes/0.8.4.md#from-04-on-kernel-0130-beta1); read in the code, not measured).
+upgrade from 0.4 fails ([why, and what to do then](../release-notes/0.8.4.md#from-04-on-kernel-0130-beta1)).
 
 | Kernel | What `module install` does with flotte 0.8.4 |
 |---|---|
@@ -46,14 +46,15 @@ A refused installation changes nothing: the version installed before goes on run
    | exit status 1, `path.unknown_attribute` | the `tasks` package is missing from the call, or too old. Says nothing about the kernel |
 
    - **Always give the `tasks` package that runs on the instance.** Without it the check takes the
-     `tasks` 0.6.0 bundled with the kernel and fails on every kernel.
+     `tasks` bundled with the kernel. Up to kernel 0.13.0-alpha.4 that is 0.6.0, and the check fails; 0.13.0-beta.1 brings 0.8.0-alpha.3, and it passes.
    - The files must be readable for everybody.
    - The check looks neither at the signature nor at the database.
 
 3. **Have the package of the version that runs now at hand**, with its signature,
    for example `flotte-0.8.3.tar.gz` and `flotte-0.8.3.tar.gz.sig`. It is the way back.
 
-4. **Install, and restart the kernel at once**, not at some later time:
+4. **Install, and restart the kernel at once**, not at some later time. On a new instance start the kernel once before you install
+   flotte: only then does it know the `tasks` it brings. Before that it refuses the package with `profile.unknown_type`, naming `tasks:Task`.
 
    ```sh
    i3cm-server module install flotte-0.8.4.tar.gz

@@ -267,7 +267,8 @@ the fleets, the agents and their sessions and snapshots (`GET /v1/objects/<id>`)
 
 **Take them off.** If a task with a role of that other module hangs there too, let that module take its task off first: `tasks` from 0.8 on
 allows it that only while its type is there. Then a tenant administrator, or whoever else may delete the type there, orders
-`POST /v1/orders` with `{"ops": [{"op": "detach", "id": "<object>", "type": "<module>:<Type>"}]}`. What the type itself held at that
+`POST /v1/orders` with `{"ops": [{"op": "detach", "id": "<object>", "type": "<module>:<Type>"}]}`. If the kernel refuses that with `integrity.violated`, the type holds a
+reference: end it in the same order, before the `detach`. What the type itself held at that
 object is gone then. When the error names no type, it belongs to a module that is switched off in the tenant: switch that module on first.
 
 **Look for what went wrong before.** While the type hid an agent's account, the schedules of versions up to 0.8.3 took the agent for one
@@ -341,7 +342,7 @@ tenant administrator resumes it; the module cannot. While `tick` rests, jobs do 
 **No number of agents is known to be safe.** The schedules read all agents, and the kernel gives a call ten seconds. With
 170 agents on one installation about every third run of `tick` that was looked at failed (13 of 37, 0.8.2 and
 0.8.3 together), and once it came to rest; in an earlier test with 174 agents none had failed. With 302 about half
-failed. With 0.8.4 and about 170 agents all 15 runs succeeded on a quiet computer, and 4 of 5 failed while other tests ran on it. Smaller installations were not measured. It depends on the computer and how busy it is. The schedules set the
+failed. With 0.8.4 and about 170 agents all 15 runs succeeded on a quiet computer, and 4 of 5 failed while other tests ran on it. With about 10 agents, on kernel 0.13.0-beta.1, all 15 runs succeeded; sizes in between were not measured. It depends on the computer and how busy it is. The schedules set the
 limit, not the pages: with 302 agents the overview took a tenant administrator about three seconds, measured
 again with 314 agents about five ([figures](../release-notes/0.8.2.md#known-limits)).
 
