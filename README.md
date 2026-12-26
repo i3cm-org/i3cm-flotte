@@ -83,10 +83,10 @@ The module needs kernel 0.13.0-alpha.2 or later with the features
 [docs/operator/module-install.md](docs/operator/module-install.md). For the tag v0.13.0-alpha.2 no
 image was published, so install v0.13.0-alpha.3 or later. It also needs the module
 `tasks` 0.7.0-alpha.11 or newer. Its tests
-run against a kernel mock; the checks of 0.5.0 have also run against a real kernel 0.12.8, and 0.8.4, the
-version of this tree, was tested on a real kernel v0.13.0-alpha.4: what exactly, and what not, is in
-[docs/release-notes/0.8.4.md](docs/release-notes/0.8.4.md)
-([list of all release notes](docs/README.md)).
+run against a kernel mock; the checks of 0.5.0 have also run against a real kernel 0.12.8, and 0.8.4 was
+tested on a real kernel v0.13.0-alpha.4: what exactly, and what not, is in its
+release notes ([list of all release notes](docs/README.md)). This tree is version 0.8.4; see
+[docs/release-notes/0.8.4.md](docs/release-notes/0.8.4.md).
 
 - **Pane host:** `i3cm-flotte-panehost` in `panehost/` runs one tmux server
   per agent, starts sessions only from fixed profiles and types into a pane
