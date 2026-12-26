@@ -1,6 +1,6 @@
 # The module `flotte`: types, operations, profiles
 
-> **Version 0.8.4, before 1.0.** The module needs kernel 0.13.0-alpha.2 or later (`minKernel`, and `kernelFeatures` for the two features named here: an older kernel [refuses to install it](../operator/module-install.md); processing
+> **Version 0.9.0, before 1.0.** The module needs kernel 0.13.0-beta.1 or later (`minKernel`, and `kernelFeatures` for the three features named here: an older kernel [refuses to install it](../operator/module-install.md); `blockers`, [what points to an object](#references-from-outside); processing
 > types whose failures the kernel counts, `@noFreeze`; WIT `i3cm:module@0.13.0`: transactions, the kernel's feature `module-transactions`; an input route that asks `write` on the pane type alone, the feature `pane-typed`; pane routes, `directOnly`, `humanOnly`, `secretResult`, agent accounts of
 > a module that its carrier can delete; part types with `@requires`; the frame that opens pages by
 > level; the command line `i3cm op`) and the module `tasks` 0.7.0-alpha.11 or newer (`requires:
@@ -66,13 +66,12 @@ Whoever only did something is named by a text, the id of the account, never by a
 person who started sessions or asked for jobs can be deleted, also on a kernel that refuses to
 delete an object something still points to; the id stays and may name an account that is gone.
 Read the account before you link it. Three references to accounts remain, because they bind the
-account: `Fleet.drone`, `Agent.account` and `Session.account`. None is required. On a kernel before
-0.13.0-beta.1 they end with the account when somebody deletes it (the module's hooks do not run for that);
-from then on they protect it ([below](#references-from-outside)).
+account: `Fleet.drone`, `Agent.account` and `Session.account`. None is required. They protect the account:
+the kernel does not delete it while one of them stands ([below](#references-from-outside)).
 
 | Type | Lies in | Content |
 |---|---|---|
-| `flotte:Fleet` | the fleet's room | `name` (unique; a retired fleet keeps its name, and nothing deletes a fleet: a second one of that name is refused with `flotte.name_taken`), `state` (`requested` until the drone registers for the first time, `running`, `stopped` after an upgrade of the module until the drone registers again, `retired`), `maxAgents` (1 to 20: a person sponsors at most 20 agent accounts of one module), `profiles` (as the drone reports them), `sealKey`, `droneVersion`, `startedAt`, `droneAssignment` (the assignment of `flotte:drone` made for the bound drone), `accountsRoom` (the room `_accounts`), `requestedAt` (when the fleet was created; empty for fleets made before 0.5.0), `boundBy` (the id of the account whose `bindDrone` bound the drone; a text, not a reference), `droneSilentSince` (since when a job of the fleet stayed unanswered: set by the schedule when it ends a job with `drone_timeout`, emptied by the drone's next `registerDrone`, `claimJob`, `reportJob` or `reportState`), reference `drone` |
+| `flotte:Fleet` | the fleet's room | `name` (unique; a retired fleet keeps its name, and nothing deletes a fleet: a second one of that name is refused with `flotte.name_taken`), `state` (`requested` until a drone registers, also after `unbindDrone`, `running`, `stopped` after an upgrade of the module until the drone registers again, `retired`), `maxAgents` (1 to 20: a person sponsors at most 20 agent accounts of one module), `profiles` (as the drone reports them), `sealKey`, `droneVersion`, `startedAt`, `droneAssignment` (the assignment of `flotte:drone` made for the bound drone), `accountsRoom` (the room `_accounts`), `requestedAt` (when the fleet was created; empty for fleets made before 0.5.0), `boundBy` (the id of the account whose `bindDrone` bound the drone; a text, not a reference), `droneSilentSince` (since when a job of the fleet stayed unanswered: set by the schedule when it ends a job with `drone_timeout`, emptied by the drone's next `registerDrone`, `claimJob`, `reportJob` or `reportState`), reference `drone` |
 | `flotte:Agent` | the fleet's room | `name` (unique in the room), `slot`, `profile`, `state` (`active`, `removing`), `accountAssignment` (the assignment of `flotte:agent` made for the agent's account), `codeAt` (when a code for the agent's account could last have been issued: `createAccount`, then each `issueCode`; empty for agents made before 0.5.0), the account attributes below, references `fleet` and `account` (the account meant for the agent) |
 | `flotte:Session` | the agent's room | `state` (`stopped`, `starting`, `running`, `trust_prompt`, `auth_prompt`, `exited`), `stateSince`, `paneRef`, `startedAt`, `mailSince`, the report counters `reportDay`, `reportCount`, `lastReportAt`, `holders` (the pane profiles assigned for this run, `<mode>:<account>:<assignment>`), `agentName` and `accountId` (copied for holders of a pane profile, who may read neither the agent nor its account; the name is part of the session's display name), `starter` (the id of the account that started the current or last run; a text, not a reference), references `agent`, `account` |
 | `flotte:Screen` | the agent's room | the last snapshot in the text `flotte:screen` (`@noSearch`: not in the kernel's search index; `grep` finds it), `at`, `paneRef`, reference `session`; earlier snapshots are versions |
@@ -290,7 +289,8 @@ by whoever wanted it.
   it by hand. One with a right the module does not hold (a profile of another module) refuses the
   deletion; the attempt fails with `module refused the report (grant.beyond_own)` until somebody ends that assignment.
 - **A reference from outside** to the agent, its session, its snapshot or its room refuses the deletion as a whole
-  from kernel 0.13.0-beta.1 on ([below](#references-from-outside)). The home is gone by then; nothing else is lost.
+  ([below](#references-from-outside)). `removeAgent` asks for that before the home goes, so this is left for a reference made since, or
+  for a removal with `probe: false`. The home is gone by then; nothing else is lost.
 - **What the drone reports** as `message`: `pane host unreachable`, `pane host could not remove the
   home`, `pane host refused the removal` (the only one with `final: true`) and `module refused the
   report`, with the error id of the refusal in brackets when it has the form of one (words of `a-z`, `0-9`
@@ -334,13 +334,15 @@ job's number at that session ([Jobs](#jobs-parts-of-the-session)).
 |---|---|---|---|
 | `createFleet` | fleet administrator, person | `name`, `maxAgents` | fleet and its room; writes `requestedAt` |
 | `bindDrone` | fleet administrator, person | `fleet`, `drone` | binds a drone account, assigns it the profile `drone` at the fleet's room; a new binding ends the old one; writes `boundBy` (the caller). The answer names `staleWakers`: the active agents of the fleet whose `wakerDrone` is set and is not this drone (only their mark `wakerStale` is written; their sponsors change the waker in the messaging module and tell `linkAccount`) |
+| `unbindDrone` | fleet administrator, person | `fleet` | takes the drone off the fleet, which stays with its agents and waits for a drone (`requested`). See [Unbinding the drone](#unbinding-the-drone) below |
 | `retireFleet` | fleet administrator, person | `fleet` | refused while the fleet has agents (`flotte.fleet_not_empty`); ends the drone's profile |
 | `addAgent` | fleet administrator, person | `fleet`, `name`, `profile` | agent with the lowest free slot, its session and room |
 | `createAccount` | fleet administrator, person, with a token of their own | `agent` | makes the agent's account (`create-agent-account`) named `<fleet>/<agent>` in the fleet's room `_accounts`, the caller its sponsor; assigns it `flotte:agent` at the agent's room; writes `codeAt`; refused if the agent has an account (`flotte.account_exists`) |
 | `issueCode` | the account's sponsor, person, with a token of their own | `agent`, `force` (optional) | a redemption code for the agent's account, 60 minutes, once (`issue-redeem-code`); first ends every token and the open code of the account (`revoke-tokens`), so **a new code ends the agent's current token at once**, not only when the code is redeemed; answers `code`, `expires` and `revoked` (the number of tokens ended); writes `codeAt`. While the agent's session is not `stopped` or `exited` it refuses with `flotte.session_running` (`params.sessionState`), ends no token and makes no code, unless `force: true`: then a running agent loses its access to the kernel at once, until the new code is redeemed. Refused for a retired fleet (`flotte.fleet_retired`), an agent being removed (`flotte.agent_removed`), an agent without an account (`flotte.no_account`), an account the module did not make (`flotte.foreign_account` with `params.origin`; its hint says where the code comes from: from the tenant administrator who made the account, or from the module that made it, to be delivered with `deliverCode`) and a caller who is not the account's sponsor (`404 flotte.not_sponsor`, checked with `account-info` before any token ends). Every check of the module comes before a token ends; when the kernel still refuses the code (`agent.inactive`, `agent.token_required`), it aborts the whole operation and the tokens stay valid. Marked `secretResult`: the kernel never keeps the answer, and a repeat with the same `Idempotency-Key` answers `409 idempotency.secret_result`; a repeat without the key is a new call and ends the tokens again |
 | `linkAccount` | fleet administrator, person; for an account of another module only its sponsor, with a token of their own | `agent`, `account`, optional `a2aAgent`, `a2aMember`, `waker` (UUIDs), `oldAccount` (`delete` or `keep`) | makes an active agent account the module did not make the agent's account: one a tenant administrator made, or one another module made. See [Linking an account](#linking-an-account) below |
+| `unlinkAccount` | fleet administrator, person | `agent`, `account` (`delete`, the default, or `keep`) | leaves the agent without an account. See [Unlinking an account](#unlinking-an-account) below |
 | `deliverCode` | fleet administrator, person | `agent`, `sealed` (optional) | delivers a redemption code sealed in the browser for the fleet's drone: keeps `sealed` on the agent (`enroll: delivered`) and writes a job `enroll`; without `sealed` it delivers a code still waiting once more. Answers `{agent, job, seq, enroll: "delivered"}`. See [Delivering a code](#delivering-a-code) below |
-| `removeAgent` | fleet administrator, person | `agent`, `account` (`delete`, the default, or `keep`) | the agent is `removing` and its session carries `flotte:WipeJob` ([Removing an agent](#removing-an-agent)). Answer `{agent, job, seq, state, foreignAccount, accountKept}`: `job` the session, `seq` always `null`, `state` `wiping` or `failed`; called again, it writes nothing. The slot is free once the drone has removed the home. Every assignment of `flotte:agent` at the agent's room ends (also one whose id the agent no longer keeps), and the sealed code goes. An account the module made ends its tokens and is **deleted** (this cannot be undone; it no longer counts against its sponsor's 20), or with `account: "keep"` switched off instead ([Keeping the account](#keeping-the-account)). An account a tenant administrator made, or one another module made, is only unbound and stays as it is, active and with its tokens. The answer always names `foreignAccount`: `{account, origin, a2aAgent}` when an account of another module was bound, else `null`; remove such an account in the module that made it. While a job `enroll` of the agent is claimed it refuses with `409 flotte.enroll_pending` before it writes anything; any other job of the session, an open `enroll` too, ends as `expired`. If the kernel refuses to delete the module's account (it holds assignments or memberships outside the module's rooms, another object still points to it, or another module refuses), the module answers `409 flotte.account_not_deleted` (the error id of the refusal in `params.kernelError`) and the whole operation is aborted and the agent stays: the sponsor or a tenant administrator ends those assignments, or whatever else holds the account, or a tenant administrator deletes the account, then remove the agent again; or remove it with `account: "keep"` |
+| `removeAgent` | fleet administrator, person | `agent`, `account` (`delete`, the default, or `keep`), `probe` (`true`, the default, or `false`) | refused with `409 flotte.agent_referenced` or `flotte.account_referenced`, and nothing written, while something outside points to what would be deleted ([References from outside](#references-from-outside)); `probe: false` leaves out the question about the agent. Then the agent is `removing` and its session carries `flotte:WipeJob` ([Removing an agent](#removing-an-agent)). Answer `{agent, job, seq, state, foreignAccount, accountKept}`: `job` the session, `seq` always `null`, `state` `wiping` or `failed`; called again, it writes nothing. The slot is free once the drone has removed the home. Every assignment of `flotte:agent` at the agent's room ends (also one whose id the agent no longer keeps), and the sealed code goes. An account the module made ends its tokens and is **deleted** (this cannot be undone; it no longer counts against its sponsor's 20), or with `account: "keep"` switched off instead ([Keeping the account](#keeping-the-account)). An account a tenant administrator made, or one another module made, is only unbound and stays as it is, active and with its tokens. The answer always names `foreignAccount`: `{account, origin, a2aAgent}` when an account of another module was bound, else `null`; remove such an account in the module that made it. While a job `enroll` of the agent is claimed it refuses with `409 flotte.enroll_pending` before it writes anything; any other job of the session, an open `enroll` too, ends as `expired`. If the kernel refuses to delete the module's account (it holds assignments or memberships outside the module's rooms, another object still points to it, or another module refuses), the module answers `409 flotte.account_not_deleted` (the error id of the refusal in `params.kernelError`) and the whole operation is aborted and the agent stays: the sponsor or a tenant administrator ends those assignments, or whatever else holds the account, or a tenant administrator deletes the account, then remove the agent again; or remove it with `account: "keep"` |
 | `startSession`, `stopSession` | operator of the fleet | `agent` | a `start` or `stop` job (answers `{session, job, seq}`, `startSession` also `state: "starting"`); the starter holds `paneOwner` at the agent's room for the run. A stop displaces a start or an input under way; a second stop while one runs answers that job. While another job of the session runs, both answer `409 flotte.job_pending`. `startSession` refuses an agent account another module made as the starter with `422 flotte.bad_starter` (`params.reason: "moduleAgent"`), before it writes anything: the kernel would refuse it the profile `paneOwner` anyway. An agent a person invited (a delegated account) cannot be given `operator`: the kernel answers `404 grant.reserved` to whoever assigns it, and an invitation does not copy it. So both answer it `rights.denied`. With the right from a profile outside the module it still gives and ends no rights: the kernel refuses that in its orders (`404 grant.reserved`, `reason: delegated`). So it never starts a session (the kernel's error is passed on), and it does not stop one while anybody holds a pane right of the run (`422 flotte.invited_agent`); nothing is written. When none is left to end, its stop goes through; when a stop is under way already, it is answered that job |
 | `showPane` | reader of the session; only through `GET /v1/agents/{account}/pane` | `agent`, `object` (from the kernel) | the last snapshot in `text` with its age; asks the drone for a new one when it is older than 10 s and no snapshot job is open (a job in the part `flotte:ScreenJob`; the answer then adds `job` and `seq`), within a daily budget of 200 per session and 500 per fleet, counted on the sessions' snapshot parts (`budget: true` when it is used up); without a pane profile no `text`, but `reason: "no_screen_right"` |
 | `sendKeys` | writer of the session, not the session's own agent account; only through `POST /v1/agents/{account}/pane/keys` | `agent`, `object` (from the kernel), `keys` (at most 1,024 characters, no control characters), `enter` | a `keys` job (answer `{job, seq, state: "open"}`); the drone types it only within 30 s. Asks `write` on `flotte:Session` there, as the route does, whatever other parts the session carries. While an earlier input runs it answers `409 flotte.input_pending`, while another job runs `409 flotte.job_pending`. The agent account holds `write` on its session only to register its pane: its own input is refused with `422 flotte.own_pane` |
@@ -631,11 +633,11 @@ Before it detaches its task the module unlinks all ten ends of `tasks:Task` (`as
 `escalateTo`), in the same order. The CI job `catalog` compares both lists with the pinned
 catalog of `tasks`.
 
-**Deleting an object that carries a task.** Kernel 0.13.0-alpha.4 asks `delete` on every type of an object it
+**Deleting an object that carries a task.** The kernel asks `delete` on every type of an object it
 deletes. Tasks 0.8 keeps types of its own at a task: `tasks:Open` while it is open or has a role,
 `tasks:Escalation` once it is escalated. The module's carrier has no right on them, and its profile
 cannot name them, because tasks 0.7 does not know them. Where the module deletes an object
-(`reportWipe`, `removeAgent` and `linkAccount` for an account it made, old job objects in the upgrade hook), it
+(`reportWipe`, `removeAgent`, `linkAccount` and `unlinkAccount` for an account it made, old job objects in the upgrade hook), it
 therefore reads the object first. If a task hangs there, whoever put it there, the same order takes
 it off before the `delete`, and the tasks module takes its own types with it. Unlinked before that are only
 the ends that are data of this task alone (`assignees`, `editor`, `series`, `current`, `concerns`,
@@ -647,7 +649,7 @@ deletion pass: the task belongs to the other module, and flotte does not delete 
 
 **The links with other tasks** are left alone when an object goes. Subtasks are its parts and are deleted with it. Its
 own `parent` stops nothing. An occurrence (`series`) or a series (`current`) elsewhere that points to it
-stops the deletion from kernel 0.13.0-beta.1 on ([References from outside](#references-from-outside)): that
+stops the deletion ([References from outside](#references-from-outside)): that
 link is data of the other task, which may lie where the module has no right.
 
 **The module names the reference of every end it unlinks** (`"reference": "tasks:Task.concerns", "end": "concerns"`).
@@ -797,11 +799,12 @@ Errors carry `error_id`, `description`, `hint`, `params`. The module's own:
 | `flotte.account_not_deleted` | 409 | `removeAgent` or `linkAccount`: the kernel, or a hook of another module, refused to delete the account the module made (`params.kernelError` is the error id of that refusal); nothing is changed. A refusal judged only at the end of the order comes after the module's code and arrives as it is, for example `409 integrity.violated` with `cardinality.violated` in `params.violations`, or another module's own error with its `description`, `params` and `hint` (the kernel adds `module`, `op` and `hook`, the refusing hook as `<module>:<operation>`, to `params`), or `409 object.referenced` ([References from outside](#references-from-outside)); nothing is changed then either, and when it is about the account the way out is the same. Way out: end what holds the account, or [keep it](#keeping-the-account). A refusal of a moment is passed on as it is instead: `409 lock.held` with `mode: delete` and `holders` while someone holds a delete lock on the account or on an assignment that ends with it, `409 order.retry`; then call again. Never for an account of another module or of a tenant administrator: the module does not delete those |
 | `flotte.not_bound`, `flotte.fleet_retired`, `flotte.fleet_not_running` | 409 | the drone is not the fleet's drone, or the fleet is retired or not running: `requested`, or `stopped` after an upgrade until the drone has registered again (`deliverCode`: also when the fleet has no `sealKey`) |
 | `flotte.drone_outdated` | 409 | the drone is older than the module's protocol: `registerDrone` with a `droneVersion` below 0.5.0 (`params.droneVersion`; `params.needs` is the oldest version taken), or `claimJob` or `reportJob` without `seq`. Nothing is written. The module's drone ends with exit code 5 on it |
-| `flotte.session_running`, `flotte.session_not_running`, `flotte.agent_removed` | 409 | the session or agent cannot do this now (`flotte.session_running` also from `issueCode` without `force`) |
+| `flotte.session_running`, `flotte.session_not_running`, `flotte.agent_removed` | 409 | the session or agent cannot do this now (`flotte.session_running` also from `issueCode` without `force` and from `unlinkAccount`; `flotte.agent_removed` also from `unbindDrone`, with `params.agent`) |
+| `flotte.agent_referenced`, `flotte.account_referenced` | 409 | something outside points to what the operation would delete ([References from outside](#references-from-outside)) |
 | `flotte.job_pending` | 409 | another job of the session is under way, or an enrolment hovers: from `startSession`, `sendKeys`, `stopSession`, `deliverCode` ([Jobs](#jobs-parts-of-the-session)), and from `removeAgent` while a `start` is claimed. `params.job` (the session), `params.seq`, `params.kind` (the kind of the job that blocks) and `params.retryAfter` (seconds until it ends at the latest, at least 1); the hint names the time |
 | `flotte.input_pending` | 409 | `sendKeys` while an earlier input of the session is open (within 30 s) or claimed; `params.job` (the session), `params.seq` |
 | `flotte.session_busy` | 409 | `deliverCode` while the agent's session is not `stopped` or `exited` (`params.sessionState`) |
-| `flotte.enroll_pending` | 409 | a job `enroll` of the agent is under way (`params.agent`, `params.seq`): `deliverCode` while one is open within its time or claimed; `removeAgent` and `linkAccount` with another account while one is claimed. It ends at the latest when the schedule times the job out |
+| `flotte.enroll_pending` | 409 | a job `enroll` of the agent is under way (`params.agent`, `params.seq`): `deliverCode` while one is open within its time or claimed; `removeAgent`, `unlinkAccount` and `linkAccount` with another account while one is claimed. It ends at the latest when the schedule times the job out |
 | `flotte.no_code` | 409 | `deliverCode` without `sealed` and no code waiting (none kept, or older than 60 minutes) |
 | `flotte.job_taken` | 409 | `claimJob`: the job is no longer open, or the part carries another number: another job took its place (`params.job`, `params.seq`). The drone reads the session again |
 | `flotte.job_closed` | 409 | `reportJob`: the job is in an end state, or the part carries another number (`params.job`, `params.seq`). Nothing is written |
@@ -845,15 +848,14 @@ that pass through the module keep theirs (`403 agent.token_required`, for exampl
 | `tests/e2e/` | drone, pane host and kernel mock together |
 | `tests/ui/` | component tests of the pages under `node --test`, against the browser code as the package carries it |
 | `tests/seal.py`, `tests/vectors/seal.json` | sealing a code as the page does, and the shared test vector of the format |
-| `tests/imports/check.sh` | the built component imports no function that the kernel before the one it is built with lacks (workflow `module`, job `imports`) |
 | `tests/package/check.mjs` | checks of the package: nothing of the test modules in it, every file of the browser code loaded by a page, the kernel it needs (`minKernel`, `kernelFeatures`), and the rights of `flotte:agent` |
 | `tests/version/test_version.py` | the version in the operator pages, the compose example and the manifests is the package's |
 | `tests/catalog/check.mjs` | the module's writes of `tasks:Task` against the pinned catalog of `tasks` |
 | `tests/modules/otheragents/` | a test module that makes agent accounts of another module; never in the package |
 
-Tests run in CI only: `.github/workflows/module.yml` (logic, component and UI tests; typecat and
-the UI tests against the kernel commit whose WIT the component is built with, typecat with the package of `tasks` 0.7.0-alpha.11; the jobs
-`catalog` and `package`), `drone.yml` (drone image with its
+Tests run in CI only: `.github/workflows/module.yml` (logic, component and UI tests; typecat,
+the UI tests and the jobs `catalog` and `package` against the kernel commit whose WIT the component is built with, each with the packages
+of `tasks` 0.7.0-alpha.11 and 0.8.0-alpha.3), `drone.yml` (drone image with its
 integration tests), `test-image.yml` (pane host). Every job of `module.yml` uses the one kernel
 commit `KERNEL_REF` at its top names: the job `kernel` checks that `ops/wit/module.wit` is that
 kernel's, the job `features` that it names the features the module asks for (`kernelFeatures` in
@@ -984,10 +986,9 @@ registers nothing: the agent does that with its own token.
 
 ## Keeping the account
 
-`removeAgent {agent, account: "keep"}` and `linkAccount {agent, account, oldAccount: "keep"}` leave an
+`removeAgent {agent, account: "keep"}`, `unlinkAccount {agent, account: "keep"}` and `linkAccount {agent, account, oldAccount: "keep"}` leave an
 account the module made in place where they otherwise delete it, for example because it is a member of
-a team or has tasks. Deleting takes it out of there, or is refused when the other module needs it; from kernel
-0.13.0-beta.1 on it is refused as long as anything points to the account ([below](#references-from-outside)). (`linkAccount` names it `oldAccount` because `account` is the new one there.)
+a team or has tasks. Deleting is refused as long as anything points to the account ([below](#references-from-outside)). (`linkAccount` names it `oldAccount` because `account` is the new one there.)
 
 - In the same operation every token of the account and its open code end, and the account is switched
   off. When either fails, nothing of the operation stays.
@@ -1008,6 +1009,47 @@ a team or has tasks. Deleting takes it out of there, or is refused when the othe
 i3cm op flotte removeAgent --param agent=<agent> --param account=keep
 i3cm op flotte linkAccount --param agent=<agent> --param account=<new account> --param oldAccount=keep
 ```
+
+## Unlinking an account
+
+`unlinkAccount {agent, account?}` leaves an agent as it was before `createAccount`: the agent and its session name no account,
+and what the module kept of it (`accountOrigin`, `linkedBy`, the ids of the messaging module, the state of the enrolment, a sealed code)
+is forgotten. Every assignment of `flotte:agent` at the agent's room ends.
+
+- **An account the module made** ends its tokens and is deleted, or with `account: "keep"` [kept](#keeping-the-account), switched off.
+  When something else points to it, nothing is changed (`flotte.account_referenced`).
+- **Any other account** stays as it is, active and with its tokens; one of another module is named in `foreignAccount`. **Its token also
+  stays in the agent's home** and stays valid: whoever the account belongs to ends it.
+- **Refused** while the session runs or starts (`flotte.session_running`: stop it first), while a code is being redeemed
+  (`flotte.enroll_pending`; one that still waits is closed), and for an agent being removed (`flotte.agent_removed`).
+- **The answer:** `{agent, account, foreignAccount, accountKept}`, with `foreignAssignments` and `moreForeignAssignments` for a kept account;
+  `account` is the one unlinked. Without an account it writes nothing and answers `unchanged: true`.
+
+## Unbinding the drone
+
+`unbindDrone {fleet}` ends the drone's assignment and the reference to its account, and sets the fleet `requested`. The agents stay; nothing
+starts until a drone is bound again and has registered. The drone's account can then be deleted, or bound to another fleet. To replace a
+drone, `bindDrone` with the new one is enough.
+
+- **Sessions that count as running become `exited`** in the same order (`sessionsExited`), and every job that waits is ended: the module hears
+  no more of them. **Their programs run on** in the pane host. A drone bound later finds them and reports them.
+- **An open or claimed enrolment** ends as `failed`: with `stale_key`, as no other drone can open the code, or with `outcome_unknown` when the drone
+  had taken it.
+- **Refused** while an agent of the fleet is being removed (`flotte.agent_removed`, `params.agent`): only the drone can remove the home. And for
+  a retired fleet (`flotte.fleet_retired`), whose drone `retireFleet` took off.
+- **Agents with a type of another module** are left as they are and named (`passedOver`); `tick` settles their sessions once the type is off. It does
+  the same with a session the old drone reported in the same moment.
+- **While somebody holds one of the sessions** the operation answers `409 lock.held` and changes nothing; call it again.
+- **The answer:** `{fleet, drone, state: "requested", sessionsExited, passedOver}`, `drone` being the account taken off. For a fleet that waits for a drone
+  already it answers `unchanged: true`.
+
+The drone itself runs on and [looks for its fleet at growing intervals](../operator/drone.md#a-drone-taken-off-its-fleet).
+
+## Cloning
+
+The types of fleets, agents, sessions and snapshots and the marker types carry `@notClonable`: the kernel clones none of these objects,
+for nobody (`409 object.no_clone`), and offers it to nobody. The hook `guard` refuses to create them outside the module's operations
+(`flotte.managed`), as before.
 
 ## Types of other modules at the module's objects
 
@@ -1067,7 +1109,7 @@ refuses the link as well. On 0.13.0-beta.1 it can be made, without effect, as th
 
 ## References from outside
 
-Up to kernel 0.13.0-alpha.4 a reference ends with the object it points to. From 0.13.0-beta.1 on it protects that
+A reference protects its
 object: the kernel refuses an order that deletes something while a live object outside of what the order deletes still
 points to it, with `409 object.referenced`. It looks at the end of the order, after the module's code, so the module
 cannot catch the refusal: the whole operation is undone and the caller gets the kernel's error. `params` names the
@@ -1077,16 +1119,28 @@ settings are among them (`hidden_settings`). `GET /v1/objects/{id}/blockers` lis
 
 | Deleted by | What may point there from outside | What happens |
 |---|---|---|
-| `reportWipe`: snapshot, session, agent, room | `concerns` of a task elsewhere, `series` and `current` of an occurrence or a series of the task at the agent, any reference of another module | the attempt fails with `module refused the report (object.referenced)`; after five it stands in the failure list, and "Try again" goes through once the reference is ended |
-| `removeAgent`, `linkAccount`: the account the module made | `assignees`, `editor`, `escalateTo` and `concerns` of a task, a membership in another module | nothing is changed; end the reference, or [keep the account](#keeping-the-account) |
-| the upgrade hook: job objects of 0.4 | any of these | the upgrade ends, nothing is changed; on 0.13.0-beta.1 it ends there anyway ([Upgrade hook](#upgrade-hook)) |
+| `reportWipe` (asked for already by `removeAgent`): snapshot, session, agent, room | `concerns` of a task elsewhere, `series` and `current` of an occurrence or a series of the task at the agent, any reference of another module | `removeAgent` refuses with `flotte.agent_referenced`, nothing is changed. After `probe: false`, or for a reference made since: the attempt fails with `module refused the report (object.referenced)`; after five it stands in the failure list, and "Try again" goes through once the reference is ended |
+| `removeAgent`, `linkAccount`, `unlinkAccount`: the account the module made | `assignees`, `editor`, `escalateTo` and `concerns` of a task, a membership in another module | `flotte.account_referenced`, nothing is changed; end the reference, or [keep the account](#keeping-the-account) |
+| the upgrade hook: job objects of 0.4 | any of these | the upgrade ends there anyway, nothing is changed ([Upgrade hook](#upgrade-hook)) |
 | a tenant administrator: an account | `Fleet.drone`, `Agent.account`, `Session.account`, and `assignees` of the module's tasks | refused: [let go of it here first](../tenant-admin/module.md#deleting-an-account-that-flotte-uses) |
 
 The references among snapshot, session and agent do not count, as they go together, and neither do the subtasks of a
-task at one of them. `removeAgent` and `linkAccount` unlink `Agent.account` and `Session.account` in the same operation.
+task at one of them. `removeAgent`, `linkAccount` and `unlinkAccount` unlink `Agent.account` and `Session.account` in the same operation.
 
-The module does not ask beforehand (the kernel's function `blockers`): a component that imports it would not load on a
-kernel without it, and this version runs on both.
+**The module asks beforehand.** `removeAgent`, `linkAccount` and `unlinkAccount` ask the kernel with its function `blockers` (a trial that
+deletes nothing) what would stand in the way, after every check of the caller's rights and before they write anything (`ops/logic/src/blockers.rs`).
+
+- **Whether** there is anything, the module's own account asks: it knows also of references it cannot read. **What it is,** the answer names only as far as
+  the caller reads it, asked again as the caller. `more_hidden: true` says that there are others, or may be. So a caller learns of no object they do not read,
+  only that there is one.
+- **The errors** `409 flotte.agent_referenced` (`params.agent`) and `409 flotte.account_referenced` (`params.agent`, `params.account`) carry `blockers`, `total`,
+  `more_hidden` and `hidden_settings` as the kernel's `object.referenced` does; `total` counts what is named. `params.kernelError` names another reason the kernel
+  gave, such as `room.not_empty` for something else that lies in the agent's room, or `blockers.unavailable`, when the reason would name something the module cannot read.
+- **`probe: false`** of `removeAgent` goes on all the same. Anybody who may write a task could otherwise hold up a removal by pointing to the agent. The home is
+  removed then; the agent stays `removing` and keeps its slot until nothing points to it, and the removal ends in the failure list. The account has a way of its own: `account: "keep"`.
+- **An object that somebody holds** (`lock.held`) passes by itself: the operation answers with that error, and the same call goes through later.
+- **What the kernel does not answer** for want of a right or an object stops nothing: the deletion itself tells.
+- **A reference made after the question** still meets the kernel's refusal: `object.referenced` for the account, the failure list for the agent.
 
 ## Delivering a code
 

@@ -1,8 +1,8 @@
 # The fleet drone (manual start)
 
-> **Version 0.8.4, before 1.0.** The drone needs kernel 0.13.0-alpha.2 or later and the module `flotte`
+> **Version 0.9.0, before 1.0.** The drone needs kernel 0.13.0-beta.1 or later and the module `flotte`
 > 0.7.0 or later; the module takes drones from 0.7.0 on. Upgrade the drone
-> after the module; when the kernel goes before the module and when after it is in the notes ([from 0.8.3](../release-notes/0.8.4.md#upgrade-from-083), [from 0.8.2](../release-notes/0.8.3.md#upgrade-from-082), [from 0.8.1](../release-notes/0.8.2.md#upgrade-from-081), [from 0.8.0](../release-notes/0.8.1.md#upgrade-from-080), [from 0.7](../release-notes/0.8.0.md#upgrade-from-07)).
+> after the module; when the kernel goes before the module and when after it is in the notes ([from 0.8.4](../release-notes/0.9.0.md#upgrade), [from 0.8.3](../release-notes/0.8.4.md#upgrade-from-083), [from 0.8.2](../release-notes/0.8.3.md#upgrade-from-082), [from 0.8.1](../release-notes/0.8.2.md#upgrade-from-081), [from 0.8.0](../release-notes/0.8.1.md#upgrade-from-080), [from 0.7](../release-notes/0.8.0.md#upgrade-from-07)).
 > The drone is tested in CI between the kernel mock
 > (`tests/mock-kernel/`) and a real pane host.
 
@@ -55,10 +55,10 @@ with Docker Compose.
    several minutes:
 
    ```sh
-   git clone --depth 1 --branch v0.8.4 https://github.com/i3cm-org/i3cm-flotte.git
+   git clone --depth 1 --branch v0.9.0 https://github.com/i3cm-org/i3cm-flotte.git
    cd i3cm-flotte
-   docker build -f image/Dockerfile.test -t localhost/i3cm-flotte-panehost:0.8.4 .
-   docker build -f image/Dockerfile.drone -t localhost/i3cm-flotte-drone:0.8.4 .
+   docker build -f image/Dockerfile.test -t localhost/i3cm-flotte-panehost:0.9.0 .
+   docker build -f image/Dockerfile.drone -t localhost/i3cm-flotte-drone:0.9.0 .
    ```
 
    The compose file of the same source names these two images. The name `localhost/` keeps Docker
@@ -234,6 +234,10 @@ while the round lasts, the drone refreshes all locks it holds every 4 minutes). 
   so a token a redemption wrote just before is removed with the home, and a redemption made
   earlier is refused afterwards.
 
+**Before it removes anything** the module asks whether something still points to the agent, and refuses `removeAgent` then
+([../tenant-admin/module.md](../tenant-admin/module.md#before-an-agent-or-an-account-goes)). So `object.referenced` in the table below is
+rare: something was made after that, or the agent was removed anyway.
+
 **"removal waiting since …"** as a task at an agent means that a removal has waited for 30 minutes
 and no failure says why. The drone is not at it: it does not run, it is paused in the kernel, it
 does not reach the kernel, or it ends in the middle of each removal. Look at the fleet on the page
@@ -264,6 +268,17 @@ On SIGTERM the drone first makes the reports it still remembers, for 5 seconds a
 the locks it gives back. A running redemption is abandoned: the drone does not wait, the job stays claimed and
 ages in the kernel, and the pane host's enrolment tool still runs to its end (at most 30 s).
 
+## A drone taken off its fleet
+
+`unbindDrone`, or another drone bound to the fleet, takes the drone's rights. It runs on, and so do the sessions in the pane host.
+
+- The kernel no longer knows the fleet's filters for it (`filter.unknown`). The drone writes that once for jobs and once for snapshots, and looks again after
+  2, 4, 8 and 16 seconds, then every 30. Meanwhile it reports nothing. The same happens while the module is switched off.
+- **Bound again,** it needs no restart: it sees the filters within 30 seconds, writes `events of … again`, registers the fleet and is as quick as before. With
+  `sessionsExited` in the answer of `unbindDrone`, the sessions that still run show as running again once it has reported them.
+- **Not to be bound again:** stop the drone and the pane host; that ends the programs that still run. The homes stay in the pane host's volume, with the agents' tokens in them.
+- **Started while it is bound to no fleet,** it ends with exit code 3.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -280,7 +295,7 @@ ages in the kernel, and the pane host's enrolment tool still runs to its end (at
 (drone, pane host with real tmux, kernel mock) in the build, and only then the runtime stage:
 
 ```sh
-docker build -f image/Dockerfile.drone -t localhost/i3cm-flotte-drone:0.8.4 .   # tests, then the runtime image
+docker build -f image/Dockerfile.drone -t localhost/i3cm-flotte-drone:0.9.0 .   # tests, then the runtime image
 docker build -f image/Dockerfile.drone --target test .                          # tests only
 docker build -f image/Dockerfile.drone --target lint .                          # format and clippy, as in the CI
 ```

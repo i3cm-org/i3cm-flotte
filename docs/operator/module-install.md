@@ -4,18 +4,21 @@ This page is for the operator of the i3cm kernel: what to check before a package
 `flotte` is installed, what the kernel refuses by itself, and the way back. How the kernel
 installs packages, and whom it trusts, is in the kernel's own operator guide.
 
-flotte 0.8.4 needs **kernel 0.13.0-alpha.2 or later** with the features `module-transactions` and
-`pane-typed`. The package says so (`minKernel`, `kernelFeatures`), and the kernel checks it before
-it writes anything. Install v0.13.0-alpha.3 or later: for the tag v0.13.0-alpha.2 no image was published.
+flotte 0.9.0 needs **kernel 0.13.0-beta.1 or later** with the features `module-transactions`,
+`pane-typed` and `blockers`. The package says so (`minKernel`, `kernelFeatures`), and the kernel checks it before
+it writes anything.
 
-**Coming from flotte 0.4,** take kernel 0.13.0-alpha.4 first, then flotte 0.8.4, and only then kernel 0.13.0-beta.1. On that kernel the
+**Upgrade from flotte 0.8.4 only, and the kernel first:** flotte 0.8.4 on the older kernel, then kernel 0.13.0-beta.1, then flotte 0.9.0. An older flotte goes to
+0.8.4 first ([the way](../release-notes/0.9.0.md#upgrade)).
+
+**Coming from flotte 0.4,** take kernel 0.13.0-alpha.4 first, then flotte 0.8.4, then kernel 0.13.0-beta.1, and flotte 0.9.0 last. On kernel 0.13.0-beta.1 the
 upgrade from 0.4 fails ([why, and what to do then](../release-notes/0.8.4.md#from-04-on-kernel-0130-beta1)).
 
-| Kernel | What `module install` does with flotte 0.8.4 |
+| Kernel | What `module install` does with flotte 0.9.0 |
 |---|---|
-| 0.13.0-alpha.2 or later | installs it. A kernel that lacks a feature refuses it: `module.kernel_feature_missing`, with the name of the feature. Code that does not fit the kernel is refused with `module.code_mismatch` |
-| a build between 0.13.0-alpha.1 and 0.13.0-alpha.2 that already reads pre-releases | refuses it: `module.kernel_too_old`. Such a build still calls itself 0.13.0-alpha.1, so it is too old even when `features` names both features. An earlier build answers as the next row says |
-| 0.12.2 to 0.13.0-alpha.1 | refuses it: `module.bad_part`, "names its smallest kernel version as "0.13.0-alpha.2", not as MAJOR.MINOR.PATCH". These kernels cannot read a version with a pre-release; the package is sound, the kernel is too old |
+| 0.13.0-beta.1 or later | installs it. A kernel that lacks a feature refuses it: `module.kernel_feature_missing`, with the name of the feature. Code that does not fit the kernel is refused with `module.code_mismatch` |
+| 0.13.0-alpha.2 to 0.13.0-alpha.4, and builds before 0.13.0-beta.1 | refuses it: `module.kernel_too_old`. A build before the release still calls itself by the version before, so it is too old even when `features` names all three features |
+| 0.12.2 to 0.13.0-alpha.1 | refuses it: `module.bad_part`, "names its smallest kernel version as "0.13.0-beta.1", not as MAJOR.MINOR.PATCH". These kernels cannot read a version with a pre-release; the package is sound, the kernel is too old |
 | before 0.12.2 | **checks nothing.** The installation ends with exit status 0, and the kernel does not start any more. Never install it there |
 
 A refused installation changes nothing: the version installed before goes on running.
@@ -23,7 +26,7 @@ A refused installation changes nothing: the version installed before goes on run
 ## Before every installation
 
 1. **Ask the running kernel for its version and features.** `GET /v1/version` needs no token;
-   `version` must be 0.13.0-alpha.2 or later, and `features` must contain `module-transactions` and `pane-typed`:
+   `version` must be 0.13.0-beta.1 or later, and `features` must contain `module-transactions`, `pane-typed` and `blockers`:
 
    ```sh
    curl -fsS https://i3cm.example.com/v1/version
@@ -36,7 +39,7 @@ A refused installation changes nothing: the version installed before goes on run
    ```sh
    podman run --rm --network none --read-only --cap-drop=ALL --user 10001:10001 --tmpfs /tmp \
        -v "$PWD:/check:ro" ghcr.io/i3cm-org/i3cm-kernel:<version> \
-       module check /check/flotte-0.8.4.tar.gz /check/tasks-<version>.tar.gz
+       module check /check/flotte-0.9.0.tar.gz /check/tasks-<version>.tar.gz
    ```
 
    | Answer | Meaning |
@@ -46,18 +49,18 @@ A refused installation changes nothing: the version installed before goes on run
    | exit status 1, `path.unknown_attribute` | the `tasks` package is missing from the call, or too old. Says nothing about the kernel |
 
    - **Always give the `tasks` package that runs on the instance.** Without it the check takes the
-     `tasks` bundled with the kernel. Up to kernel 0.13.0-alpha.4 that is 0.6.0, and the check fails; 0.13.0-beta.1 brings 0.8.0-alpha.3, and it passes.
+     `tasks` bundled with the kernel: 0.8.0-alpha.3 with 0.13.0-beta.1.
    - The files must be readable for everybody.
    - The check looks neither at the signature nor at the database.
 
 3. **Have the package of the version that runs now at hand**, with its signature,
-   for example `flotte-0.8.3.tar.gz` and `flotte-0.8.3.tar.gz.sig`. It is the way back.
+   for example `flotte-0.8.4.tar.gz` and `flotte-0.8.4.tar.gz.sig`. It is the way back.
 
 4. **Install, and restart the kernel at once**, not at some later time. On a new instance of kernel 0.13.0-beta.1 start the kernel once before you install
    flotte: only then does it know the `tasks` it brings. Before that it refuses the package with `profile.unknown_type`, naming `tasks:Task`.
 
    ```sh
-   i3cm-server module install flotte-0.8.4.tar.gz
+   i3cm-server module install flotte-0.9.0.tar.gz
    ```
 
    **When you change from unsigned to signed packages,** install `tasks` anew from its signed package too.
@@ -66,20 +69,20 @@ A refused installation changes nothing: the version installed before goes on run
 
 ## When the module is not loaded
 
-Whoever goes back to an older kernel leaves flotte 0.8.4 in the modules directory. A kernel from
+Whoever goes back to an older kernel leaves flotte 0.9.0 in the modules directory. A kernel from
 0.12.2 on then starts without the module, and without any module that requires it. The log says so,
 and `GET /v1/modules` lists it with `"loaded": false` and a `loadError`:
 
 | Kernel | `loadError` |
 |---|---|
 | 0.12.2 to 0.13.0-alpha.1 | `module.bad_part` |
-| a build between 0.13.0-alpha.1 and 0.13.0-alpha.2 that already reads pre-releases | `module.kernel_too_old` |
-| 0.13.0-alpha.2 or later | `module.kernel_feature_missing` when it lacks a feature, `module.code_mismatch` when the code does not fit |
+| 0.13.0-alpha.2 to 0.13.0-alpha.4 | `module.kernel_too_old` |
+| 0.13.0-beta.1 or later | `module.kernel_feature_missing` when it lacks a feature, `module.code_mismatch` when the code does not fit |
 
 The data stay. Go back to the newer kernel, or install a version of the module made for this one, and
 restart the kernel.
 
-**Back to kernel 0.13.0-alpha.1:** the kernel starts, and flotte 0.8.4 is not loaded
+**Back to kernel 0.13.0-alpha.1:** the kernel starts, and flotte 0.9.0 is not loaded
 (`module.bad_part`). flotte 0.7.0 can be installed there again, in the running server's container:
 
 ```sh
@@ -87,8 +90,8 @@ i3cm-server module install flotte-0.7.0.tar.gz
 ```
 
 After a restart of the kernel flotte 0.7.0 runs with the data of before. The kernel's log says that the
-version recorded for the module, 0.8.4, is newer than the one installed, and it runs no lifecycle hook.
-That is expected.
+version recorded for the module, 0.9.0, is newer than the one installed, and it runs no lifecycle hook.
+That is expected. This way back was not tried from this version.
 
 A kernel before 0.12.2 does not start. The last line of its output names the module and what the
 kernel lacks:
