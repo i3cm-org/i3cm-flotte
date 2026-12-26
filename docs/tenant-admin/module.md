@@ -258,10 +258,10 @@ A type of another module attached to a fleet, an agent, a session or a snapshot 
 example the agent's account ([why](../developer/module.md#types-of-other-modules-at-the-modules-objects)). From 0.8.4 on nobody can attach
 one (`flotte.type_refused`), except the types of `tasks` at fleets and agents, and beside a task that hangs at a session or a snapshot from before. One that hangs there from before stays. Until it is off, every
 operation at that object refuses with `flotte.foreign_type`, stopping the agent and showing its pane included. At a fleet this
-holds for all its agents. The schedules leave the object alone. An agent that runs goes on running. This is the same on kernel 0.13.0-beta.1.
+holds for all its agents. At a snapshot only the removal of the agent refuses. The schedules leave the object alone. An agent that runs goes on running. This is the same on kernel 0.13.0-beta.1.
 Whoever does not administer the fleets gets the error without the names of the types.
 
-**Find them.** After the upgrade both pages name the types at the agent or the fleet, to fleet administrators. Before it, a tenant administrator reads
+**Find them.** After the upgrade both pages name the types at the agent or the fleet, to fleet administrators; one at a snapshot they do not name. Before it, a tenant administrator reads
 the fleets, the agents and their sessions and snapshots (`GET /v1/objects/<id>`): `types` should name only types that begin with
 `flotte:` or `tasks:`. Do this before the upgrade, and remove no agent and make no account for one that carries another type.
 
@@ -341,7 +341,7 @@ tenant administrator resumes it; the module cannot. While `tick` rests, jobs do 
 **No number of agents is known to be safe.** The schedules read all agents, and the kernel gives a call ten seconds. With
 170 agents on one installation about every third run of `tick` that was looked at failed (13 of 37, 0.8.2 and
 0.8.3 together), and once it came to rest; in an earlier test with 174 agents none had failed. With 302 about half
-failed. Smaller installations were not measured. It depends on the computer and how busy it is. The schedules set the
+failed. With 0.8.4 and about 170 agents all 15 runs succeeded on a quiet computer, and 4 of 5 failed while other tests ran on it. Smaller installations were not measured. It depends on the computer and how busy it is. The schedules set the
 limit, not the pages: with 302 agents the overview took a tenant administrator about three seconds, measured
 again with 314 agents about five ([figures](../release-notes/0.8.2.md#known-limits)).
 

@@ -783,7 +783,7 @@ Errors carry `error_id`, `description`, `hint`, `params`. The module's own:
 | `flotte.bad_report` | 400 | a report does not fit the job, the session or the snapshot grammar (`params.reason`) |
 | `flotte.managed` | 422 | a direct write to the module's objects |
 | `flotte.type_refused` | 422 | a type of another module is attached to a fleet, an agent, a session or a snapshot (`params.object`, `params.host`, `params.type`); types of `tasks` pass at fleets and agents, and beside a task from before |
-| `flotte.foreign_type` | 409 | such a type hangs there all the same, so what the object points to cannot be told for sure: every operation at that object refuses, and nothing is changed. `params.object` and `params.types` name what to detach; without types it belongs to a module that is switched off. Without `params`: the caller does not administer the fleets ([Types of other modules](#types-of-other-modules-at-the-modules-objects)) |
+| `flotte.foreign_type` | 409 | such a type hangs there all the same, so what the object points to cannot be told for sure: every operation at that object refuses (at a snapshot only `removeAgent`), and nothing is changed. `params.object` and `params.types` name what to detach; without types it belongs to a module that is switched off. Without `params`: the caller does not administer the fleets ([Types of other modules](#types-of-other-modules-at-the-modules-objects)) |
 | `flotte.wipe_required` | 422 | the removal is taken off its session by anyone but the module, also by discarding its failure: the home would stay ([Removing an agent](#removing-an-agent)) |
 | `flotte.own_pane` | 422 | the session's own agent account types into its pane |
 | `flotte.bad_account` | 422 | `linkAccount`: the account cannot be the agent's; `params.reason` says why (below) |
@@ -1043,7 +1043,7 @@ Since 0.8.4:
 - **Schedules** pass over such an object, an agent whose fleet or session has such a type, and the session of such an agent. They write
   nothing there and count it (`passedOver`); it is no failure. `registerDrone` leaves such agents out and names them (`passedOver`).
 - **`overview`** loads. To a fleet administrator it names the types: `foreignTypes` at the fleet or the agent (of the agent and its session), left out where
-  there are none. Both pages show it, and offer no action at that agent. For anybody else the carrier is not asked: the agent may
+  there are none. Both pages show it, and offer no action at that agent. A type at a snapshot alone is not named there, and only `removeAgent` refuses for it. For anybody else the carrier is not asked: the agent may
   seem to have no account or no session, or not show at all, and an action at it fails with `flotte.foreign_type`.
 
 **What is left.** At objects of the kernel the module reads four ends: `flotteAgent`, `flotteFleet` and `sponsor` of an account and
@@ -1059,6 +1059,9 @@ module's own objects (`account`, `session`, `fleet`, `agent`, `agents`, `drone`,
 either. Against this, and against a type of a module that is switched off, only two ends are checked a second time: `Agent.account` (by the account) and the
 `agents` of a fleet (by `retireFleet`). Where another end is hidden, operations fail with `flotte.inconsistent` or `flotte.not_bound`, and
 schedules may take a drone or a task for missing.
+
+When the end of such a type is named like one of the module's and really holds a reference, `guard` refuses to end that reference too (`flotte.managed`), and
+the type cannot be detached (`integrity.violated`). Such a reference could not be made through the API, as `guard` refuses the link as well.
 
 ## References from outside
 
