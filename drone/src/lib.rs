@@ -71,6 +71,8 @@ pub const TOKEN_EVERY: Duration = Duration::from_secs(60);
 pub const SCAN_EVERY: Duration = Duration::from_secs(5);
 /// How often both filters are read whole and the fleet is looked at, events or not.
 pub const RECONCILE_EVERY: Duration = Duration::from_secs(60);
+/// The longest wait, in seconds, between two looks whether the drone sees its fleet's filters again.
+pub const AWAY_MAX_S: u32 = 30;
 /// How often in a row a session is read again after its job was replaced under the drone.
 pub const CONFLICT_ROUNDS: u32 = 5;
 /// How often a claim or report is repeated at once after the kernel's `version.changed`; then it is
@@ -837,6 +839,9 @@ pub struct Drone {
     stop: Mutex<Option<Stop>>,
     /// the parts whose open jobs are read every few seconds instead of waiting for events
     scanning: Mutex<BTreeSet<Part>>,
+    /// the parts whose filter the kernel does not know for this drone, as when it was taken off its
+    /// fleet, with how often in a row it said so
+    away: Mutex<BTreeMap<Part, u32>>,
     /// the key codes are sealed to; made at start, never stored
     seal: SealKey,
     /// the parameters of the last `registerDrone` that went through
@@ -1033,6 +1038,7 @@ impl Drone {
             token_read: Mutex::new(Instant::now()),
             stop: Mutex::new(None),
             scanning: Mutex::new(BTreeSet::new()),
+            away: Mutex::default(),
             seal: SealKey::generate(),
             registration: Mutex::new(None),
             register_error: Mutex::new(None),
@@ -1160,6 +1166,8 @@ impl Drone {
         let key = idempotency_key(&["flotte", "registerDrone", &self.fleet, &started]);
         let v = self.op("registerDrone", body.clone(), &key)?;
         *lock(&self.registration) = Some(body.clone());
+        // bound again: whoever waits for that looks at once
+        lock(&self.away).clear();
         let mut agents = lock(&self.agents);
         agents.clear();
         for s in v
@@ -2128,8 +2136,9 @@ impl Drone {
         self.run_wipes();
     }
 
-    /// Registers again when the fleet is marked `stopped`, with the parameters of the start;
-    /// errors are logged once per error id and tried at the next reconcile.
+    /// Registers again when the fleet is marked `stopped`, or waits for a drone (`requested`: this one
+    /// was taken off and bound again), with the parameters of the start; errors are logged once per
+    /// error id and tried at the next reconcile.
     fn check_fleet(&self) {
         let state = match batch(&self.client, std::slice::from_ref(&self.fleet)) {
             Ok(f) => f
@@ -2141,16 +2150,18 @@ impl Drone {
                 return;
             }
         };
-        if state.as_deref() != Some("stopped") {
-            return;
-        }
+        let why = match state.as_deref() {
+            Some("stopped") => "was marked stopped",
+            Some("requested") => "waits for its drone",
+            _ => return,
+        };
         let Some(body) = lock(&self.registration).clone() else {
             return;
         };
         match self.register_with(&body) {
             Ok(()) => {
                 *lock(&self.register_error) = None;
-                log("the fleet was marked stopped: registered again");
+                log(&format!("the fleet {why}: registered again"));
             }
             Err(e) => self.register_failed("registerDrone again", &e),
         }
@@ -2240,8 +2251,36 @@ impl Drone {
     }
 
     fn events_again(&self, part: Part) {
-        if lock(&self.scanning).remove(&part) {
+        let scanning = lock(&self.scanning).remove(&part);
+        let away = lock(&self.away).remove(&part).is_some();
+        if scanning || away {
             log(&format!("events of {} again", part.what()));
+        }
+        if away {
+            // not only at the next reconcile: the fleet starts nothing before the drone registered
+            self.check_fleet();
+        }
+    }
+
+    /// The kernel does not know the part's filter for this drone: it was taken off its fleet, or its
+    /// module is switched off. Said once; the drone looks again after a wait that grows, and at once
+    /// when it has registered again.
+    fn events_away(&self, part: Part, e: &Error) {
+        let n = {
+            let mut away = lock(&self.away);
+            let n = away.entry(part).or_insert(0);
+            *n += 1;
+            *n
+        };
+        if n == 1 {
+            log(&format!(
+                "events of {}: {e}; looking again at growing intervals, at most {AWAY_MAX_S} s: is the drone bound to the fleet?",
+                part.what()
+            ));
+        }
+        let end = Instant::now() + self.second * (1 << n.min(5)).min(AWAY_MAX_S);
+        while Instant::now() < end && lock(&self.away).contains_key(&part) {
+            std::thread::sleep(self.second / 4);
         }
     }
 
@@ -2252,6 +2291,10 @@ impl Drone {
                     "events gone: reading the open {} again",
                     part.what()
                 ));
+                None
+            }
+            "filter.unknown" => {
+                self.events_away(part, &e);
                 None
             }
             "events.too_many" => {
@@ -2278,6 +2321,10 @@ impl Drone {
 
     /// One pass over the pane host's listing: reports states that held long enough.
     pub fn list_once(&self) {
+        // nobody takes a report of a drone that sees nothing of its fleet
+        if !lock(&self.away).is_empty() {
+            return;
+        }
         let records = match self.host.sessions() {
             Ok(r) => r,
             Err(e) => {
@@ -2793,6 +2840,8 @@ mod tests {
         objects: Option<Value>,
         /// the next answers of `fail` (200: the attempt was the last one); then a counted attempt
         fails: Vec<(u16, &'static str)>,
+        /// the drone is bound to no fleet: the kernel does not know the filters
+        away: bool,
         /// sessions cannot be read once a report came
         blind_after_report: bool,
         seen: Vec<Seen>,
@@ -2811,6 +2860,12 @@ mod tests {
             let line = r.line.clone();
             let body = r.body.clone();
             self.seen.push(r);
+            if line.starts_with("GET /v1/filters/") {
+                if self.away {
+                    return refused(404, "filter.unknown");
+                }
+                return (200, json!({ "events": [], "next": "1" }));
+            }
             if line == "POST /v1/locks" {
                 let Some(i) = self.due.iter().position(|s| !self.held.contains(s)) else {
                     return (200, json!({ "lock": null, "objects": [], "expires": null }));
@@ -3022,6 +3077,7 @@ mod tests {
             token_read: Mutex::new(Instant::now()),
             stop: Mutex::new(None),
             scanning: Mutex::new(BTreeSet::new()),
+            away: Mutex::default(),
             seal: SealKey::generate(),
             registration: Mutex::new(None),
             register_error: Mutex::new(None),
@@ -3483,6 +3539,79 @@ mod tests {
         d.client.backoff = Duration::ZERO;
         d.second = Duration::from_millis(10);
         d
+    }
+
+    /// A drone taken off its fleet looks for its filters ever more seldom, reports nothing meanwhile, and
+    /// once it is bound again registers without a restart and is as quick as before.
+    #[test]
+    fn a_drone_taken_off_its_fleet_waits_and_comes_back() {
+        let (socket, asked) = pane_host(Vec::new(), Duration::ZERO);
+        let (base, shared) = kernel(Script {
+            away: true,
+            ..Script::default()
+        });
+        let mut d = quick(&base, &socket, &["s1"]);
+        d.second = Duration::from_millis(20);
+        *lock(&d.registration) = Some(json!({ "fleet": "f" }));
+        let polls = |after: Option<String>| {
+            let began = Instant::now();
+            let next = d.poll(Part::Run, after);
+            (next, began.elapsed().as_millis())
+        };
+        let mut waits = Vec::new();
+        for _ in 0..4 {
+            let (next, ms) = polls(Some("7".into()));
+            assert_eq!(next, None, "it reads all open jobs once it is back");
+            waits.push(ms);
+        }
+        // 2, 4, 8 and 16 seconds of 20 ms
+        for (ms, at_least) in waits.iter().zip([40, 80, 160, 320]) {
+            assert!(*ms >= at_least, "{waits:?}");
+        }
+        d.list_once();
+        assert!(lock(&asked).is_empty(), "the panes are not even listed");
+        assert!(calls(&shared, "/ops/registerDrone").is_empty());
+        {
+            let mut k = lock(&shared);
+            k.away = false;
+            k.objects = Some(json!({ "id": "f", "parts": [
+                { "type": FLEET, "attributes": { "state": "requested" } },
+            ] }));
+        }
+        assert_eq!(polls(None).0, Some("1".into()));
+        assert_eq!(calls(&shared, "/ops/registerDrone").len(), 1);
+        d.list_once();
+        assert!(!lock(&asked).is_empty());
+        // the next time it begins with the short wait
+        lock(&shared).away = true;
+        assert!(polls(None).1 < 160);
+    }
+
+    /// The reconcile may be the first to see that the drone is bound again: nobody waits on then.
+    #[test]
+    fn a_registration_ends_the_wait() {
+        let (socket, _) = pane_host(Vec::new(), Duration::ZERO);
+        let (base, shared) = kernel(Script {
+            away: true,
+            objects: Some(json!({ "id": "f", "parts": [
+                { "type": FLEET, "attributes": { "state": "requested" } },
+            ] })),
+            ..Script::default()
+        });
+        let mut d = quick(&base, &socket, &[]);
+        d.second = Duration::from_secs(1);
+        *lock(&d.registration) = Some(json!({ "fleet": "f" }));
+        lock(&d.away).insert(Part::Screen, 9);
+        let began = Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| d.poll(Part::Screen, None));
+            while calls(&shared, "events?wait=0").is_empty() && began.elapsed().as_secs() < 5 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            d.check_fleet();
+        });
+        assert!(began.elapsed() < Duration::from_secs(8));
     }
 
     fn calls(shared: &Mutex<Script>, op: &str) -> Vec<Seen> {
