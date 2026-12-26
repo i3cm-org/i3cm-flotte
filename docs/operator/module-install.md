@@ -8,6 +8,9 @@ flotte 0.8.4 needs **kernel 0.13.0-alpha.2 or later** with the features `module-
 `pane-typed`. The package says so (`minKernel`, `kernelFeatures`), and the kernel checks it before
 it writes anything. Install v0.13.0-alpha.3 or later: for the tag v0.13.0-alpha.2 no image was published.
 
+**Coming from flotte 0.4,** take kernel 0.13.0-alpha.4 first, then flotte 0.8.4, and only then kernel 0.13.0-beta.1. On that kernel the
+upgrade from 0.4 fails ([why, and what to do then](../release-notes/0.8.4.md#from-04-on-kernel-0130-beta1); read in the code, not measured).
+
 | Kernel | What `module install` does with flotte 0.8.4 |
 |---|---|
 | 0.13.0-alpha.2 or later | installs it. A kernel that lacks a feature refuses it: `module.kernel_feature_missing`, with the name of the feature. Code that does not fit the kernel is refused with `module.code_mismatch` |

@@ -1077,7 +1077,7 @@ settings are among them (`hidden_settings`). `GET /v1/objects/{id}/blockers` lis
 |---|---|---|
 | `reportWipe`: snapshot, session, agent, room | `concerns` of a task elsewhere, `series` and `current` of an occurrence or a series of the task at the agent, any reference of another module | the attempt fails with `module refused the report (object.referenced)`; after five it stands in the failure list, and "Try again" goes through once the reference is ended |
 | `removeAgent`, `linkAccount`: the account the module made | `assignees`, `editor`, `escalateTo` and `concerns` of a task, a membership in another module | nothing is changed; end the reference, or [keep the account](#keeping-the-account) |
-| the upgrade hook: job objects of 0.4 | any of these | the upgrade ends, nothing is changed |
+| the upgrade hook: job objects of 0.4 | any of these | the upgrade ends, nothing is changed; on 0.13.0-beta.1 it ends there anyway ([Upgrade hook](#upgrade-hook)) |
 | a tenant administrator: an account | `Fleet.drone`, `Agent.account`, `Session.account`, and `assignees` of the module's tasks | refused: [let go of it here first](../tenant-admin/module.md#deleting-an-account-that-flotte-uses) |
 
 The references among snapshot, session and agent do not count, as they go together, and neither do the subtasks of a
@@ -1164,9 +1164,10 @@ shows an account, so normally none.
 
 1. Every object that carries `flotte:Job` and is not a session is deleted: the job objects of
    0.4. Nothing is carried over. This is required, not tidying: `flotte:Job` now needs a session
-   as its host, and the kernel would report the old objects as unmet for good. From kernel 0.13.0-beta.1 on a
-   reference from outside to one of them ends the upgrade with `object.referenced`, which names it, and nothing is
-   changed: end that reference and upgrade again.
+   as its host, and the kernel would report the old objects as unmet for good. On kernel 0.13.0-beta.1
+   this step fails with `rights.denied`, and nothing is changed: a type with `@requires` does not count for the right to delete an
+   object, and these carry no other. So 0.4 is upgraded before the kernel
+   ([release notes](../release-notes/0.8.4.md#from-04-on-kernel-0130-beta1); read in the kernel's code, not measured).
 2. What the old jobs leave is settled as the schedule would have settled it, only where the
    session carries no job part yet: a session `starting` is set `stopped`; an agent at
    `enroll: delivered` becomes `failed` with
