@@ -268,7 +268,7 @@ the fleets, the agents and their sessions and snapshots (`GET /v1/objects/<id>`)
 **Take them off.** If a task with a role of that other module hangs there too, let that module take its task off first: `tasks` from 0.8 on
 allows it that only while its type is there. Then a tenant administrator, or whoever else may delete the type there, orders
 `POST /v1/orders` with `{"ops": [{"op": "detach", "id": "<object>", "type": "<module>:<Type>"}]}`. If the kernel refuses that with `integrity.violated`, the type holds a
-reference: end it in the same order, before the `detach`. What the type itself held at that
+reference: put `{"op": "unlink", "reference": "<module>:<Type>.<end>", "id": "<object>", "end": "<end>"}` before the `detach` in the same `ops`. What the type itself held at that
 object is gone then. When the error names no type, it belongs to a module that is switched off in the tenant: switch that module on first.
 
 **Look for what went wrong before.** While the type hid an agent's account, the schedules of versions up to 0.8.3 took the agent for one

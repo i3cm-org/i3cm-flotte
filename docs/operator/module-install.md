@@ -53,7 +53,7 @@ A refused installation changes nothing: the version installed before goes on run
 3. **Have the package of the version that runs now at hand**, with its signature,
    for example `flotte-0.8.3.tar.gz` and `flotte-0.8.3.tar.gz.sig`. It is the way back.
 
-4. **Install, and restart the kernel at once**, not at some later time. On a new instance start the kernel once before you install
+4. **Install, and restart the kernel at once**, not at some later time. On a new instance of kernel 0.13.0-beta.1 start the kernel once before you install
    flotte: only then does it know the `tasks` it brings. Before that it refuses the package with `profile.unknown_type`, naming `tasks:Task`.
 
    ```sh

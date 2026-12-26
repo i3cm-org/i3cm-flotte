@@ -1061,9 +1061,9 @@ either. Against this, and against a type of a module that is switched off, only 
 `agents` of a fleet (by `retireFleet`). Where another end is hidden, operations fail with `flotte.inconsistent` or `flotte.not_bound`, and
 schedules may take a drone or a task for missing.
 
-When the end of such a type is named like one of the module's and really holds a reference, `guard` refuses to end that reference too (`flotte.managed`), and
-the type cannot be detached (`integrity.violated`). Up to kernel 0.13.0-alpha.4 such a reference could not be made through the API, as `guard` refuses the link as well. On 0.13.0-beta.1 it can,
-without effect, as the operations refuse; there `unlink` and `detach` go together in one order.
+Up to kernel 0.13.0-alpha.4, when the end of such a type is named like one of the module's and really holds a reference, `guard` refuses to end that
+reference too (`flotte.managed`), and the type cannot be detached (`integrity.violated`); such a reference cannot be made through the API there, as `guard`
+refuses the link as well. On 0.13.0-beta.1 it can be made, without effect, as the operations refuse; there `unlink` and `detach` go together in one order.
 
 ## References from outside
 
