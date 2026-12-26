@@ -623,6 +623,10 @@ pub struct World {
     /// Written after the kernel's source, not measured. Off, the references to a deleted object end
     /// with it, as in the kernels before
     pub protect: bool,
+    /// tests: `blockers` answers module code with this error (409)
+    pub refuse_blockers: Option<String>,
+    /// tests: the module's types can be cloned, as if none were `@notClonable`: only `guard` is left
+    pub clonable: bool,
     /// tests: `delete` on one type an object carries deletes the whole object, instead of `delete` on
     /// each, as kernel 0.13.0-alpha.4 asks. The widest rule there can be: what the module refuses here it
     /// refuses under any narrower one too
@@ -729,6 +733,18 @@ pub struct World {
     before: BTreeMap<String, (Vec<String>, Vec<String>)>,
     local: BTreeMap<String, String>,
 }
+
+/// The types of the module marked `@notClonable`. A test checks this list against `i3cm/types/flotte.ts`.
+pub const NOT_CLONABLE: &[&str] = &[
+    "flotte:Fleet",
+    "flotte:Agent",
+    "flotte:Session",
+    "flotte:Screen",
+    "flotte:AdminRight",
+    "flotte:StartRight",
+    "flotte:ShareRight",
+    "flotte:DroneRight",
+];
 
 pub fn err(id: &str, status: u16) -> String {
     json!({ "error_id": id, "description": id, "status": status }).to_string()
@@ -917,6 +933,7 @@ impl World {
         let mut w = World {
             clock: 1_796_342_400_000,
             tasks_role: true,
+            protect: true,
             ..World::default()
         }; // 2026-12-04T00:00:00Z
         for (op, rrule) in [
@@ -1169,7 +1186,7 @@ impl World {
             return (id == account && !self.unseen.contains(id))
                 || self.right(account, "read", t, &o.rooms);
         }
-        if t.starts_with("base:") && t != "base:Assignment" {
+        if t.starts_with("base:") && !["base:Assignment", "base:Room"].contains(&t) {
             return false;
         }
         self.right(account, "read", t, &o.rooms)
@@ -2153,7 +2170,7 @@ impl World {
         self.run_hook(account, &params)
     }
 
-    /// `clone` of kernel 0.13.0-beta.1, as far as the module's objects need it: the object and the
+    /// `clone` of kernel 0.13.0-beta.1 (an object of a type marked `@notClonable` nobody clones), as far as the module's objects need it: the object and the
     /// subtasks below it, each with the types the caller reads, their values, texts and own links.
     /// Work still to do (the job parts, a failure, a deadline) is left out. The hooks on `create` of every type
     /// taken over run for all of them first, then the right `create` is asked, then it is written.
@@ -2173,9 +2190,17 @@ impl World {
             at += 1;
         }
         let mut copies: Vec<(String, Obj)> = Vec::new();
+        let never = |o: &Obj| {
+            let ours = |t: &String| NOT_CLONABLE.contains(&t.as_str()) && !self.clonable;
+            o.types.iter().any(ours)
+        };
         for source in &all {
             let mut o = self.objs[source].clone();
-            if o.types.iter().any(|t| t.starts_with("base:")) {
+            // a part that is never cloned is left out of the clone of its whole
+            if source != id && never(&o) {
+                continue;
+            }
+            if never(&o) || o.types.iter().any(|t| t.starts_with("base:")) {
                 return Err(err("object.no_clone", 409));
             }
             o.types.retain(|t| {
@@ -2417,13 +2442,27 @@ impl World {
     /// carrier deleted it. Not modelled: frozen objects (they hold nothing), `transaction`,
     /// `hidden_settings` and `total_capped`.
     fn check_referenced(&self, reader: Option<&str>) -> Result<(), String> {
+        match self.referenced(reader).filter(|_| self.protect) {
+            None => Ok(()),
+            Some(params) => Err(error(
+                "object.referenced",
+                409,
+                "live references point at what the order deletes",
+                "remove the references first",
+                params,
+            )),
+        }
+    }
+
+    /// The `params` of that refusal, if there is anything to refuse for.
+    fn referenced(&self, reader: Option<&str>) -> Option<Value> {
         let by: Vec<&Link> = self
             .dangling
             .iter()
             .filter(|l| self.objs.contains_key(&l.from))
             .collect();
-        if !self.protect || by.is_empty() {
-            return Ok(());
+        if by.is_empty() {
+            return None;
         }
         // everything as it was, to ask who could read what is gone
         let mut before = self.clone();
@@ -2443,13 +2482,7 @@ impl World {
             .collect();
         let total = named.len();
         named.truncate(100);
-        Err(error(
-            "object.referenced",
-            409,
-            "live references point at what the order deletes",
-            "remove the references first",
-            json!({ "blockers": named, "total": total, "more_hidden": total < by.len() }),
-        ))
+        Some(json!({ "blockers": named, "total": total, "more_hidden": total < by.len() }))
     }
 
     /// The parts of an object and their parts: the subtasks of the task it carries.
@@ -2491,6 +2524,45 @@ impl World {
             self.touch(&o);
         }
         self.drop_object(id);
+    }
+
+    /// `blockers` of kernel 0.13.0-beta.1 for `me`: what would refuse the deletion of these objects, tried
+    /// on a copy. The trial runs no hook and asks no right to delete. Written after the kernel's source,
+    /// not measured. Not modelled: frozen objects, `transaction`, `hidden_settings`, `total_capped`.
+    fn blockers(&self, me: &str, ids: &[String]) -> Result<Value, String> {
+        if let Some(e) = &self.refuse_blockers {
+            return Err(err(e, 409));
+        }
+        if !ids.iter().all(|id| self.reads(me, id)) {
+            return Err(err("object.not_found", 404));
+        }
+        let mut w = self.clone();
+        w.dangling.clear();
+        for id in ids {
+            let mut all = vec![id.clone()];
+            if w.is(id, "base:Room") {
+                let here = |o: &Obj| o.rooms.contains(id);
+                let rights: Vec<String> = w
+                    .objs
+                    .iter()
+                    .filter(|(_, o)| here(o))
+                    .map(|(x, _)| x.clone())
+                    .collect();
+                if rights.iter().any(|x| !w.is(x, "base:Assignment")) {
+                    // without the counts
+                    return Err(err("room.not_empty", 409));
+                }
+                all.extend(rights);
+            }
+            all.extend(w.assignments(id).into_iter().map(|(a, _, _)| a));
+            all.extend(w.parts_of(id));
+            for x in &all {
+                w.check_delete_lock(x)?;
+                w.drop_object(x);
+            }
+        }
+        Ok(w.referenced(Some(me))
+            .unwrap_or_else(|| json!({ "blockers": [], "total": 0, "more_hidden": false })))
     }
 
     /// Takes an object away with every reference at it, and keeps those that pointed to it for the
@@ -2799,6 +2871,10 @@ impl Host for View<'_> {
     fn account_info(&self, account: &str) -> Result<Value, String> {
         self.w.account_info(&self.me, account)
     }
+    fn blockers(&self, ids: &[String]) -> Result<Value, String> {
+        self.w.slow(self.w.read_delay);
+        self.w.blockers(&self.me, ids)
+    }
     fn generator(&self, req: &Value) -> Result<Value, String> {
         self.w.generator(req)
     }
@@ -3015,6 +3091,9 @@ impl Host for Handle<'_> {
     }
     fn account_info(&self, account: &str) -> Result<Value, String> {
         self.read(|v| v.account_info(account))
+    }
+    fn blockers(&self, ids: &[String]) -> Result<Value, String> {
+        self.read(|v| v.blockers(ids))
     }
     fn generator(&self, req: &Value) -> Result<Value, String> {
         self.read(|v| v.generator(req))

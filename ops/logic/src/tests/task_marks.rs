@@ -107,6 +107,7 @@ fn an_agent_goes_with_anybodys_task() {
                 w.link(&format!("{TASK}.series"), &other, &t.agent);
                 other
             };
+            t.k.w.borrow_mut().protect = false;
             ok(wiped(&t));
             assert!(all_gone(&t, &ids), "marks {marks}, {status}");
             let w = t.k.w.borrow();

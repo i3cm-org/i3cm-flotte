@@ -4,9 +4,9 @@ import type { ProfileDef, OperationDef, HookDef, CarrierDef, FilterDef, Schedule
  * through the kernel (`showpane`, `sendkeys`), with the kernel's rights and audit; the fleet's
  * drone types only what it read as a job from the kernel and claimed there.
  *
- * `minKernel` with a pre-release: v0.13.0-alpha.1 has neither feature and ignores
- * `kernelFeatures`, but refuses the module for the version it cannot read. */
-export const module = { name: "flotte", requires: ["base", "tasks"], version: "0.8.4", minKernel: "0.13.0-alpha.2", kernelFeatures: ["module-transactions", "pane-typed"] };
+ * `minKernel`: the first kernel with the feature `blockers` (what points to an object, asked before a
+ * removal). */
+export const module = { name: "flotte", requires: ["base", "tasks"], version: "0.9.0", minKernel: "0.13.0-beta.1", kernelFeatures: ["module-transactions", "pane-typed", "blockers"] };
 
 /** The module's own room. Below it the carrier creates one room per fleet, and below that one
  * room per agent. `Fleet` and `Agent` lie in the fleet's room; `Session`, `Screen` and `Job` in
@@ -14,7 +14,7 @@ export const module = { name: "flotte", requires: ["base", "tasks"], version: "0
 export const rooms: string[] = ["flotte"];
 // Below each fleet's room lies the room `_accounts` with the agent accounts the module makes for
 // the fleet. They do not lie in an agent's room: an account outlives a removal only until the
-// carrier deletes it (removeAgent, linkAccount), and the agent's room goes later, with the wipe.
+// carrier deletes it (removeAgent, linkAccount, unlinkAccount), and the agent's room goes later, with the wipe.
 
 /** Who a profile is meant for (not yet in a kernel release): `person` is assigned to people by
  * hand, `account` to drones and carriers, `data` arises from data (the module's code assigns it). */
@@ -100,7 +100,7 @@ export const profiles: (ProfileDef & { assign?: Assign })[] = [
    * on only rights it holds itself, so it holds every right of the profiles it assigns
    * (`operator`, `paneViewer`, `paneWriter`, `paneOwner`, `drone`, `agent`), the markers
    * included; no object of a marker type is ever made (`guard`). It deletes the agent
-   * accounts the module made (removeAgent, linkAccount), after asking the kernel with
+   * accounts the module made (removeAgent, linkAccount, unlinkAccount), after asking the kernel with
    * `account-info` that an account is one of them: the right reaches every agent account below
    * the room `flotte`. `delete` on `flotte:WipeJobFailure` lets it delete a session at which a
    * failed removal hangs; it does not act at the root room, so the carrier resolves no failure.
@@ -131,6 +131,7 @@ type Op = OperationDef & { directOnly?: boolean; humanOnly?: boolean; secretResu
 export const operations: Op[] = [
   { name: "createFleet", impersonates: ["system"], directOnly: true, humanOnly: true },
   { name: "bindDrone", impersonates: ["system"], directOnly: true, humanOnly: true },
+  { name: "unbindDrone", impersonates: ["system"], directOnly: true, humanOnly: true },
   { name: "retireFleet", impersonates: ["system"], directOnly: true, humanOnly: true },
   { name: "registerDrone", impersonates: ["system"], directOnly: true },
   { name: "addAgent", impersonates: ["system"], directOnly: true, humanOnly: true },
@@ -143,6 +144,7 @@ export const operations: Op[] = [
    * made, or one another module made, then only at the request of its sponsor with a token of
    * their own (the kernel checks it when the module assigns `flotte:agent`). */
   { name: "linkAccount", impersonates: ["system"], directOnly: true, humanOnly: true },
+  { name: "unlinkAccount", impersonates: ["system"], directOnly: true, humanOnly: true },
   /** Delivers a redemption code sealed in the browser for the fleet's drone (job `enroll`), or
    * delivers a waiting one again. Calls no account function of the kernel. */
   { name: "deliverCode", impersonates: ["system"], directOnly: true, humanOnly: true },

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Cloning (kernel 0.13.0-beta.1). No object of the module is copied by anybody: a second one would name the
-//! same account, and a copied snapshot or session would carry what only its readers may see. The kernel runs
-//! the module's hooks on `create` for every type a clone takes over, and they refuse it.
+//! same account, and a copied snapshot or session would carry what only its readers may see. The types are
+//! marked `@notClonable`, so the kernel refuses it. Should a mark ever be missing, `guard` does: the kernel
+//! runs the module's hooks on `create` for every type a clone takes over.
 
 use super::*;
 
@@ -49,17 +50,38 @@ fn clone_of(t: &T, id: &str) -> Value {
 fn nobody_clones_an_object_of_the_module() {
     let (t, people) = tenant();
     let before = t.k.dump();
-    for who in &people {
-        for id in [&t.fleet, &t.agent, &t.session, &screen_of(&t)] {
-            for r in both(&t, who, &clone_of(&t, id)) {
-                assert_eq!(eid(r), "flotte.managed", "{id}");
+    for (marked, refusal) in [(true, "object.no_clone"), (false, "flotte.managed")] {
+        t.k.w.borrow_mut().clonable = !marked;
+        for who in &people {
+            for id in [&t.fleet, &t.agent, &t.session, &screen_of(&t)] {
+                for r in both(&t, who, &clone_of(&t, id)) {
+                    assert_eq!(eid(r), refusal, "{id}");
+                }
             }
         }
     }
     assert_eq!(t.k.dump()["objects"], before["objects"]);
 }
 
-/// A task of somebody else with the module's agent below it: the clone of the whole is refused with it.
+/// The types that objects of the module are of, and the markers, are marked; the simulator knows them.
+#[test]
+fn the_types_are_marked() {
+    let ts = include_str!("../../../../i3cm/types/flotte.ts");
+    let mut marked: Vec<String> = ts
+        .lines()
+        .zip(ts.lines().skip(1))
+        .filter(|(marks, _)| marks.starts_with("@ns(") && marks.contains(" @notClonable"))
+        .filter_map(|(_, class)| class.strip_prefix("export class ")?.split(' ').next())
+        .map(|name| format!("flotte:{name}"))
+        .collect();
+    let mut known = crate::sim::NOT_CLONABLE.to_vec();
+    known.sort();
+    marked.sort();
+    assert_eq!(marked, known);
+}
+
+/// A task of somebody else with the module's agent below it: the clone of the whole leaves the agent
+/// out. Without the mark `guard` refuses it with the agent.
 #[test]
 fn an_agent_is_not_cloned_as_a_part_of_another_whole() {
     let (t, people) = tenant();
@@ -77,6 +99,19 @@ fn an_agent_is_not_cloned_as_a_part_of_another_whole() {
     t.k.w
         .borrow_mut()
         .link("tasks:Task.parent", &t.agent, &whole);
+    let agents = || {
+        let w = t.k.w.borrow();
+        w.objs
+            .values()
+            .filter(|o| o.carries("flotte:Agent"))
+            .count()
+    };
+    let n = agents();
+    for r in both(&t, &people[0], &clone_of(&t, &whole)) {
+        ok(r);
+    }
+    assert_eq!(agents(), n);
+    t.k.w.borrow_mut().clonable = true;
     let before = t.k.dump();
     for r in both(&t, &people[0], &clone_of(&t, &whole)) {
         assert_eq!(eid(r), "flotte.managed");

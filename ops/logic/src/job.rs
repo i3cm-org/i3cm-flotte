@@ -332,6 +332,14 @@ pub fn end_run(session_id: &str, session: &Value, now: i64) -> Option<Value> {
     Some(update(session_id, Part::Run, end))
 }
 
+/// The operation that ends the snapshot job of a session, if it has not ended: the drone it was for
+/// carries nothing more.
+pub fn end_screen(session_id: &str, session: &Value, now: i64) -> Option<Value> {
+    read(session, Part::Screen).filter(|j| j.state == JobState::Open)?;
+    let end = json!({ "state": "failed", "closedAt": time::iso(now), "error": "not_delivered" });
+    Some(update(session_id, Part::Screen, end))
+}
+
 // ---------------------------------------------------------------------------------------------
 // The input of a `keys` job. It passes through the job part only from the call that types until
 // the drone takes it: the claim empties it in its own order, and so does every end of the job.

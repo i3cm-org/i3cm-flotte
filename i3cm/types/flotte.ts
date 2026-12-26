@@ -1,14 +1,14 @@
-import { ns, indexed, unique, uniqueIn, texts, noSearch, defaultView, noFreeze, requires, retries, failureContext, Ref, DateTime, LocalDate, Enum, Int } from "@i3cm/lib";
+import { ns, indexed, unique, uniqueIn, texts, noSearch, defaultView, noFreeze, notClonable, requires, retries, failureContext, Ref, DateTime, LocalDate, Enum, Int } from "@i3cm/lib";
 import { Account, AgentAccount, DroneAccount } from "@i3cm/base";
 
 /** A fleet: one fleet drone and its pane host, with a number of slots for agents. Lies in its own
  * room below `flotte`. Written only by the module. The default view (an icon and a line of text)
  * lets the search in the frame's header find it by its name. */
-@ns("flotte") @noFreeze @defaultView({ icon: "fleet.svg" })
+@ns("flotte") @noFreeze @notClonable @defaultView({ icon: "fleet.svg" })
 export class Fleet {
   /** `[a-z0-9][a-z0-9-]{0,39}`, unique in the tenant. */
   @unique @indexed name!: string;
-  /** `requested` until the drone registers for the first time, `running` while it runs,
+  /** `requested` until a drone registers, also after `unbindDrone`, `running` while it runs,
    * `retired` once taken out of service. */
   @indexed state!: Enum<"requested" | "running" | "stopped" | "retired">;
   /** Slots, 1 to 20: a person sponsors at most 20 agent accounts of one module. */
@@ -39,7 +39,7 @@ export class Fleet {
 
 /** An agent of a fleet: a name, a slot, a fixed start profile, and the agent account its pane is
  * routed by. Lies in the fleet's room. */
-@ns("flotte") @noFreeze @uniqueIn("room", "name") @defaultView({ icon: "agent.svg" })
+@ns("flotte") @noFreeze @notClonable @uniqueIn("room", "name") @defaultView({ icon: "agent.svg" })
 export class Agent {
   @indexed name!: string;
   /** 0 to maxAgents − 1; never given out again while the agent is being removed. */
@@ -90,7 +90,7 @@ export class Agent {
 /** The one session of an agent, the same object across runs. Lies in the agent's room. The
  * kernel's pane routes find it by `account`, a link the agent's account makes itself with its own
  * token (registering the pane); the module never makes it, it only ends it. */
-@ns("flotte") @noFreeze
+@ns("flotte") @noFreeze @notClonable
 export class Session {
   @indexed state!: Enum<"stopped" | "starting" | "running" | "trust_prompt" | "auth_prompt" | "exited">;
   stateSince!: DateTime;
@@ -123,7 +123,7 @@ export class Session {
 /** The last snapshot of a session's pane, in the text `flotte:screen`; earlier ones are versions.
  * Read only by holders of a pane profile. Lies in the agent's room. `@noSearch`: a screen can show
  * secrets, so the kernel's search index holds no second copy of its text. */
-@ns("flotte") @noFreeze @texts("screen:text/plain") @noSearch("screen")
+@ns("flotte") @noFreeze @notClonable @texts("screen:text/plain") @noSearch("screen")
 export class Screen {
   at?: DateTime;
   paneRef?: string;
@@ -211,11 +211,11 @@ export class WipeJob {
 
 /** Marker types: no object of them ever exists. `create` on one in a profile means "may call
  * these operations here"; the operations ask the kernel with `may`. */
-@ns("flotte") @noFreeze
+@ns("flotte") @noFreeze @notClonable
 export class AdminRight {}
-@ns("flotte") @noFreeze
+@ns("flotte") @noFreeze @notClonable
 export class StartRight {}
-@ns("flotte") @noFreeze
+@ns("flotte") @noFreeze @notClonable
 export class ShareRight {}
-@ns("flotte") @noFreeze
+@ns("flotte") @noFreeze @notClonable
 export class DroneRight {}

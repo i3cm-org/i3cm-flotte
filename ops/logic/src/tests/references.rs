@@ -150,23 +150,22 @@ fn a_refusal_names_only_what_the_caller_could_read() {
     }
 }
 
-/// `removeAgent` and `linkAccount` with an account a task elsewhere names: deleting it is refused as
-/// a whole and names what the caller reads; keeping it, switched off, works, and the task still
-/// names it.
+/// `removeAgent`, `linkAccount` and `unlinkAccount` with an account a task elsewhere names: deleting it is
+/// refused before anything is written and names what the caller reads; keeping it, switched off, works,
+/// and the task still names it.
 #[test]
 fn an_account_something_points_to_can_be_kept() {
-    for link in [false, true] {
+    for op in ["removeAgent", "linkAccount", "unlinkAccount"] {
         for end in ["assignees", "escalateTo", "editor", "concerns"] {
             let t = tenant(true);
             let (agent, _, acc, token) = made_agent(&t);
             let theirs = their_task(&t, end, &acc);
             let other = t.k.agent_account("other-account");
             let call = |what: Option<&str>| {
-                let (op, mut p, k) = if link {
-                    let p = json!({ "agent": agent, "account": other });
-                    ("linkAccount", p, "oldAccount")
+                let (mut p, k) = if op == "linkAccount" {
+                    (json!({ "agent": agent, "account": other }), "oldAccount")
                 } else {
-                    ("removeAgent", json!({ "agent": agent }), "account")
+                    (json!({ "agent": agent }), "account")
                 };
                 if let Some(x) = what {
                     p[k] = json!(x);
@@ -174,6 +173,7 @@ fn an_account_something_points_to_can_be_kept() {
                 t.k.call(&t.admin, op, p, Via::Request)
             };
             let e = call(None).unwrap_err();
+            assert_eq!(error_id(&e), "flotte.account_referenced", "{op}");
             assert!(held_by(&e).is_empty());
             assert_eq!(params(&e)["more_hidden"], json!(true));
             t.k.assign("tasks:reader", &t.admin, "root");

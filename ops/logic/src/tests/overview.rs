@@ -145,6 +145,9 @@ impl Host for Watched<'_> {
         self.count("account_info");
         self.inner.account_info(account)
     }
+    fn blockers(&self, _: &[String]) -> Result<Value, String> {
+        unreachable!("overview deletes nothing")
+    }
     fn generator(&self, request: &Value) -> Result<Value, String> {
         self.count("generator");
         self.inner.generator(request)

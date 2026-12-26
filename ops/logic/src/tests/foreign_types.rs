@@ -184,12 +184,14 @@ fn operations_refuse_at_an_object_with_a_type_of_another_module() {
                     ("createAccount", a.clone()),
                     ("issueCode", a.clone()),
                     ("linkAccount", json!({ "agent": agent, "account": other })),
+                    ("unlinkAccount", a.clone()),
                     ("startSession", a.clone()),
                     ("stopSession", a.clone()),
                 ]);
             }
             if at == 2 {
                 let f = json!({ "fleet": t.fleet });
+                calls.push(("unbindDrone", f.clone()));
                 calls.push(("retireFleet", f));
                 calls.push(("bindDrone", json!({ "fleet": t.fleet, "drone": t.drone })));
             }
@@ -262,7 +264,7 @@ fn a_type_nobody_sees_hides_no_account() {
         if filled {
             t.k.w.borrow_mut().link("aaa:One.account", &agent, &theirs);
         }
-        for op in ["removeAgent", "createAccount", "issueCode"] {
+        for op in ["removeAgent", "unlinkAccount", "createAccount", "issueCode"] {
             let e = call(&t, op, json!({ "agent": agent })).expect_err(op);
             assert_eq!(error_id(&e), "flotte.foreign_type", "{op}: {e}");
         }
@@ -271,7 +273,7 @@ fn a_type_nobody_sees_hides_no_account() {
         // without the copy only the account can tell that it is another agent's
         if filled {
             t.set(&session, json!({ "accountId": null }));
-            for op in ["removeAgent", "issueCode"] {
+            for op in ["removeAgent", "unlinkAccount", "issueCode"] {
                 assert_eq!(
                     eid(call(&t, op, json!({ "agent": agent }))),
                     "flotte.foreign_type"
@@ -283,7 +285,7 @@ fn a_type_nobody_sees_hides_no_account() {
             // the schedule of an earlier version emptied the copy, and one still earlier kept no origin
             t.set(&session, json!({ "accountId": null }));
             for _ in 0..2 {
-                for op in ["removeAgent", "createAccount"] {
+                for op in ["removeAgent", "unlinkAccount", "createAccount"] {
                     assert_eq!(
                         eid(call(&t, op, json!({ "agent": agent }))),
                         "flotte.foreign_type"

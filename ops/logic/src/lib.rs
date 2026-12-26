@@ -9,6 +9,7 @@
 //! agent's room. A session carries its jobs as parts (`Job`, `ScreenJob`); agents and fleets carry
 //! the module's tasks as parts (`tasks:Task`). Every write goes through the module's carrier.
 
+pub mod blockers;
 pub mod foreign;
 pub mod job;
 pub mod ops;
@@ -58,6 +59,12 @@ pub trait Host {
     /// The state of an agent account of the module: `{"account", "active", "sponsor",
     /// "redeemedAt", "attemptsAfterUse", "tokens", "tokenExpires", "lastUsed"}`. Never aborts.
     fn account_info(&self, account: &str) -> Result<Value, String>;
+    /// What would stand in the way of deleting these objects now, in this order (kernel
+    /// 0.13.0-beta.1): `{"blockers": [{"object", "type", "field", "target", "transaction"?}], "total",
+    /// "more_hidden", "hidden_settings"?, "total_capped"?}`, by the rights of this handle. Deletes
+    /// nothing; never aborts the open order. When the deletion would be refused for another reason,
+    /// that is the error.
+    fn blockers(&self, ids: &[String]) -> Result<Value, String>;
     /// The module's generators (`{"action": "list"}`: its schedules as `schedule:<op>` with
     /// `identity`, `state` and `failures`).
     fn generator(&self, request: &Value) -> Result<Value, String>;
@@ -190,6 +197,7 @@ const fn op(name: &'static str, impersonates: bool, direct_only: bool, human_onl
 pub const OPERATIONS: &[OpDef] = &[
     op("createFleet", true, true, true),
     op("bindDrone", true, true, true),
+    op("unbindDrone", true, true, true),
     op("retireFleet", true, true, true),
     op("registerDrone", true, true, false),
     op("addAgent", true, true, true),
@@ -199,6 +207,7 @@ pub const OPERATIONS: &[OpDef] = &[
         ..op("issueCode", true, true, true)
     },
     op("linkAccount", true, true, true),
+    op("unlinkAccount", true, true, true),
     op("deliverCode", true, true, true),
     op("removeAgent", true, true, true),
     op("startSession", true, true, false),
@@ -286,12 +295,14 @@ fn run(op: &str, caller: &dyn Host, sys: Option<&dyn Host>, p: &Value) -> Result
     match op {
         "createFleet" => ops::create_fleet(caller, need()?, p),
         "bindDrone" => ops::bind_drone(caller, need()?, p),
+        "unbindDrone" => ops::unbind_drone(caller, need()?, p),
         "retireFleet" => ops::retire_fleet(caller, need()?, p),
         "registerDrone" => ops::register_drone(caller, need()?, p),
         "addAgent" => ops::add_agent(caller, need()?, p),
         "createAccount" => ops::create_account(caller, need()?, p),
         "issueCode" => ops::issue_code(caller, need()?, p),
         "linkAccount" => ops::link_account(caller, need()?, p),
+        "unlinkAccount" => ops::unlink_account(caller, need()?, p),
         "deliverCode" => ops::deliver_code(caller, need()?, p),
         "removeAgent" => ops::remove_agent(caller, need()?, p),
         "startSession" => ops::start_session(caller, need()?, p),

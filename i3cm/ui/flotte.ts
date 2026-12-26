@@ -147,7 +147,7 @@ export interface ScheduleError {
   since: string;
 }
 
-/** What `removeAgent` and `linkAccount` say about an account of the module that was kept, switched
+/** What `removeAgent`, `linkAccount` and `unlinkAccount` say about an account of the module that was kept, switched
  * off: what it still holds at the agent's room, as far as the caller reads it. */
 interface KeptAnswer {
   accountKept?: string | null;
@@ -155,9 +155,15 @@ interface KeptAnswer {
   moreForeignAssignments?: boolean;
 }
 
-/** The answer of `removeAgent`: an account another module made, which stays active. */
+/** The answer of `removeAgent` and `unlinkAccount`: an account another module made, which stays active. */
 interface RemoveAnswer extends KeptAnswer {
   foreignAccount?: { account: string; origin: string | null; a2aAgent: string | null } | null;
+}
+
+/** The answer of `unbindDrone`: the sessions that counted as running, and the agents passed over. */
+interface UnbindAnswer {
+  sessionsExited?: string[];
+  passedOver?: string[];
 }
 
 /** The answer of `linkAccount`. */
@@ -652,8 +658,9 @@ abstract class FlottePage extends I3cmElement {
    * at the end of the order arrives as it is and is shown so, with its hint and its error id.
    * `deletes`: the account the call was to delete; the way out stands beside such a refusal only
    * where it is about that account (`holdsAccount`). `object.referenced` lists what points to it.
+   * `anyway`: makes the call again without asking what points to the agent.
    * `pane`: the error came from the pane route, whose `rights.denied` means no right to type into the pane. */
-  protected fail(e: unknown, pane = false, deletes: Deletes | null = null): void {
+  protected fail(e: unknown, pane = false, deletes: Deletes | null = null, anyway?: () => void): void {
     let text: HTMLElement | string = String(e);
     if (e instanceof SealError) {
       text = this.t(`flotte-ui-seal-error-${e.reason.replace("_", "-")}`);
@@ -668,10 +675,14 @@ abstract class FlottePage extends I3cmElement {
         text = el("span", { class: "flotte-way-out" }, this.t("flotte-ui-delete-account-failed"), reason ? ` (${reason}).` : "");
       } else if (heldOnly(e)) {
         text = this.t("flotte-ui-error-lock-held");
-      } else if (deletes && e.error_id === "object.referenced") {
+      } else if (e.error_id === "flotte.agent_referenced") {
+        text = this.agentReferenced(e, anyway);
+      } else if (deletes && (e.error_id === "object.referenced" || e.error_id === "flotte.account_referenced")) {
         text = this.referenced(e, deletes);
       } else if (deletes && elsewhere && holdsAccount(e, deletes.account)) {
         text = el("span", { class: "flotte-way-out" }, said, " ", this.t("flotte-ui-delete-account-refused"));
+      } else if (e.error_id === "flotte.agent_removed" && params.fleet) {
+        text = this.t("flotte-ui-unbind-removing");
       } else if (e.error_id && MODULE_ERRORS.includes(e.error_id)) {
         text = this.t(`flotte-ui-error-${e.error_id.replace(".", "-")}`);
       } else if (e.error_id === "flotte.bad_parameters") {
@@ -698,12 +709,35 @@ abstract class FlottePage extends I3cmElement {
    * the list, and the list is short and scrolls by itself: the note stays at the top of the window, and
    * what does not fit there is out of reach. */
   private referenced(e: ApiError, deletes: Deletes): HTMLElement {
-    const { named, total, capped, hidden, settings } = blockersOf(e);
+    const { named, total, hidden } = blockersOf(e);
     const about = hidden || total > named.length || named.some((b) => !b.target || b.target.toLowerCase() === deletes.account.toLowerCase());
     const box = el("div", { class: "flotte-way-out" }, el("p", {}, this.t("flotte-ui-referenced")));
     if (about) {
       box.append(el("p", {}, this.t("flotte-ui-referenced-keep")),
         el("div", { class: "flotte-actions" }, el("button", { type: "button", "data-do": "keep-instead", onclick: deletes.again }, deletes.keep)));
+    }
+    return this.listed(e, box);
+  }
+
+  /** Something still points to the agent, so nothing was removed. The way out is where the references are,
+   * or to remove the agent's home all the same; the agent then stays "being removed" until they are ended. */
+  private agentReferenced(e: ApiError, anyway?: () => void): HTMLElement {
+    const box = el("div", { class: "flotte-way-out" }, el("p", {}, this.t("flotte-ui-agent-referenced")));
+    if (anyway) {
+      box.append(el("p", {}, this.t("flotte-ui-agent-referenced-anyway")),
+        el("div", { class: "flotte-actions" }, el("button", { type: "button", "data-do": "remove-anyway", onclick: anyway }, this.t("flotte-ui-remove-anyway"))));
+    }
+    return this.listed(e, box);
+  }
+
+  /** Adds to a refusal what stands in the way, as far as the answer names it, and what the kernel gave as
+   * its reason where that is something else. */
+  private listed(e: ApiError, box: HTMLElement): HTMLElement {
+    const { named, total, capped, hidden, settings } = blockersOf(e);
+    const reason = (e.params as { kernelError?: unknown } | null | undefined)?.kernelError;
+    if (typeof reason === "string") {
+      box.append(el("p", { "data-notice": "kernel-error" }, this.t("flotte-ui-referenced-reason", { reason })));
+      if (!named.length) return box;
     }
     if (named.length) {
       const shown = named.slice(0, BLOCKERS_SHOWN);
@@ -735,8 +769,8 @@ abstract class FlottePage extends I3cmElement {
 
   /** Runs an operation and reads the overview again; `after` may put a notice from the answer into
    * the note. `deletes`: the account the operation is to delete, for its error. `again`: whether the
-   * operation is called once more after this error. */
-  protected async act<T = unknown>(name: string, params: Record<string, unknown>, after?: (answer: T) => void, deletes: Deletes | null = null, again?: (e: unknown) => Promise<boolean>): Promise<void> {
+   * operation is called once more after this error. `anyway`: for `fail`. */
+  protected async act<T = unknown>(name: string, params: Record<string, unknown>, after?: (answer: T) => void, deletes: Deletes | null = null, again?: (e: unknown) => Promise<boolean>, anyway?: () => void): Promise<void> {
     try {
       const answer = await this.op<T>(name, params).catch(async (e) => {
         if (!again || !(await again(e))) throw e;
@@ -750,7 +784,7 @@ abstract class FlottePage extends I3cmElement {
       await this.reload();
       after?.(answer);
     } catch (e) {
-      this.fail(e, false, deletes);
+      this.fail(e, false, deletes, anyway);
     }
   }
 
@@ -1031,7 +1065,7 @@ export class FlotteMain extends FlottePage {
 export class FlotteFleets extends FlottePage {
   /** Asks in the place `at` of the agent's row, with a button per choice and one to do nothing. With
    * the choice `keep` stands when to take it. `run` gets the choice. */
-  private ask<C extends string>(at: HTMLElement, name: "remove" | "link", text: string, choices: C[], run: (choice: C) => void): void {
+  private ask<C extends string>(at: HTMLElement, name: "remove" | "link" | "unlink", text: string, choices: C[], run: (choice: C) => void): void {
     const close = () => { this.question?.replaceChildren(); this.question = null; };
     close();
     const choice = (what: C) =>
@@ -1062,10 +1096,10 @@ export class FlotteFleets extends FlottePage {
 
   private askRemove(a: AgentView, at: HTMLElement): void {
     const text = this.removeQuestion(a);
-    const run = (more: { account?: string }): void => void this.act<RemoveAnswer>("removeAgent", { agent: a.id, ...more }, (r) => this.removed(r),
+    const run = (more: { account?: string; probe?: boolean }): void => void this.act<RemoveAnswer>("removeAgent", { agent: a.id, ...more }, (r) => this.removed(r),
       more.account === "delete" && a.account
-        ? { account: a.account, keep: this.t("flotte-ui-remove-keep"), again: () => run({ account: "keep" }) } : null,
-      (e) => this.stillThere(e, a.id));
+        ? { account: a.account, keep: this.t("flotte-ui-remove-keep"), again: () => run({ ...more, account: "keep" }) } : null,
+      (e) => this.stillThere(e, a.id), () => run({ ...more, probe: false }));
     if (ownAccount(a) === "no") {
       if (confirm(text)) run({});
     } else this.ask(at, "remove", text, ["delete", "keep"], (account) => run({ account }));
@@ -1088,6 +1122,35 @@ export class FlotteFleets extends FlottePage {
     if (running) parts.push(this.t(own === "yes" ? "flotte-ui-link-question-running-own" : "flotte-ui-link-question-running"));
     if (own === "no") this.ask(at, "link", parts.join(" "), ["yes"], () => run({}));
     else this.ask(at, "link", parts.join(" "), ["delete", "keep"], (oldAccount) => run({ oldAccount }));
+  }
+
+  /** Unlinks the agent's account and leaves the agent without one. The module's own account is deleted or
+   * kept, switched off; any other stays active, with its token in the agent's home. */
+  private askUnlink(a: AgentView, at: HTMLElement): void {
+    const run = (more: { account?: string }): void => void this.act<RemoveAnswer>("unlinkAccount", { agent: a.id, ...more }, (r) => this.removed(r, true),
+      more.account === "delete" && a.account
+        ? { account: a.account, keep: this.t("flotte-ui-unlink-keep"), again: () => run({ account: "keep" }) } : null);
+    const own = ownAccount(a);
+    const text = this.t(`flotte-ui-unlink-question${{ yes: "", no: "-foreign", maybe: "-maybe" }[own]}`);
+    if (own === "no") this.ask(at, "unlink", text, ["yes"], () => run({}));
+    else this.ask(at, "unlink", text, ["delete", "keep"], (account) => run({ account }));
+  }
+
+  /** Takes the drone off the fleet, after a question: with running sessions it says what becomes of them. */
+  private askUnbind(f: FleetView): void {
+    const running = f.agents.filter((a) => a.state === "active" && !["stopped", "exited"].includes(a.session?.state ?? "stopped")).length;
+    const text = [this.t("flotte-ui-unbind-confirm"), running ? this.t("flotte-ui-unbind-confirm-running", { count: String(running) }) : ""].filter(Boolean).join(" ");
+    if (confirm(text)) void this.act<UnbindAnswer>("unbindDrone", { fleet: f.id }, (r) => this.unbound(r));
+  }
+
+  /** After `unbindDrone`: programs that run on without a drone, and agents that were left as they are. */
+  private unbound(r: UnbindAnswer | undefined): void {
+    const say = (name: string, ids: string[] | undefined) => {
+      if (!Array.isArray(ids) || ids.length === 0) return;
+      this.note.append(el("p", { class: "flotte-warning", "data-notice": name }, this.t(`flotte-ui-${name}`, { count: String(ids.length) })));
+    };
+    say("unbound-running", r?.sessionsExited);
+    say("unbound-passed", r?.passedOver);
   }
 
   private field(label: string, attrs: Record<string, string> = {}): HTMLInputElement {
@@ -1146,6 +1209,7 @@ export class FlotteFleets extends FlottePage {
       el("div", { class: "flotte-actions" },
         el("label", {}, this.t("flotte-ui-drone-account"), " ", drone),
         el("button", { type: "button", "data-do": "bind", onclick: () => this.withAccount(drone, (id) => void this.act<{ staleWakers?: string[] }>("bindDrone", { fleet: f.id, drone: id }, (r) => this.staleWakers(r?.staleWakers))) }, this.t("flotte-ui-bind-drone")),
+        f.drone ? el("button", { type: "button", "data-do": "unbind", onclick: () => this.askUnbind(f) }, this.t("flotte-ui-unbind-drone")) : "",
         el("button", { type: "button", "data-do": "retire", onclick: () => { if (confirm(this.t("flotte-ui-retire-confirm"))) void this.act("retireFleet", { fleet: f.id }); } }, this.t("flotte-ui-retire"))),
       el("div", { class: "flotte-actions" },
         el("label", {}, this.t("flotte-ui-agent-name"), " ", agentName), profile,
@@ -1166,7 +1230,8 @@ export class FlotteFleets extends FlottePage {
       }
       agents.append(el("li", { "data-agent": a.id }, ...head,
         a.account ? link(a.account, a.account) : a.state === "active" ? linkTo("flotte-ui-link-account") : "",
-        ...(a.account && a.state === "active" ? [" ", linkTo("flotte-ui-link-another")] : []),
+        ...(a.account && a.state === "active" ? [" ", linkTo("flotte-ui-link-another"), " ",
+          el("button", { type: "button", "data-do": "unlink", onclick: () => this.askUnlink(a, question) }, this.t("flotte-ui-unlink-account"))] : []),
         a.account && a.state === "removing" && a.accountActive === false ? el("span", { "data-state": "account-disabled" }, ` (${this.t("flotte-ui-account-disabled")})`) : "",
         a.state === "active" ? el("button", { type: "button", "data-do": "remove", onclick: () => this.askRemove(a, question) }, this.t("flotte-ui-remove")) : "",
         question,
@@ -1227,13 +1292,14 @@ export class FlotteFleets extends FlottePage {
       r.moreForeignAssignments ? ` ${this.t("flotte-ui-foreign-assignments-more")}` : ""));
   }
 
-  /** After `removeAgent`: an account another module made stays active until it is removed there. */
-  private removed(r: RemoveAnswer | undefined): void {
+  /** After `removeAgent`, or `unlinkAccount` (`only`): an account another module made stays active until it
+   * is removed there. */
+  private removed(r: RemoveAnswer | undefined, only = false): void {
     this.kept(r);
     const fa = r?.foreignAccount;
     if (!fa) return;
     this.note.append(el("p", { class: "flotte-foreign-account flotte-warning", "data-notice": "foreign-account" },
-      this.t("flotte-ui-foreign-account", { origin: fa.origin ?? "" }), " ", fa.account ? link(fa.account, fa.account) : ""));
+      this.t(only ? "flotte-ui-unlinked-foreign" : "flotte-ui-foreign-account", { origin: fa.origin ?? "" }), " ", fa.account ? link(fa.account, fa.account) : ""));
   }
 
   /** Delivering a code: pasted into the page, sealed in the browser for the fleet's key, sent to

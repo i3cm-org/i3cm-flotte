@@ -6,6 +6,7 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::blockers;
 use crate::foreign;
 use crate::job::{self, Job, Part};
 use crate::rules::{self, Fetch, JobState, Report, Standing};
@@ -895,6 +896,148 @@ fn marked_stale(agent: &Value) -> bool {
         .unwrap_or(false)
 }
 
+/// Takes the drone off a fleet: ends its assignment and the reference to its account, and leaves the
+/// fleet as before `bindDrone`, its agents with it. The account can be deleted then, or bound to another
+/// fleet. Refused while an agent of the fleet is being removed: the removal needs the drone.
+///
+/// Every session that counts as running becomes `exited` in the same order, and every job that waits is
+/// ended ([`left_alone`]). The programs on the host run on: the next drone reports what is there. A session
+/// at which a type of another module hangs is passed over (`passedOver`); `tick` does the same once the
+/// type is off, and whenever a report of the old drone came in between.
+pub fn unbind_drone(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
+    let fleet_id = param(p, "fleet")?;
+    let (fleet, room) = admin_fleet(caller, sys, fleet_id)?;
+    let drone = first_ref(&fleet, "drone");
+    drone_sure(sys, drone.as_deref(), fleet_id)?;
+    let t = now(sys)?;
+    let mut ops = Vec::new();
+    let (mut exited, mut passed) = (Vec::new(), Vec::new());
+    for id in all_ends(sys, fleet_id, "agents")? {
+        if attr_str(&part(sys, &id, AGENT)?, AGENT, "state") != "active" {
+            return Err(error(
+                "flotte.agent_removed",
+                409,
+                "an agent of the fleet is being removed, which needs the drone",
+                "Wait until the removal has finished, or see its error on the fleet page. To replace the drone, bind the new one with bindDrone.",
+                json!({ "agent": id, "fleet": fleet_id }),
+            ));
+        }
+        let ctx = match ctx_of_agent(sys, &id) {
+            Ok(c) => c,
+            Err(e) if error_id(&e) == "flotte.foreign_type" => {
+                passed.push(id);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let left = left_alone(&ctx.session_id, &ctx.session, Some(&ctx.agent), t);
+        if left.exited {
+            exited.push(ctx.session_id);
+        }
+        ops.extend(left.ops);
+        if !left.agent.is_empty() {
+            ops.push(update(&id, AGENT, Value::Object(left.agent)));
+        }
+    }
+    // every assignment the module made for a drone here, also one whose id the fleet no longer keeps
+    let kept = attr_str(&fleet, FLEET, "droneAssignment");
+    let mut ends: Vec<String> = rights_with(sys, &[DRONE])?
+        .into_iter()
+        .filter(|r| r.ours() && r.rooms.contains(&room))
+        .map(|r| r.holder.assignment)
+        .collect();
+    if !kept.is_empty() && !ends.contains(&kept) && sys.get(&kept).is_ok() {
+        ends.push(kept);
+    }
+    let mut r = json!({ "fleet": fleet_id, "drone": drone, "state": "requested", "sessionsExited": exited, "passedOver": passed });
+    if drone.is_none()
+        && ops.is_empty()
+        && ends.is_empty()
+        && attr_str(&fleet, FLEET, "state") == "requested"
+    {
+        r["unchanged"] = json!(true);
+        return Ok(r);
+    }
+    // the fleet first, in the version read: no drone was bound and no agent added in between
+    let mut all = vec![update(
+        fleet_id,
+        FLEET,
+        json!({
+            "state": "requested", "droneAssignment": null, "droneVersion": null, "sealKey": null,
+            "startedAt": null, "droneSilentSince": null, "boundBy": null,
+        }),
+    )];
+    all.extend(ends.iter().map(|a| json!({ "op": "delete", "id": a })));
+    all.push(unlink(fleet_id, "flotte:Fleet.drone"));
+    all.extend(ops);
+    order_at(sys, &fleet, &all)?;
+    Ok(r)
+}
+
+/// Before the drone of a fleet is taken off: an error when the accounts say something else than the
+/// fleet, as [`foreign::sure_of`] has it for the account of an agent.
+fn drone_sure(sys: &dyn Host, drone: Option<&str>, fleet_id: &str) -> Result<(), String> {
+    let ours = |d: &Value| refs(d, "flotteFleet").iter().any(|f| f == fleet_id);
+    let sure = match drone {
+        Some(d) => look(sys, d)?.is_none_or(|d| ours(&d)),
+        None => {
+            let all = json!({ "references": true, "limit": 500 });
+            !query_all(sys, "base:DroneAccount", all)?.iter().any(ours)
+        }
+    };
+    if sure {
+        return Ok(());
+    }
+    Err(foreign::foreign_type(fleet_id, &[]))
+}
+
+/// What becomes of a session whose fleet has no drone any more.
+#[derive(Default)]
+struct LeftAlone {
+    ops: Vec<Value>,
+    /// changes to the agent, one update
+    agent: Map<String, Value>,
+    exited: bool,
+}
+
+/// A session that counts as running becomes `exited`: nobody reports it any more. The jobs that wait end.
+/// A code sealed for the drone goes with it, since no other can open it; of one the drone had taken
+/// nobody knows whether it was used.
+fn left_alone(sid: &str, s: &Value, agent: Option<&Value>, t: i64) -> LeftAlone {
+    let mut out = LeftAlone::default();
+    if job::wipe(s).is_some() {
+        return out;
+    }
+    if !["stopped", "exited"].contains(&attr_str(s, SESSION, "state").as_str()) {
+        out.exited = true;
+        out.ops.push(update(
+            sid,
+            SESSION,
+            json!({ "state": "exited", "stateSince": time::iso(t) }),
+        ));
+    }
+    let run = job::read(s, Part::Run).filter(|j| j.kind == "enroll");
+    let e = match run.map(|j| j.state) {
+        Some(JobState::Open) => Some("stale_key"),
+        Some(JobState::Claimed) => Some("outcome_unknown"),
+        _ => None,
+    };
+    out.ops.extend(job::end_run(sid, s, t));
+    out.ops.extend(job::end_screen(sid, s, t));
+    let Some(a) = agent else {
+        return out;
+    };
+    if let Some(e) = e {
+        out.agent.insert("enroll".into(), json!("failed"));
+        out.agent.insert("enrollError".into(), json!(e));
+    }
+    if e.is_some() || !attr_str(a, AGENT, "sealedCode").is_empty() {
+        out.agent.insert("sealedCode".into(), Value::Null);
+        out.agent.insert("sealedAt".into(), Value::Null);
+    }
+    out
+}
+
 pub fn retire_fleet(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
     let fleet_id = param(p, "fleet")?;
     let (fleet, room) = admin_fleet(caller, sys, fleet_id)?;
@@ -1230,7 +1373,7 @@ fn account_not_deleted(account: &str, e: String) -> String {
         "flotte.account_not_deleted",
         409,
         "the agent's account could not be deleted, so nothing was changed",
-        "The account may hold assignments or memberships outside this module's rooms, or another module may refuse, for the reason in `params.kernelError`: its sponsor or a tenant administrator ends that, or a tenant administrator deletes the account; then try again. Or keep the account, switched off: `account: \"keep\"` for removeAgent, `oldAccount: \"keep\"` for linkAccount.",
+        "The account may hold assignments or memberships outside this module's rooms, or another module may refuse, for the reason in `params.kernelError`: its sponsor or a tenant administrator ends that, or a tenant administrator deletes the account; then try again. Or keep the account, switched off: `account: \"keep\"` for removeAgent and unlinkAccount, `oldAccount: \"keep\"` for linkAccount.",
         json!({ "account": account, "kernelError": if id.is_empty() { e } else { id } }),
     )
 }
@@ -1647,6 +1790,10 @@ pub fn link_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     if let Some(j) = enrolment.as_ref().filter(|j| j.state != JobState::Open) {
         return Err(enroll_pending(agent_id, &ctx.session_id, j));
     }
+    // the old account, before anything is written
+    if !same && !keep {
+        account_free(caller, sys, &ctx, old.as_deref(), "oldAccount")?;
+    }
     // the same account may be linked to another agent at this moment
     if !same {
         one_at_a_time(sys)?;
@@ -1811,6 +1958,129 @@ pub fn deliver_code(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
     Ok(json!({ "agent": agent_id, "job": ctx.session_id, "seq": seq, "enroll": "delivered" }))
 }
 
+/// The assignments of `flotte:agent` at the agent's room, also one whose id the agent no longer keeps,
+/// and the one it keeps wherever that is.
+fn account_ends(sys: &dyn Host, ctx: &Ctx) -> Result<Vec<String>, String> {
+    let kept = attr_str(&ctx.agent, AGENT, "accountAssignment");
+    let mut ends = agent_assignments_at(sys, &ctx.agent_room)?;
+    if !kept.is_empty() && !ends.contains(&kept) && sys.get(&kept).is_ok() {
+        ends.push(kept);
+    }
+    Ok(ends)
+}
+
+/// What an answer says of an agent's account another module made: it stays as it is, and that module
+/// ends it. `None` for any other.
+fn foreign_account(sys: &dyn Host, ctx: &Ctx, account: Option<&str>) -> Option<Value> {
+    let acc = account?;
+    let mut origin = attr_str(&ctx.agent, AGENT, "accountOrigin");
+    if origin.is_empty() || origin == "tenant" {
+        origin = sys.get(acc).map(|a| origin_of(&a)).unwrap_or_default();
+    }
+    let a2a = attr_str(&ctx.agent, AGENT, "a2aAgent");
+    let a2a = Some(a2a).filter(|x| !x.is_empty());
+    foreign_origin(&origin).then(|| json!({ "account": acc, "origin": origin, "a2aAgent": a2a }))
+}
+
+/// Before the account of an agent is deleted: an error while something else points to it. Only an
+/// account the module made is deleted. `keep`: the parameter that has it kept.
+fn account_free(
+    caller: &dyn Host,
+    sys: &dyn Host,
+    ctx: &Ctx,
+    account: Option<&str>,
+    keep: &str,
+) -> Result<(), String> {
+    match account {
+        Some(a) if module_account(sys, a)? => blockers::account(caller, sys, ctx, a, keep),
+        _ => Ok(()),
+    }
+}
+
+/// Unbinds the account of an agent and leaves the agent without one, as before `createAccount`: ends
+/// every assignment of `flotte:agent` at its room and the references of the agent and its session, and
+/// forgets what the two kept of the account. Refused while the session runs or starts, and while a code
+/// is being redeemed; one that still waits is closed. An account the module made ends its tokens and is
+/// deleted, or with `account: "keep"` kept, switched off. Any other stays as it is, and so does its token
+/// in the agent's home: that is for whoever the account belongs to.
+pub fn unlink_account(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
+    let agent_id = param(p, "agent")?;
+    let keep = keeps_account(p, "account")?;
+    let ctx = admin_agent(caller, sys, agent_id)?;
+    let account = first_ref(&ctx.agent, "account");
+    foreign::sure_of(sys, account.as_deref(), &ctx.agent)?;
+    let mut r = json!({ "agent": agent_id, "account": account, "foreignAccount": null, "accountKept": null });
+    let ends = account_ends(sys, &ctx)?;
+    if account.is_none()
+        && ends.is_empty()
+        && attr_str(&ctx.session, SESSION, "accountId").is_empty()
+        && attr_str(&ctx.agent, AGENT, "accountOrigin").is_empty()
+    {
+        r["unchanged"] = json!(true);
+        return Ok(r);
+    }
+    let state = ctx.session_state();
+    let job = job::read(&ctx.session, Part::Run)
+        .filter(|j| matches!(j.state, JobState::Open | JobState::Claimed));
+    if (state != "stopped" && state != "exited") || job.as_ref().is_some_and(|j| j.kind == "start")
+    {
+        return Err(error(
+            "flotte.session_running",
+            409,
+            "the agent's session runs or is starting",
+            "Stop the agent first, then unlink its account.",
+            json!({ "agent": agent_id, "sessionState": state }),
+        ));
+    }
+    let enrolment = job.filter(|j| j.kind == "enroll");
+    if let Some(j) = enrolment.as_ref().filter(|j| j.state != JobState::Open) {
+        return Err(enroll_pending(agent_id, &ctx.session_id, j));
+    }
+    if !keep {
+        account_free(caller, sys, &ctx, account.as_deref(), "account")?;
+    }
+    r["foreignAccount"] = json!(foreign_account(sys, &ctx, account.as_deref()));
+    // the agent first: it carries, with the session, the versions this rests on
+    let mut ops = vec![update(
+        agent_id,
+        AGENT,
+        json!({
+            "accountAssignment": null, "accountOrigin": null, "accountActive": null,
+            "sponsorChanged": null, "enroll": "none", "enrollError": null,
+            "sealedCode": null, "sealedAt": null, "codeAt": null,
+            "a2aAgent": null, "a2aMember": null, "wakerDrone": null, "wakerStale": null,
+            "linkedBy": null,
+        }),
+    )];
+    ops.extend(ends.iter().map(|a| json!({ "op": "delete", "id": a })));
+    ops.push(unlink(agent_id, "flotte:Agent.account"));
+    ops.push(unlink(&ctx.session_id, "flotte:Session.account"));
+    ops.push(update(
+        &ctx.session_id,
+        SESSION,
+        json!({ "accountId": null }),
+    ));
+    if enrolment.is_some() {
+        let t = now(sys)?;
+        ops.push(job::update(
+            &ctx.session_id,
+            Part::Run,
+            json!({ "state": "failed", "error": "rejected", "closedAt": time::iso(t) }),
+        ));
+    }
+    sys.order(&json!({ "ops": ops, "expectVersions": {
+        ctx.session_id.as_str(): version_of(&ctx.session), agent_id: version_of(&ctx.agent),
+    } }))?;
+    if let Some(a) = account {
+        if !keep {
+            delete_module_account(sys, &a)?;
+        } else if keep_module_account(sys, &a)? {
+            tell_kept(&mut r, caller, sys, &a, &ctx.agent_room);
+        }
+    }
+    Ok(r)
+}
+
 fn agent_removed(agent_id: &str) -> String {
     error(
         "flotte.agent_removed",
@@ -1848,6 +2118,11 @@ fn not_removed(ctx: &Ctx) -> Result<(), String> {
 pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Value, String> {
     let agent_id = param(p, "agent")?;
     let keep = keeps_account(p, "account")?;
+    let probe = match p.get("probe") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad_parameters("probe", "Give true or false.")),
+    };
     let room = module_room(sys)?;
     require(caller, &room, ADMIN_RIGHT)?;
     readable(caller, agent_id, AGENT)?;
@@ -1881,36 +2156,24 @@ pub fn remove_agent(caller: &dyn Host, sys: &dyn Host, p: &Value) -> Result<Valu
             _ => {}
         }
     }
+    // after every check, before anything is written: what would hold up the deletion of the agent
+    // when its home is gone, and of the account at the end of this order
+    if probe {
+        blockers::agent(caller, sys, &ctx)?;
+    }
+    let account = first_ref(&ctx.agent, "account");
+    if !keep {
+        account_free(caller, sys, &ctx, account.as_deref(), "account")?;
+    }
     // the session first: it carries the version this rests on
     let mut ops = vec![update(&ctx.session_id, SESSION, json!({ "holders": [] }))];
     let mut hs = holders(&ctx.session);
     hs.extend(strays(&pane_rights(sys)?, &ctx.session, None));
     ops.extend(end_assignments(sys, &hs));
-    // every assignment of `flotte:agent` at the agent's room ends, also one whose id the agent
-    // no longer keeps
-    let asg = attr_str(&ctx.agent, AGENT, "accountAssignment");
-    let mut ends = agent_assignments_at(sys, &ctx.agent_room)?;
-    if !asg.is_empty() && !ends.contains(&asg) && sys.get(&asg).is_ok() {
-        ends.push(asg);
-    }
-    for a in ends {
+    for a in account_ends(sys, &ctx)? {
         ops.push(json!({ "op": "delete", "id": a }));
     }
-    let account = first_ref(&ctx.agent, "account");
-    // an account another module made stays as it is: that module ends it
-    let foreign = match &account {
-        Some(acc) => {
-            let mut origin = attr_str(&ctx.agent, AGENT, "accountOrigin");
-            if origin.is_empty() || origin == "tenant" {
-                origin = sys.get(acc).map(|a| origin_of(&a)).unwrap_or_default();
-            }
-            foreign_origin(&origin).then(|| {
-                let a2a = attr_str(&ctx.agent, AGENT, "a2aAgent");
-                json!({ "account": acc, "origin": origin, "a2aAgent": if a2a.is_empty() { Value::Null } else { json!(a2a) } })
-            })
-        }
-        None => None,
-    };
+    let foreign = foreign_account(sys, &ctx, account.as_deref());
     ops.push(unlink(agent_id, "flotte:Agent.account"));
     ops.push(unlink(&ctx.session_id, "flotte:Session.account"));
     // what the agent and the session say of the account from now on: nothing of one that goes with
@@ -3366,6 +3629,7 @@ pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
             .filter(|f| attr(f, FLEET, "droneSilentSince").is_some())
             .map(id_of)
             .collect(),
+        unbound: fleets.iter().filter(|f| unbound(f)).map(id_of).collect(),
         count: TickCount::default(),
     };
     // each agent with its session, from another agent each run; then the sessions without one
@@ -3417,6 +3681,7 @@ pub fn tick(h: &dyn Host, p: &Value) -> Result<Value, String> {
             s.as_ref(),
             a.as_ref().filter(|_| account),
             a.as_ref(),
+            work.unbound.contains(&u.fleet),
             run.start,
         ) {
             Ok(plan) if !plan.is_empty() => {
@@ -3470,9 +3735,16 @@ struct TickCount {
     shown: usize,
 }
 
+/// Whether a fleet waits for a drone to register: none was bound yet, or `unbindDrone` took it off.
+fn unbound(fleet: &Value) -> bool {
+    attr_str(fleet, FLEET, "state") == "requested"
+}
+
 struct TickWork {
     /// the fleets whose drone is marked silent, also by this run
     silent: std::collections::BTreeSet<String>,
+    /// the fleets without a drone, as the run read them
+    unbound: std::collections::BTreeSet<String>,
     count: TickCount,
 }
 
@@ -3511,7 +3783,10 @@ impl Work for TickWork {
         let mut plan = if u.wiped {
             plan_wiped(h, u, a)?
         } else {
-            plan_unit(h, s, a, a, t)?
+            // a drone may have registered since the run read the fleets
+            let alone =
+                self.unbound.contains(&u.fleet) && look(h, &u.fleet)?.is_some_and(|f| unbound(&f));
+            plan_unit(h, s, a, a, alone, t)?
         };
         if plan.silent && !u.fleet.is_empty() && !self.silent.contains(&u.fleet) {
             match now.get(&u.fleet) {
@@ -3701,17 +3976,19 @@ impl TickPlan {
     }
 }
 
-/// Plans a session, whose agent is `owner`, and an agent, if its account is to be read.
+/// Plans a session, whose agent is `owner`, and an agent, if its account is to be read. `alone`: the
+/// fleet has no drone.
 fn plan_unit(
     h: &dyn Host,
     s: Option<&Value>,
     a: Option<&Value>,
     owner: Option<&Value>,
+    alone: bool,
     t: i64,
 ) -> Result<TickPlan, String> {
     let mut out = TickPlan::default();
     if let Some(s) = s {
-        plan_session(s, owner, t, &mut out);
+        plan_session(s, owner, alone, t, &mut out);
     }
     if let Some(a) = a {
         plan_agent(h, a, s, t, &mut out)?;
@@ -3735,8 +4012,9 @@ fn plan_wiped(h: &dyn Host, u: &TickUnit, a: Option<&Value>) -> Result<TickPlan,
 }
 
 /// One session: ages its jobs, and settles a start that nothing dates any more. A session whose
-/// agent is being removed only gets the removal it may lack.
-fn plan_session(s: &Value, agent: Option<&Value>, t: i64, out: &mut TickPlan) {
+/// agent is being removed only gets the removal it may lack. One that counts as running without a
+/// drone (`alone`) is what `unbindDrone` did not see: it is settled as there.
+fn plan_session(s: &Value, agent: Option<&Value>, alone: bool, t: i64, out: &mut TickPlan) {
     let sid = id_of(s);
     if job::wipe(s).is_some() {
         return;
@@ -3747,6 +4025,15 @@ fn plan_session(s: &Value, agent: Option<&Value>, t: i64, out: &mut TickPlan) {
         out.ops.extend(job::end_run(&sid, s, t));
         out.ops.push(job::ask_wipe(&sid, &time::iso(t), None));
         return;
+    }
+    if alone {
+        let left = left_alone(&sid, s, agent, t);
+        if left.exited {
+            out.count.changed += 1;
+            out.ops.extend(left.ops);
+            out.agent.extend(left.agent);
+            return;
+        }
     }
     let mut session_set = Map::new();
     for part in [Part::Run, Part::Screen] {
@@ -3767,7 +4054,7 @@ fn plan_session(s: &Value, agent: Option<&Value>, t: i64, out: &mut TickPlan) {
                 }
                 out.ops.push(job::update(&sid, part, set));
                 // a job the drone never took: the fleet's drone is silent since now
-                out.silent |= err == Some("drone_timeout");
+                out.silent |= err == Some("drone_timeout") && !alone;
                 if kind == "start"
                     && matches!(to, JobState::Failed | JobState::Expired)
                     && attr_str(s, SESSION, "state") == "starting"

@@ -22,7 +22,7 @@ const AGENT_PROFILE = {
   includes: [],
   guardian: false,
 };
-const NEEDS = { minKernel: "0.13.0-alpha.2", kernelFeatures: ["module-transactions", "pane-typed"] };
+const NEEDS = { minKernel: "0.13.0-beta.1", kernelFeatures: ["module-transactions", "pane-typed", "blockers"] };
 // a stable form for the comparison: keys sorted, lists of words sorted
 const canon = (v) =>
   Array.isArray(v) ? (v.every((x) => typeof x === "string") ? [...v].sort() : v.map(canon))

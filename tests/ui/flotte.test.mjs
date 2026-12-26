@@ -905,6 +905,127 @@ test("manage fleets: what points to the account is named, and it can be kept ins
   }
 });
 
+test("manage fleets: something points to the agent: nothing is removed, and removing it anyway is a choice of its own", async () => {
+  const T1 = "00000000-0000-4000-8000-0000000000c1";
+  const blockers = [{ object: T1, type: "tasks:Task", field: "concerns", target: A1 }];
+  for (const [params, listed, notices] of [
+    [{ agent: A1, blockers, total: 1, more_hidden: false }, [T1], []],
+    [{ agent: A1, blockers: [], total: 0, more_hidden: true }, [], ["more-blockers"]],
+    // another reason of the kernel, in place of a list
+    [{ agent: A1, blockers: [], total: 0, more_hidden: true, kernelError: "lock.held" }, [], ["kernel-error"]],
+  ]) {
+    let calls = 0;
+    const { p, api } = fleetsPage({
+      "POST /v1/modules/flotte/ops/overview": { body: fleetWith(agent({ accountOrigin: "module:flotte" })) },
+      "POST /v1/modules/flotte/ops/removeAgent": () => (calls++ === 0
+        ? { status: 409, body: { error_id: "flotte.agent_referenced", description: "raw text", hint: "raw hint", params } } : { body: { agent: A1 } }),
+    });
+    p.t = (key, args) => (args?.reason ? `${key}=${args.reason};` : key);
+    await settle(); await settle();
+    click(find(p, "data-do", "remove"));
+    click(find(p, "data-do", "remove-keep"));
+    await settle(); await settle();
+    const note = p.querySelector(".flotte-note");
+    assert.match(note.textContent, /flotte-ui-agent-referenced/);
+    assert.doesNotMatch(note.textContent, /raw|flotte-ui-referenced-keep/);
+    assert.deepEqual([...note.querySelectorAll("li")].map((x) => x.getAttribute("data-blocker")), listed);
+    for (const n of ["more-blockers", "kernel-error"]) assert.equal(!!find(note, "data-notice", n), notices.includes(n), n);
+    if (params.kernelError) assert.match(note.textContent, /flotte-ui-referenced-reason=lock\.held;/);
+    assert.equal(opCalls(api, "removeAgent").length, 1, "never by itself");
+    click(find(note, "data-do", "remove-anyway"));
+    await settle(); await settle(); await settle();
+    // the choice about the account stays
+    assert.deepEqual(opCalls(api, "removeAgent").map((c) => c.body), [{ agent: A1, account: "keep" }, { agent: A1, account: "keep", probe: false }]);
+    assert.equal(find(p, "data-do", "remove-anyway"), null);
+  }
+});
+
+test("manage fleets: unlinking an account asks what becomes of it, and keeps it when something points to it", async () => {
+  for (const [origin, choices, text] of [
+    ["module:flotte", ["delete", "keep"], "flotte-ui-unlink-question"], [undefined, ["delete", "keep"], "flotte-ui-unlink-question-maybe"],
+    ["module:other", ["yes"], "flotte-ui-unlink-question-foreign"], ["tenant", ["yes"], "flotte-ui-unlink-question-foreign"],
+  ]) {
+    for (const what of choices) {
+      let calls = 0;
+      const refuse = what === "delete";
+      const foreign = origin === "module:other" ? { account: ACC, origin, a2aAgent: null } : null;
+      const { p, api } = fleetsPage({
+        "POST /v1/modules/flotte/ops/overview": { body: fleetWith(agent({ accountOrigin: origin })) },
+        "POST /v1/modules/flotte/ops/unlinkAccount": () => (refuse && calls++ === 0
+          ? { status: 409, body: { error_id: "flotte.account_referenced", description: "raw text", hint: "", params: { agent: A1, account: ACC, blockers: [], total: 0, more_hidden: true } } }
+          : { body: { agent: A1, account: null, foreignAccount: foreign, accountKept: what === "yes" ? null : ACC, foreignAssignments: [], moreForeignAssignments: false } }),
+      });
+      await settle(); await settle();
+      click(find(p, "data-do", "unlink"));
+      assert.equal(find(p, "data-question", "unlink").querySelector("p").textContent, text);
+      assert.deepEqual(["yes", "delete", "keep"].filter((c) => find(p, "data-do", `unlink-${c}`)), choices);
+      assert.equal(opCalls(api, "unlinkAccount").length, 0, "no call before the answer");
+      click(find(p, "data-do", `unlink-${what}`));
+      await settle(); await settle(); await settle();
+      const first = what === "yes" ? { agent: A1 } : { agent: A1, account: what };
+      if (refuse) {
+        assert.match(p.querySelector(".flotte-note").textContent, /flotte-ui-referenced/);
+        click(find(p, "data-do", "keep-instead"));
+        await settle(); await settle(); await settle();
+      }
+      assert.deepEqual(opCalls(api, "unlinkAccount").map((c) => c.body), refuse ? [first, { agent: A1, account: "keep" }] : [first]);
+      const note = p.querySelector(".flotte-note");
+      assert.equal(!!find(note, "data-notice", "account-kept"), what !== "yes");
+      assert.equal(/flotte-ui-unlinked-foreign/.test(note.textContent), !!foreign);
+    }
+  }
+  const { p } = fleetsPage({ "POST /v1/modules/flotte/ops/overview": { body: fleetWith(agent({ account: null })) } });
+  await settle(); await settle();
+  assert.equal(find(p, "data-do", "unlink"), null, "nothing to unlink");
+});
+
+test("manage fleets: unbinding a drone names what goes on running", async () => {
+  const F = "00000000-0000-4000-8000-0000000000f1", E = "00000000-0000-4000-8000-0000000000e1";
+  for (const [state, yes, answer, notices] of [
+    ["running", true, { fleet: F, sessionsExited: [E], passedOver: [A1] }, ["unbound-running", "unbound-passed"]],
+    ["exited", true, { fleet: F, sessionsExited: [], passedOver: [] }, []],
+    ["running", false, {}, []],
+  ]) {
+    const asked = [];
+    globalThis.confirm = (text) => { asked.push(text); return yes; };
+    const { p, api } = fleetsPage({
+      "POST /v1/modules/flotte/ops/overview": { body: fleetWith(withSession(state)) },
+      "POST /v1/modules/flotte/ops/unbindDrone": { body: answer },
+    });
+    await settle(); await settle();
+    click(find(p, "data-do", "unbind"));
+    await settle(); await settle(); await settle();
+    assert.deepEqual(asked, [state === "running" ? "flotte-ui-unbind-confirm flotte-ui-unbind-confirm-running" : "flotte-ui-unbind-confirm"]);
+    assert.deepEqual(opCalls(api, "unbindDrone").map((c) => c.body), yes ? [{ fleet: F }] : []);
+    for (const n of ["unbound-running", "unbound-passed"]) assert.equal(!!find(p, "data-notice", n), notices.includes(n), n);
+  }
+  globalThis.confirm = () => true;
+  const { p } = fleetsPage({
+    "POST /v1/modules/flotte/ops/overview": { body: fleetWith(agent({}), { drone: null }) },
+  });
+  await settle(); await settle();
+  assert.equal(find(p, "data-do", "unbind"), null, "no drone, no button");
+  const { p: q } = fleetsPage({
+    "POST /v1/modules/flotte/ops/overview": { body: fleetWith(agent({})) },
+    "POST /v1/modules/flotte/ops/unbindDrone": { status: 409, body: { error_id: "flotte.agent_removed", description: "raw", hint: "", params: { fleet: F, agent: A1 } } },
+  });
+  await settle(); await settle();
+  click(find(q, "data-do", "unbind"));
+  await settle(); await settle();
+  assert.match(q.querySelector(".flotte-note").textContent, /flotte-ui-unbind-removing/);
+});
+
+test("every text the pages name stands in both languages", async () => {
+  const fs = await import("node:fs");
+  const keys = (l) => [...fs.readFileSync(`i3cm/i18n/${l}.ftl`, "utf8").matchAll(/^([A-Za-z][\w-]*) = /gm)].map((m) => m[1]);
+  const [en, de] = [keys("en"), keys("de")];
+  assert.deepEqual([...en].sort(), [...de].sort());
+  assert.equal(new Set(en).size, en.length, "no key twice");
+  const used = [...fs.readFileSync("i3cm/ui/flotte.ts", "utf8").matchAll(/"(flotte-ui-[\w-]+)"/g)].map((m) => m[1]);
+  assert.deepEqual([...new Set(used)].filter((k) => !en.includes(k)), []);
+  for (const k of ["-yes", "-delete", "-keep", "-question", "-question-maybe", "-question-foreign"]) assert.ok(en.includes(`flotte-ui-unlink${k}`));
+});
+
 test("a field for an account takes its id only: a login name calls nothing and says so", async () => {
   const calls = (api, op) => api.calls.filter((c) => c.path === `/v1/modules/flotte/ops/${op}`);
   const manage = () => fleetsPage({

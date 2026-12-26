@@ -69,6 +69,9 @@ impl Host for Kernel<'_> {
     fn account_info(&self, account: &str) -> Result<Value, String> {
         parse(self.0.account_info(account))
     }
+    fn blockers(&self, ids: &[String]) -> Result<Value, String> {
+        parse(self.0.blockers(ids))
+    }
     fn generator(&self, request: &Value) -> Result<Value, String> {
         parse(self.0.generator(&request.to_string()))
     }

@@ -12,8 +12,10 @@ use crate::{Host, OPERATIONS, error_id, job, screen};
 mod clone;
 mod foreign_types;
 mod overview;
+mod probe;
 mod references;
 mod task_marks;
+mod unbind;
 
 fn eid(r: Result<Value, String>) -> String {
     match r {
@@ -3316,9 +3318,11 @@ fn an_agent_being_removed_names_no_account_that_is_gone() {
     remove(&t, &agent, "delete");
     assert_eq!(said(&t, &agent), gone);
     assert!(t.k.w.borrow().attr(&session, "accountId").is_null());
-    // deleted before the removal, outside the module, and no schedule ran in between
+    // deleted before the removal, outside the module, on a kernel before 0.13.0-beta.1 (which protects no
+    // target of a reference), and no schedule ran in between
     let t = T::new();
     let (agent, _, acc, _) = made_agent(&t);
+    t.k.w.borrow_mut().protect = false;
     t.k.delete_as_admin(&acc).unwrap();
     remove(&t, &agent, "delete");
     assert_eq!(said(&t, &agent), gone);
@@ -3543,12 +3547,14 @@ fn remove_agent_fails_as_a_whole_when_the_account_cannot_be_deleted() {
     assert!(!t.k.w.borrow().objs.contains_key(&acc));
 }
 
-/// An account of the module deleted outside the module (by a tenant administrator): the agent has
+/// An account of the module deleted outside the module (by a tenant administrator, on a kernel before
+/// 0.13.0-beta.1, which protects no target of a reference): the agent has
 /// no account then; `issueCode` says so, the pane route finds nothing, `createAccount` makes a new
 /// one over the old ids, and `removeAgent` runs without one.
 #[test]
 fn an_account_deleted_outside_the_module() {
     let t = T::new();
+    t.k.w.borrow_mut().protect = false;
     let (agent, session, acc, token) = made_agent(&t);
     let v = t.version(&agent);
     t.k.delete_as_admin(&acc).unwrap();
@@ -3662,7 +3668,12 @@ fn a_delete_lock_puts_the_removal_off() {
 
 /// The references an order names that hold what it deletes, as (type and end, object, target).
 fn held_by(e: &str) -> Vec<(String, String, String)> {
-    assert_eq!(error_id(e), "object.referenced");
+    let ids = [
+        "object.referenced",
+        "flotte.account_referenced",
+        "flotte.agent_referenced",
+    ];
+    assert!(ids.contains(&error_id(e).as_str()), "{e}");
     let of = |r: &Value| {
         let end = format!("{}.{}", s(r, "type"), s(r, "field"));
         (end, s(r, "object"), s(r, "target"))
@@ -3723,7 +3734,7 @@ fn references_are_checked_at_the_end_of_an_order() {
 
 /// Where references protect their target: `removeAgent` and `reportWipe` hold themselves up
 /// nowhere; an object of someone else that points to the account, or to the agent, makes them fail
-/// as a whole, with the kernel's own error.
+/// as a whole: the module asks for the first beforehand, for the second the kernel refuses the report.
 #[test]
 fn someone_elses_reference_stops_the_removal() {
     let t = T::new();
@@ -4279,6 +4290,18 @@ fn one_place_deletes_an_account() {
         ("ops.rs", "retire_fleet", "asg", "the drone's assignment"),
         (
             "ops.rs",
+            "unbind_drone",
+            "a",
+            "the assignments of `flotte:drone` the module made at the fleet's room",
+        ),
+        (
+            "ops.rs",
+            "unlink_account",
+            "a",
+            "the assignments of `flotte:agent` at the agent's room",
+        ),
+        (
+            "ops.rs",
             "deletion",
             "id",
             "what its callers name, see CALLS",
@@ -4339,6 +4362,7 @@ fn one_place_deletes_an_account() {
     let files: &[(&str, &str)] = &[
         ("lib.rs", include_str!("lib.rs")),
         ("ops.rs", include_str!("ops.rs")),
+        ("blockers.rs", include_str!("blockers.rs")),
         ("foreign.rs", include_str!("foreign.rs")),
         ("rules.rs", include_str!("rules.rs")),
         ("screen.rs", include_str!("screen.rs")),
@@ -4437,7 +4461,14 @@ fn one_place_deletes_an_account() {
     calls.sort();
     assert_eq!(calls, want, "every use of the helpers that delete");
     callers.sort();
-    assert_eq!(callers, vec!["ops.rs link_account", "ops.rs remove_agent"]);
+    assert_eq!(
+        callers,
+        vec![
+            "ops.rs link_account",
+            "ops.rs remove_agent",
+            "ops.rs unlink_account"
+        ]
+    );
     // inside the helper: account-info, revoke-tokens, delete, in this order
     let src = include_str!("ops.rs");
     let (_, body) = functions(src)
@@ -8852,7 +8883,7 @@ fn only_the_removal_is_a_processing_type() {
     );
     assert!(crate::sim::FILTERS.contains(&("flotte:wipes", WIPE, "wipeRequestedAt.exists()")));
     assert!(ts.contains(
-        "minKernel: \"0.13.0-alpha.2\", kernelFeatures: [\"module-transactions\", \"pane-typed\"]"
+        "minKernel: \"0.13.0-beta.1\", kernelFeatures: [\"module-transactions\", \"pane-typed\", \"blockers\"]"
     ));
     assert!(ts.contains(&format!("version: \"{}\"", crate::VERSION)));
 }
